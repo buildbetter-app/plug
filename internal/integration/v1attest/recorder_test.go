@@ -24,7 +24,21 @@ type object = map[string]any
 // Each starts NOT_RUN in every run; only an executed subtest turns one PASS
 // or RED. AT1-evaluator is pure and reports from internal/core/gateattest.
 func cellCatalog() []string {
-	return []string{"AT0-harness", "AT2-commit", "AT3-refusals", "AT4-replay-cold", "AT5-veto", "AT6-deploy-consume"}
+	return []string{"AT0-harness", "AT0-adapters", "AT2-commit", "AT3-refusals", "AT4-replay-cold", "AT5-veto", "AT6-deploy-consume"}
+}
+
+// subcellCatalog lists the predeclared sub-cells of a cell in report order.
+// Like the cells themselves, every sub-cell starts NOT_RUN and turns PASS or
+// RED only by executing; a cell with sub-cells passes only when every one
+// of them ran and passed.
+func subcellCatalog(cell string) []string {
+	switch cell {
+	case "AT3-refusals":
+		return at3Subcells()
+	case "AT5-veto":
+		return []string{"pass-then-veto", "approve-then-veto"}
+	}
+	return nil
 }
 
 // evidenceFiles are the per-engine JSON Lines evidence files. Every file is
@@ -86,6 +100,9 @@ type recorder struct {
 	dir    string // <outputs>/v1-attest/<engine>
 	engine string
 	mu     sync.Mutex
+	// subcells holds the executed sub-cell statuses of each cell of this
+	// recorder, in execution order.
+	subcells map[string][]object
 }
 
 func newRecorder(t *testing.T, engineName string) *recorder {
@@ -94,7 +111,7 @@ func newRecorder(t *testing.T, engineName string) *recorder {
 	if !filepath.IsAbs(outputs) {
 		t.Fatal("TEST_UNDECLARED_OUTPUTS_DIR must name an absolute evidence directory")
 	}
-	r := &recorder{root: filepath.Join(outputs, "v1-attest"), engine: engineName}
+	r := &recorder{root: filepath.Join(outputs, "v1-attest"), engine: engineName, subcells: map[string][]object{}}
 	r.dir = filepath.Join(r.root, engineName)
 	check(t, os.MkdirAll(filepath.Join(r.dir, "cells.d"), 0o700))
 	for _, name := range evidenceFiles() {
@@ -185,11 +202,20 @@ func (r *recorder) cell(t *testing.T, id, route string, run func(t *testing.T)) 
 		t.Fatalf("cell %s is not catalogued", id)
 	}
 	start := utcNow()
+	r.mu.Lock()
+	delete(r.subcells, id)
+	r.mu.Unlock()
 	executed, skipped := false, false
 	ok := t.Run(id, func(t *testing.T) {
 		executed = true
 		defer func() { skipped = t.Skipped() }()
 		run(t)
+		// A cell with predeclared sub-cells passes only if every one ran.
+		for _, name := range subcellCatalog(id) {
+			if !r.subcellRan(id, name) {
+				t.Errorf("sub-cell %s/%s did not run", id, name)
+			}
+		}
 	})
 	status := object{
 		"cell": id, "engine": r.engine, "test": t.Name() + "/" + id, "route": route, "proof": cellProof,
@@ -205,9 +231,81 @@ func (r *recorder) cell(t *testing.T, id, route string, run func(t *testing.T)) 
 		status["status"] = "RED"
 		status["reason"] = "executed subtest failed; the failure messages are in go-test.log under " + t.Name() + "/" + id
 	}
+	if names := subcellCatalog(id); len(names) != 0 {
+		status["subcells"] = r.subcellStatuses(id, names)
+	}
 	check(t, os.WriteFile(filepath.Join(r.dir, "cells.d", id+".json"), append(marshal(t, status), '\n'), 0o600))
 	r.writeCells(t)
 	return ok
+}
+
+// subcell runs one predeclared sub-cell of cell as a nested subtest and
+// records its literal status. A sub-cell that fails stops only itself: the
+// cell goes on with its next sub-cell and reports RED.
+func (r *recorder) subcell(t *testing.T, cell, name string, run func(t *testing.T)) bool {
+	t.Helper()
+	known := false
+	for _, catalogued := range subcellCatalog(cell) {
+		known = known || catalogued == name
+	}
+	if !known {
+		t.Fatalf("sub-cell %s/%s is not catalogued", cell, name)
+	}
+	start := utcNow()
+	executed, skipped := false, false
+	ok := t.Run(name, func(t *testing.T) {
+		executed = true
+		defer func() { skipped = t.Skipped() }()
+		run(t)
+	})
+	status := object{"subcell": name, "test": t.Name() + "/" + name, "evidence_steps": name + "/*", "utc_start": start, "utc_end": utcNow()}
+	switch {
+	case !executed || skipped:
+		status["status"] = "NOT_RUN"
+		status["reason"] = "the sub-cell subtest did not run to completion (not started or skipped)"
+	case ok:
+		status["status"] = "PASS"
+	default:
+		status["status"] = "RED"
+		status["reason"] = "executed subtest failed; the failure messages are in go-test.log under " + t.Name() + "/" + name
+	}
+	r.mu.Lock()
+	r.subcells[cell] = append(r.subcells[cell], status)
+	r.mu.Unlock()
+	return ok
+}
+
+// subcellRan reports whether a sub-cell of cell executed to completion.
+func (r *recorder) subcellRan(cell, name string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, status := range r.subcells[cell] {
+		if status["subcell"] == name && status["status"] != "NOT_RUN" {
+			return true
+		}
+	}
+	return false
+}
+
+// subcellStatuses lists every catalogued sub-cell of cell in catalog order:
+// its recorded status, or NOT_RUN when it never executed.
+func (r *recorder) subcellStatuses(cell string, names []string) []object {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := make([]object, 0, len(names))
+	for _, name := range names {
+		var found object
+		for _, status := range r.subcells[cell] {
+			if status["subcell"] == name {
+				found = status
+			}
+		}
+		if found == nil {
+			found = object{"subcell": name, "status": "NOT_RUN", "reason": "not executed in this run"}
+		}
+		out = append(out, found)
+	}
+	return out
 }
 
 // writeCells rewrites <engine>/cells.json (the catalog merged with this

@@ -16,6 +16,8 @@ go_test(
     deps = [
         "//internal/core/authz",
         "//internal/core/events",
+        "//internal/core/gateattest",
+        "//internal/core/gatestate",
         "//internal/core/model",
         "//internal/core/ontology",
         "//internal/core/pipeline",

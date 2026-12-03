@@ -3633,6 +3633,260 @@
       "x-stability": "v1"
     },
     {
+      "name": "gate.attest",
+      "summary": "Record one attributed attestation on a protected review gate.",
+      "description": "Provisional generalized ontology V1 protected writer route. Records the authenticated caller's immutable observation of one statement on one gate epoch in the host-owned checkpoint plane. When the gate's sealed attestation policy settles the epoch, the same commit seals the decision and moves the review gate node to its outcome status with one bead.updated event; otherwise the commit leaves the graph head unchanged. Params never name the caller. humanPresence carries a host-issued confirmed challenge bound to this exact request and consumed once; it is excluded from the request hash, so a replay with a fresh proof returns the original result. The result discloses only the caller's own observation, the gate status and, when settled, the decision outcome. Every refusal writes nothing.",
+      "tags": [
+        {
+          "name": "core"
+        }
+      ],
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "ref",
+          "schema": {
+            "$ref": "#/components/schemas/Ref"
+          },
+          "required": true
+        },
+        {
+          "name": "epoch",
+          "schema": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "required": true
+        },
+        {
+          "name": "statement",
+          "schema": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "required": true
+        },
+        {
+          "name": "evidence",
+          "schema": {
+            "type": "array",
+            "maxItems": 16,
+            "items": {
+              "type": "object",
+              "properties": {
+                "kind": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 64
+                },
+                "digest": {
+                  "type": "string",
+                  "pattern": "^[0-9a-f]{64}$"
+                }
+              },
+              "required": [
+                "kind",
+                "digest"
+              ],
+              "additionalProperties": false
+            }
+          }
+        },
+        {
+          "name": "expect",
+          "schema": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Expect"
+            }
+          }
+        },
+        {
+          "name": "humanPresence",
+          "schema": {
+            "type": "object",
+            "properties": {
+              "mode": {
+                "type": "string",
+                "const": "verified_operation"
+              },
+              "challengeId": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128
+              }
+            },
+            "required": [
+              "mode",
+              "challengeId"
+            ],
+            "additionalProperties": false
+          }
+        },
+        {
+          "name": "_meta",
+          "schema": {
+            "$ref": "#/components/schemas/Meta"
+          },
+          "description": "Transport metadata; not an application actor field."
+        }
+      ],
+      "result": {
+        "name": "result",
+        "description": "Result",
+        "schema": {
+          "type": "object",
+          "properties": {
+            "gate": {
+              "$ref": "#/components/schemas/Ref"
+            },
+            "epoch": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "revision": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "status": {
+              "type": "string",
+              "minLength": 1
+            },
+            "observation": {
+              "type": "object",
+              "properties": {
+                "statement": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 128
+                },
+                "key": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "leaves": {
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "minLength": 1
+                  }
+                },
+                "presence": {
+                  "type": "boolean"
+                },
+                "submittedAt": {
+                  "type": "string",
+                  "format": "date-time"
+                }
+              },
+              "required": [
+                "statement",
+                "key",
+                "leaves",
+                "presence",
+                "submittedAt"
+              ],
+              "additionalProperties": false
+            },
+            "decision": {
+              "type": "object",
+              "properties": {
+                "outcome": {
+                  "type": "string",
+                  "enum": [
+                    "success",
+                    "failure"
+                  ]
+                },
+                "action": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "key": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "revision": {
+                  "type": "integer",
+                  "minimum": 1
+                },
+                "decidedAt": {
+                  "type": "string",
+                  "format": "date-time"
+                }
+              },
+              "required": [
+                "outcome",
+                "action",
+                "key",
+                "revision",
+                "decidedAt"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "required": [
+            "gate",
+            "epoch",
+            "revision",
+            "status",
+            "observation"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "errors": [
+        {
+          "$ref": "#/components/errors/NotFound"
+        },
+        {
+          "$ref": "#/components/errors/Forbidden"
+        },
+        {
+          "$ref": "#/components/errors/Unauthenticated"
+        },
+        {
+          "$ref": "#/components/errors/InvalidParams"
+        },
+        {
+          "$ref": "#/components/errors/PreconditionFailed"
+        },
+        {
+          "$ref": "#/components/errors/HumanPresenceRequired"
+        },
+        {
+          "$ref": "#/components/errors/IdempotencyKeyReused"
+        },
+        {
+          "$ref": "#/components/errors/WriteConflict"
+        },
+        {
+          "$ref": "#/components/errors/Busy"
+        },
+        {
+          "$ref": "#/components/errors/RateLimited"
+        },
+        {
+          "$ref": "#/components/errors/AuthzUnavailable"
+        },
+        {
+          "$ref": "#/components/errors/LeaseNotHeld"
+        },
+        {
+          "$ref": "#/components/errors/LeaseExpired"
+        },
+        {
+          "$ref": "#/components/errors/Unsupported"
+        }
+      ],
+      "x-effect": "write",
+      "x-idempotency": "required",
+      "x-permission": "approve",
+      "x-agent-core": false,
+      "x-stability": "v1"
+    },
+    {
       "name": "ontology.get",
       "summary": "Read the effective ontology document.",
       "description": "Read the effective ontology document.",
@@ -15217,10 +15471,10 @@
     "format": "plug-method-registry/1",
     "status": "bounded-contract-artifact",
     "purpose": "Human-maintained bounded contract artifact, read independently of methods at validation time; validates the closed method inventory, descriptor fields and wire inventories before an implementation generator exists.",
-    "methodCount": 91,
+    "methodCount": 92,
     "nameOrder": "methods are compared in this order; the final item is followed by LF",
-    "nameSha256": "4eb2843283a3633fa37a8648808e5317ba884d55c2988fcd71fe929ece727104",
-    "descriptorSha256": "50fee88d9ae91df7e3c930b7329c10e602eb40c3eeed65fff520156ff9102c22",
+    "nameSha256": "7ea0b3a9e5f6d7f03d6eaae7caa217bf97f1c6fd597dc0f06bb52ee07f25a9aa",
+    "descriptorSha256": "cc57aaaf945cdacd11b637335f800c810aef2705ad0dcd741825646d714d1254",
     "requiredDescriptorFields": [
       "name",
       "effect",
@@ -17832,6 +18086,220 @@
           "#/components/errors/IdempotencyKeyReused",
           "#/components/errors/LeaseNotHeld",
           "#/components/errors/LeaseExpired"
+        ]
+      },
+      {
+        "name": "gate.attest",
+        "effect": "write",
+        "idempotency": "required",
+        "permission": "approve",
+        "stability": "v1",
+        "agentCore": false,
+        "params": [
+          {
+            "name": "ref",
+            "schema": {
+              "$ref": "#/components/schemas/Ref"
+            },
+            "required": true
+          },
+          {
+            "name": "epoch",
+            "schema": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "required": true
+          },
+          {
+            "name": "statement",
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            },
+            "required": true
+          },
+          {
+            "name": "evidence",
+            "schema": {
+              "type": "array",
+              "maxItems": 16,
+              "items": {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 64
+                  },
+                  "digest": {
+                    "type": "string",
+                    "pattern": "^[0-9a-f]{64}$"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "digest"
+                ],
+                "additionalProperties": false
+              }
+            }
+          },
+          {
+            "name": "expect",
+            "schema": {
+              "type": "array",
+              "items": {
+                "$ref": "#/components/schemas/Expect"
+              }
+            }
+          },
+          {
+            "name": "humanPresence",
+            "schema": {
+              "type": "object",
+              "properties": {
+                "mode": {
+                  "type": "string",
+                  "const": "verified_operation"
+                },
+                "challengeId": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 128
+                }
+              },
+              "required": [
+                "mode",
+                "challengeId"
+              ],
+              "additionalProperties": false
+            }
+          },
+          {
+            "name": "_meta",
+            "schema": {
+              "$ref": "#/components/schemas/Meta"
+            },
+            "description": "Transport metadata; not an application actor field."
+          }
+        ],
+        "resultSchema": {
+          "type": "object",
+          "properties": {
+            "gate": {
+              "$ref": "#/components/schemas/Ref"
+            },
+            "epoch": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "revision": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "status": {
+              "type": "string",
+              "minLength": 1
+            },
+            "observation": {
+              "type": "object",
+              "properties": {
+                "statement": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 128
+                },
+                "key": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "leaves": {
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "minLength": 1
+                  }
+                },
+                "presence": {
+                  "type": "boolean"
+                },
+                "submittedAt": {
+                  "type": "string",
+                  "format": "date-time"
+                }
+              },
+              "required": [
+                "statement",
+                "key",
+                "leaves",
+                "presence",
+                "submittedAt"
+              ],
+              "additionalProperties": false
+            },
+            "decision": {
+              "type": "object",
+              "properties": {
+                "outcome": {
+                  "type": "string",
+                  "enum": [
+                    "success",
+                    "failure"
+                  ]
+                },
+                "action": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "key": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "revision": {
+                  "type": "integer",
+                  "minimum": 1
+                },
+                "decidedAt": {
+                  "type": "string",
+                  "format": "date-time"
+                }
+              },
+              "required": [
+                "outcome",
+                "action",
+                "key",
+                "revision",
+                "decidedAt"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "required": [
+            "gate",
+            "epoch",
+            "revision",
+            "status",
+            "observation"
+          ],
+          "additionalProperties": false
+        },
+        "errors": [
+          "#/components/errors/NotFound",
+          "#/components/errors/Forbidden",
+          "#/components/errors/Unauthenticated",
+          "#/components/errors/InvalidParams",
+          "#/components/errors/PreconditionFailed",
+          "#/components/errors/HumanPresenceRequired",
+          "#/components/errors/IdempotencyKeyReused",
+          "#/components/errors/WriteConflict",
+          "#/components/errors/Busy",
+          "#/components/errors/RateLimited",
+          "#/components/errors/AuthzUnavailable",
+          "#/components/errors/LeaseNotHeld",
+          "#/components/errors/LeaseExpired",
+          "#/components/errors/Unsupported"
         ]
       },
       {
