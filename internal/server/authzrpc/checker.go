@@ -606,6 +606,12 @@ func (c *Checker) Visible(_ context.Context, p model.PrincipalRef, d wire.Method
 		// An explicit typed permit can name a User or a User-sponsored Agent.
 		return p.Kind == "user" || p.Kind == "agent" && p.Sponsor != nil && p.Sponsor.Kind == "user", nil
 	}
+	if d.Name == "gate.attest" {
+		// Bound only by the attest host extension. The explicit attest permits
+		// name people_idp users (approve) and build_issuer services (ci_pass,
+		// ci_fail); the writer still authorizes every call through the chain.
+		return p.Kind == "user" || p.Kind == "service", nil
+	}
 	if d.Permission == "read" {
 		return p.Kind == "user", nil
 	}

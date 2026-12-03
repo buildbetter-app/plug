@@ -106,6 +106,9 @@ func TestTypedVisibleAdvertisesNodeTransitionOnly(t *testing.T) {
 			{wire.MethodDesc{Name: "x.workflow.invoke", Permission: "write"}, []bool{true, true, false, false, false}},
 			{wire.MethodDesc{Name: "bead.get", Permission: "read"}, []bool{true, false, false, false, false}},
 			{wire.MethodDesc{Name: "gate.approve", Permission: "approve"}, []bool{false, false, false, false, false}},
+			// The V1 attestation route is listed for the principal kinds its
+			// explicit permits can name: people_idp users and build_issuer services.
+			{wire.MethodDesc{Name: "gate.attest", Permission: "approve"}, []bool{true, false, false, false, true}},
 			{wire.MethodDesc{Name: "rpc.methods", Permission: "none"}, []bool{true, true, true, true, true}},
 		} {
 			for i, principal := range principals {
