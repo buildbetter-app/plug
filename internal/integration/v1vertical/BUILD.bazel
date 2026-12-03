@@ -1,8 +1,9 @@
 load("@rules_go//go:def.bzl", "go_test")
 
 # The integrated V1 acceptance matrix. Both engines are mandatory: TestMain
-# starts one labelled disposable PostgreSQL container per run, and each cell
-# also runs on a disposable file SQLite store.
+# (v1host.RunWithPostgres) starts one labelled disposable PostgreSQL
+# container per run, and each cell also runs on a disposable file SQLite
+# store.
 go_test(
     name = "v1vertical_test",
     srcs = glob(["*_test.go"]),
@@ -12,10 +13,13 @@ go_test(
         "requires-network",
     ],
     deps = [
-        "//internal/server/transport/httpjson",
+        "//internal/core/model",
+        "//internal/core/ontology",
+        "//internal/core/service",
+        "//internal/integration/v1host",
+        "//internal/server/authzrpc",
+        "//internal/storage/conformance",
         "//internal/storage/driver",
-        "//internal/storage/postgres",
-        "//internal/storage/sqlite",
     ],
 )
 
