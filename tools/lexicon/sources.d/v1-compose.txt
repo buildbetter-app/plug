@@ -21,6 +21,7 @@ internal/integration/v1compose/registry_test.go
 internal/integration/v1compose/state_test.go
 internal/integration/v1compose/store_test.go
 internal/integration/v1compose/trace_test.go
+internal/integration/v1vertical/vc_attest_helpers_test.go
 internal/integration/v1vertical/vc_cells_test.go
 internal/integration/v1vertical/vc_floor_linux_test.go
 internal/integration/v1vertical/vc_floor_other_test.go
