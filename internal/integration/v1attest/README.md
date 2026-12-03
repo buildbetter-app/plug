@@ -133,9 +133,9 @@ PLUG_TEST_CONTAINER_LABEL=$RUN TEST_UNDECLARED_OUTPUTS_DIR=$OUT \
 ```
 
 Select one cell with `-run 'TestAT4'` or `-run 'TestAT6'`, or the whole
-package with `-run .` (all cells on both engines take well under a minute
-on an idle host). Every run writes `v1-attest/cells.json` for both engines
-under its own outputs directory.
+package with `-run .` (every cell on both engines; it took about one
+minute on the shared host). Every run writes `v1-attest/cells.json` for
+both engines under its own outputs directory.
 
 After a killed run, remove only the exact container name recorded in
 `postgres-fixture.json`.
