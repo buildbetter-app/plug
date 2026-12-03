@@ -538,6 +538,23 @@ func (g *dispatchGate) beforeDispatch(ctx context.Context, data []byte) context.
 	return driver.WithWorkflowScopeAuthority(ctx, func(ctx context.Context) error { return plan.check(ctx, fence) })
 }
 
+// onResolving is the owner's TEST-ONLY Hooks.Resolving on the cell's hosts
+// (host bind): it runs the callback set with setResolving, if any.
+func (i *interceptor) onResolving(ctx context.Context) {
+	i.mu.Lock()
+	fn := i.resolving
+	i.mu.Unlock()
+	if fn != nil {
+		fn(ctx)
+	}
+}
+
+func (i *interceptor) setResolving(fn func(context.Context)) {
+	i.mu.Lock()
+	i.resolving = fn
+	i.mu.Unlock()
+}
+
 // rpcMethod returns the method of a single JSON-RPC request body.
 func rpcMethod(data []byte) string {
 	var envelope struct {

@@ -53,6 +53,8 @@ type interceptor struct {
 	admitted  func(context.Context, publication.FrameInfo)
 	dispatch  func(context.Context, []string)
 	admitted2 func(context.Context, []publication.Key, []string)
+	// resolving is the owner's TEST-ONLY Hooks.Resolving (controls_test.go).
+	resolving func(context.Context)
 }
 
 func (i *interceptor) onStaged(ctx context.Context, info publication.FrameInfo) {
@@ -137,7 +139,8 @@ type hostOptions struct {
 	// the request's stop keys, request and connection already bound. A
 	// pre-COMMIT callback it binds with driver.WithWorkflowScopeAuthority
 	// replaces the owner's CheckCommit binding for that request, so such a
-	// callback must call the owner fence's CheckCommit itself.
+	// callback must call the owner's CheckCommit (owner.Owner.CheckCommit:
+	// the fence's check with the owner's typed refusals) itself.
 	beforeDispatch func(context.Context, []byte) context.Context
 }
 
@@ -259,7 +262,7 @@ func (h *host) bind() {
 		Tracer:       h.ownerTracer(),
 		FloorTimeout: h.opts.floorTimeout,
 		Issuers:      map[string]owner.IssuerConfig{"v1fence-issuer": {Key: h.issuer.Public().(ed25519.PublicKey), Namespace: []string{"v1fence-issuer"}}},
-		Hooks:        owner.Hooks{AfterAdmission: h.hooks.onAdmission},
+		Hooks:        owner.Hooks{AfterAdmission: h.hooks.onAdmission, Resolving: h.hooks.onResolving},
 	})
 	if err != nil {
 		h.t.Fatal(err)
