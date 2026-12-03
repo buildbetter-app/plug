@@ -21,9 +21,16 @@ import (
 // credential opens over RPC, attached to a stream or not, halted or not, so
 // ending the session closes them all. A session ends at the earliest of:
 //   - the credential's expiry, when its provider reports one
-//     (authn.Credential.ExpiresAt; reason "token_expired");
+//     (authn.Credential.ExpiresAt; reason "token_expired"). The expiry is
+//     absolute: nothing defers it;
 //   - WatchConfig.SessionTTL without an admission of the credential, whether
-//     or not an expiry is reported (reason "session_idle");
+//     or not an expiry is reported (reason "session_idle"). While an RPC
+//     request holds the session its admission is in flight, so the idle end
+//     waits for it: the request's admission refreshes the idle TTL or ends
+//     the session definitively, and the last such request's release ends a
+//     session whose idle deadline passed without an admission. A stream's
+//     hold defers nothing: an attached stream with no admission for the TTL
+//     ends as idle;
 //   - the first definitive refusal of an admission of the credential:
 //     expired, revoked or unknown at its provider, or stopped. That covers a
 //     re-admission (readmit), the transport's own authentication admission
@@ -80,17 +87,29 @@ type credentialSession struct {
 	expires time.Time
 	// idle is the idle deadline: SessionTTL after the latest admission.
 	idle time.Time
-	// refs counts the requests and streams holding the session; gen counts
-	// acquisitions, so a release never discards a session acquired since.
-	refs  int
-	gen   uint64
-	ended bool
+	// refs counts the requests and streams holding the session, and requests
+	// the RPC requests among them; gen counts acquisitions, so a release
+	// never discards a session acquired since.
+	refs     int
+	requests int
+	gen      uint64
+	ended    bool
 }
 
-// session returns the live session of key, held for one request or stream
-// until release. A new session ends after the idle TTL unless an admission of
-// the credential refreshes it or reports the credential's expiry.
-func (w *Watch) session(key publication.Key) *credentialSession {
+// session returns the live session of key, held for one stream until
+// release(false). A new session ends after the idle TTL unless an admission
+// of the credential refreshes it or reports the credential's expiry.
+func (w *Watch) session(key publication.Key) *credentialSession { return w.hold(key, false) }
+
+// requestSession returns the live session of key, held for one RPC request
+// until release(true). While an RPC request holds the session, its idle
+// deadline does not end it (expire): the request's own admission refreshes
+// the idle TTL or ends the session, and the last request's release ends a
+// session whose idle deadline passed meanwhile. The reported expiry still
+// ends it at once.
+func (w *Watch) requestSession(key publication.Key) *credentialSession { return w.hold(key, true) }
+
+func (w *Watch) hold(key publication.Key, request bool) *credentialSession {
 	now := time.Now()
 	w.sessionMu.Lock()
 	defer w.sessionMu.Unlock()
@@ -105,6 +124,9 @@ func (w *Watch) session(key publication.Key) *credentialSession {
 		s.armLocked(now)
 	}
 	s.refs++
+	if request {
+		s.requests++
+	}
 	s.gen++
 	return s
 }
@@ -167,18 +189,35 @@ func (w *Watch) closeSessions() {
 	}
 }
 
-// deadlineLocked is the earlier of the idle deadline and the reported
-// expiry: a reported expiry never lets a credential's session outlive its
-// idle TTL.
-func (s *credentialSession) deadlineLocked() time.Time {
-	if !s.expires.IsZero() && s.expires.Before(s.idle) {
-		return s.expires
+// deadlineLocked returns the session's next deadline at now and whether it
+// has one: the earlier of the idle deadline and the reported expiry, so a
+// reported expiry never lets a credential's session outlive its idle TTL.
+// An idle deadline that has passed while an RPC request holds the session
+// is left to that request's release (release), so then only the reported
+// expiry, which is absolute, remains.
+func (s *credentialSession) deadlineLocked(now time.Time) (time.Time, bool) {
+	idleCounts := s.requests == 0 || now.Before(s.idle)
+	switch {
+	case !s.expires.IsZero() && (!idleCounts || s.expires.Before(s.idle)):
+		return s.expires, true
+	case idleCounts:
+		return s.idle, true
+	default:
+		return time.Time{}, false
 	}
-	return s.idle
 }
 
+// armLocked arms the session timer at its next deadline, or stops it when
+// there is none.
 func (s *credentialSession) armLocked(now time.Time) {
-	wait := s.deadlineLocked().Sub(now)
+	deadline, ok := s.deadlineLocked(now)
+	if !ok {
+		if s.timer != nil {
+			s.timer.Stop()
+		}
+		return
+	}
+	wait := deadline.Sub(now)
 	if s.timer == nil {
 		s.timer = time.AfterFunc(wait, s.expire)
 		return
@@ -186,9 +225,23 @@ func (s *credentialSession) armLocked(now time.Time) {
 	s.timer.Reset(wait)
 }
 
+// endCauseLocked returns why the session ends at now, or nil while it
+// lives: at or after the reported expiry (token_expired) always, and at or
+// after the idle deadline (session_idle) only while no RPC request holds it.
+func (s *credentialSession) endCauseLocked(now time.Time) error {
+	if !s.expires.IsZero() && !now.Before(s.expires) {
+		return authn.ErrTokenExpired
+	}
+	if s.requests == 0 && !now.Before(s.idle) {
+		return errSessionIdle
+	}
+	return nil
+}
+
 // expire ends the session at its deadline (equality included): with the
 // reason token_expired when the reported expiry was reached, otherwise
-// session_idle. A timer that fires before a deadline that moved re-arms.
+// session_idle. A timer that fires before a deadline that moved, or at an
+// idle deadline while an RPC request holds the session, re-arms instead.
 func (s *credentialSession) expire() {
 	now := time.Now()
 	s.w.sessionMu.Lock()
@@ -196,14 +249,11 @@ func (s *credentialSession) expire() {
 		s.w.sessionMu.Unlock()
 		return
 	}
-	if now.Before(s.deadlineLocked()) {
+	cause := s.endCauseLocked(now)
+	if cause == nil {
 		s.armLocked(now)
 		s.w.sessionMu.Unlock()
 		return
-	}
-	cause := errSessionIdle
-	if !s.expires.IsZero() && !now.Before(s.expires) {
-		cause = authn.ErrTokenExpired
 	}
 	s.endLocked()
 	s.w.sessionMu.Unlock()
@@ -275,14 +325,36 @@ func (s *credentialSession) err() error {
 	return cause
 }
 
-// release ends one request's or stream's hold. The last holder of a session
-// that no watch uses discards it, so a request that opened no watch leaves no
-// session behind. A session with open watches lives until it ends.
-func (s *credentialSession) release() {
+// release ends one stream's or, with request, one RPC request's hold. The
+// last RPC request to release a session whose idle deadline passed while
+// requests held it, without an admission refreshing it since, ends the
+// session as idle (session_idle), closing every watch opened under it. The
+// last holder of a session that no watch uses discards it, so a request that
+// opened no watch leaves no session behind. A session with open watches
+// lives until it ends.
+func (s *credentialSession) release(request bool) {
 	w := s.w
+	now := time.Now()
 	w.sessionMu.Lock()
 	s.refs--
-	if s.refs > 0 || s.ended {
+	if request {
+		s.requests--
+	}
+	if s.ended {
+		w.sessionMu.Unlock()
+		return
+	}
+	if request && s.requests == 0 {
+		if cause := s.endCauseLocked(now); cause != nil {
+			s.endLocked()
+			w.sessionMu.Unlock()
+			s.finish(cause)
+			return
+		}
+		// The idle deadline the request deferred is the timer's again.
+		s.armLocked(now)
+	}
+	if s.refs > 0 {
 		w.sessionMu.Unlock()
 		return
 	}
@@ -311,6 +383,9 @@ type bearerCredential struct {
 	admission *authn.Authenticator
 	// session is the credential's watch session; nil without a transport.
 	session *credentialSession
+	// request reports an RPC request's hold of the session (requestSession);
+	// false for a stream's hold (Watch.session).
+	request bool
 
 	mu sync.Mutex
 	// principal is the canonical encoding of the principal the bearer was
@@ -320,15 +395,17 @@ type bearerCredential struct {
 
 type bearerCredentialKey struct{}
 
-// bearerCredential binds the bearer of one request or stream to its
-// credential's watch session. The caller must release it.
+// bearerCredential binds the bearer of one RPC request to its credential's
+// watch session, held for the request (requestSession), so the session's idle
+// deadline cannot end it while the request's admission is in flight. The
+// caller must release it.
 func (o *Owner) bearerCredential(key publication.Key, token string) *bearerCredential {
-	c := &bearerCredential{o: o, key: key, token: token}
+	c := &bearerCredential{o: o, key: key, token: token, request: true}
 	if w := o.watchTransport(); w != nil {
 		w.mu.Lock()
 		c.admission = w.admission
 		w.mu.Unlock()
-		c.session = w.session(key)
+		c.session = w.requestSession(key)
 	}
 	return c
 }
@@ -344,7 +421,7 @@ func bearerCredentialFrom(ctx context.Context) *bearerCredential {
 
 func (c *bearerCredential) release() {
 	if c != nil && c.session != nil {
-		c.session.release()
+		c.session.release(c.request)
 	}
 }
 

@@ -316,7 +316,9 @@ func (o *Owner) commitStop(ctx context.Context, term authorityfloor.TermReceipt,
 	}
 	// One stop-path journal publication at a time: concurrent stops queue
 	// here within their own budget rather than racing the journal's
-	// optimistic checkpoint CAS.
+	// optimistic checkpoint CAS. The floor sender's confirmation takes the
+	// slot only around its write transaction (confirm), so a stop never
+	// waits here for a confirmation's reads.
 	if err := o.journalSlot.acquire(ctx); err != nil {
 		return stopEntry{}, false, err
 	}
@@ -396,18 +398,41 @@ func (o *Owner) answer(ctx context.Context, stop stopEntry, replayed bool) (Stop
 
 // Bounded backoff of the floor sender after an outage: the next pass starts
 // no earlier than the backoff after a failed one. It doubles from
-// floorBackoffMin up to floorBackoffMax (and at most a quarter of
-// FloorTimeout), and a pass that succeeds resets it.
+// floorBackoffMin up to its bound (floorBackoffBound: floorBackoffMax, and
+// at most a quarter of FloorTimeout), and a pass that succeeds resets it.
+// While an outage may have left entries unconfirmed, the sender also
+// resumes on its own, without a signal, one full bound after the failed
+// pass (Authority §5.4: bounded backoff on outages, resuming from the
+// durable confirmed high-water).
 const (
 	floorBackoffMin = 25 * time.Millisecond
 	floorBackoffMax = 400 * time.Millisecond
 )
 
+// floorBackoffBound is the bound of the sender's backoff and the delay of an
+// unsignalled resume.
+func (o *Owner) floorBackoffBound() time.Duration {
+	return min(floorBackoffMax, max(o.cfg.FloorTimeout/4, floorBackoffMin))
+}
+
+// senderStep bounds one store step of the floor sender, the journal load of
+// a pass or one confirmation, by the journal publication budget on the
+// owner lifetime. A store read that never answers (for example on a
+// black-holed connection) then ends the pass as an outage at that bound
+// instead of holding the sender, and with it Recover and Close, until the
+// connection gives up.
+func (o *Owner) senderStep(life context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(life, o.journal.publicationBudget())
+}
+
 // floorSender is the owner's single floor sender (Authority §5.4, Storage
 // M3's separately scheduled owner reconciler). Request paths only signal it
 // and wait, within their own budget, for their entry's confirmation. At most
 // one goroutine runs passes, on the owner-lifetime context and under o.send;
-// every signal made while a pass runs is served by one later pass. The zero
+// every signal made while a pass runs is served by one later pass. A pass
+// that ends in an outage keeps a later pass scheduled with bounded backoff
+// even when no signal is pending, until a pass succeeds, a continuity fault
+// stops the sender for the operator, or the owner lifetime ends. The zero
 // value is ready.
 type floorSender struct {
 	mu sync.Mutex
@@ -422,11 +447,20 @@ type floorSender struct {
 	// read or confirmed. Confirmation is monotone, so it only grows.
 	confirmed map[string]bool
 	// changed is closed (and replaced) whenever the sender learns of a new
-	// confirmation or a pass finishes.
+	// confirmation, a pass finishes or the sender stops.
 	changed chan struct{}
 	// notBefore and backoff bound the pass rate after an outage.
 	notBefore time.Time
 	backoff   time.Duration
+	// resume is set while the last pass ended in an outage, so entries may
+	// still be unconfirmed: the sender runs its next pass at resumeAt even
+	// without a signal.
+	resume   bool
+	resumeAt time.Time
+	// wake is closed (and cleared) by the next signal: a sender waiting for
+	// its unsignalled resume then runs the signalled pass after the current
+	// backoff instead.
+	wake chan struct{}
 }
 
 // changedLocked returns the channel closed at the next change.
@@ -468,13 +502,18 @@ func (s *floorSender) observe(stops ...stopEntry) {
 
 // signalFloor asks the sender for a pass over every pending stop and returns
 // the signal's generation. It starts the sender goroutine unless one runs
-// or the owner lifetime has ended.
+// or the owner lifetime has ended, and wakes a sender that waits for its
+// unsignalled resume.
 func (o *Owner) signalFloor() uint64 {
 	life := o.life.context()
 	s := &o.sender
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.requested++
+	if s.wake != nil {
+		close(s.wake)
+		s.wake = nil
+	}
 	if !s.running && life.Err() == nil {
 		s.running = true
 		go o.runFloorSender(life)
@@ -482,41 +521,104 @@ func (o *Owner) signalFloor() uint64 {
 	return s.requested
 }
 
-// runFloorSender runs passes while signals are outstanding, then exits.
+// runFloorSender runs passes while signals are outstanding or an outage
+// left a resume scheduled, and exits when neither holds or the owner
+// lifetime ends. A signalled pass starts no earlier than the backoff after
+// a failed pass; an unsignalled resume waits one full backoff bound, and a
+// signal during that wait wakes it.
 func (o *Owner) runFloorSender(life context.Context) {
 	s := &o.sender
 	for {
 		s.mu.Lock()
-		if s.completed >= s.requested || life.Err() != nil {
+		signalled := s.completed < s.requested
+		if life.Err() != nil || !signalled && !s.resume {
 			s.running = false
 			s.broadcastLocked()
 			s.mu.Unlock()
 			return
 		}
-		generation, delay := s.requested, time.Until(s.notBefore)
+		at, wake := s.notBefore, (<-chan struct{})(nil)
+		if !signalled {
+			at = s.resumeAt
+			if s.wake == nil {
+				s.wake = make(chan struct{})
+			}
+			wake = s.wake
+		}
 		s.mu.Unlock()
-		if delay > 0 {
+		if delay := time.Until(at); delay > 0 {
 			timer := time.NewTimer(delay)
 			select {
 			case <-timer.C:
+			case <-wake:
 			case <-life.Done():
-				timer.Stop()
 			}
+			timer.Stop()
+			continue
 		}
+		s.mu.Lock()
+		generation := s.requested
+		s.mu.Unlock()
 		err := life.Err()
 		if err == nil {
 			err = o.floorPass(life)
 		}
 		s.mu.Lock()
-		s.completed, s.result = generation, err
-		if err == nil || errors.Is(err, ErrFloorContinuity) {
-			s.backoff, s.notBefore = 0, time.Time{}
-		} else {
-			s.backoff = min(max(2*s.backoff, floorBackoffMin), floorBackoffMax, max(o.cfg.FloorTimeout/4, floorBackoffMin))
-			s.notBefore = time.Now().Add(s.backoff)
-		}
+		s.finishLocked(generation, err, o.floorBackoffBound(), time.Now())
 		s.broadcastLocked()
 		s.mu.Unlock()
+	}
+}
+
+// finishLocked records the outcome of the pass that served every signal up
+// to generation and schedules what follows it:
+//   - a pass that succeeds confirmed every entry it read, so it resets the
+//     backoff and schedules nothing (a later stop signals again);
+//   - a continuity fault (ErrContinuity: the registry refused or mis-signed
+//     an exact local entry, latching admission, or the local journal
+//     disagrees with itself) is not an outage: retrying cannot clear it, so
+//     no resume is scheduled and only a later signal, after the operator's
+//     recovery, starts a pass. A floor continuity fault also resets the
+//     backoff;
+//   - any other failure is an outage (an unavailable registry, or a journal
+//     load or confirmation that failed or timed out at its senderStep
+//     bound): entries may be unconfirmed, so the backoff doubles up to bound
+//     and a resume is scheduled one full bound after now.
+func (s *floorSender) finishLocked(generation uint64, err error, bound time.Duration, now time.Time) {
+	s.completed, s.result = generation, err
+	if err == nil || errors.Is(err, ErrFloorContinuity) {
+		s.backoff, s.notBefore = 0, time.Time{}
+	} else {
+		s.backoff = min(max(2*s.backoff, floorBackoffMin), bound)
+		s.notBefore = now.Add(s.backoff)
+	}
+	s.resume = err != nil && !errors.Is(err, ErrContinuity)
+	s.resumeAt = time.Time{}
+	if s.resume {
+		s.resumeAt = now.Add(bound)
+	}
+}
+
+// awaitSenderStopped waits, within ctx, until no sender goroutine runs.
+// Close calls it once the owner lifetime has ended: a sender waiting for a
+// pass or for o.send stops at once, a pass in a store read or a floor call
+// ends with the lifetime, and a confirmation's write transaction within the
+// journal publication budget.
+func (o *Owner) awaitSenderStopped(ctx context.Context) {
+	s := &o.sender
+	for {
+		s.mu.Lock()
+		if !s.running {
+			s.mu.Unlock()
+			return
+		}
+		changed := s.changedLocked()
+		s.mu.Unlock()
+		select {
+		case <-changed:
+		case <-ctx.Done():
+			return
+		}
 	}
 }
 
@@ -596,11 +698,17 @@ func (o *Owner) flushFloor(ctx context.Context) error {
 // fence, verifies each signed receipt against the exact local outbox entry,
 // and persists each confirmation in its own fenced control transaction. It
 // stops at the first failure, leaving later entries pending. ctx is the
-// owner lifetime, never a caller's context.
+// owner lifetime, never a caller's context. The journal load and each
+// confirmation are bounded on it (senderStep), each floor call by
+// FloorTimeout, so a pass that holds o.send always ends.
 func (o *Owner) floorPass(ctx context.Context) error {
-	o.send.Lock()
-	defer o.send.Unlock()
-	state, err := o.journal.load(ctx)
+	if err := o.send.acquire(ctx); err != nil {
+		return err
+	}
+	defer o.send.release()
+	loadCtx, cancel := o.senderStep(ctx)
+	state, err := o.journal.load(loadCtx)
+	cancel()
 	if err != nil {
 		return err
 	}
@@ -661,14 +769,19 @@ func (o *Owner) continuityFault(ctx context.Context, stop stopEntry, cause error
 
 // confirm persists the verified receipt of stop in its own fenced control
 // transaction and returns the confirmed entry. Confirmations are strictly in
-// journal order; an already confirmed entry is returned unchanged.
-func (o *Owner) confirm(ctx context.Context, stop stopEntry, receipt authorityfloor.AppendReceipt) (stopEntry, error) {
-	if err := o.journalSlot.acquire(ctx); err != nil {
-		return stopEntry{}, err
-	}
-	defer o.journalSlot.release()
+// journal order; an already confirmed entry is returned unchanged. life is
+// the owner lifetime. The confirmation runs within one senderStep bound:
+// its reads before the transaction end with it, and it takes journalSlot
+// within it only around its write transaction (journal.mutateHolding), so a
+// new stop never queues behind a confirmation whose reads stall. A stop
+// that commits between those reads and the transaction makes the
+// confirmation's checkpoint CAS conflict, and mutate retries it from a
+// fresh read.
+func (o *Owner) confirm(life context.Context, stop stopEntry, receipt authorityfloor.AppendReceipt) (stopEntry, error) {
+	ctx, cancel := o.senderStep(life)
+	defer cancel()
 	var confirmed stopEntry
-	_, _, err := o.journal.mutate(ctx, publication.CommitIntent{Control: true, Method: "owner.confirm", Request: stop.StopID}, ownerPrincipal, func(state *journalState, _ *publication.CommitGate) (bool, error) {
+	_, _, err := o.journal.mutateHolding(ctx, o.journalSlot.hold, publication.CommitIntent{Control: true, Method: "owner.confirm", Request: stop.StopID}, ownerPrincipal, func(state *journalState, _ *publication.CommitGate) (bool, error) {
 		for i := range state.Stops {
 			current := &state.Stops[i]
 			if current.StopID != stop.StopID {
@@ -792,6 +905,14 @@ func (s *slot) acquire(ctx context.Context) error {
 }
 
 func (s *slot) release() { <-s.ch }
+
+// hold acquires the slot within ctx and returns its release.
+func (s *slot) hold(ctx context.Context) (func(), error) {
+	if err := s.acquire(ctx); err != nil {
+		return nil, err
+	}
+	return s.release, nil
+}
 
 // ---- issuer credential namespaces ----
 

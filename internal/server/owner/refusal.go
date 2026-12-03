@@ -25,8 +25,17 @@ import (
 //   - a term that is not open, or latched admission, is a retryable
 //     lease_not_held, as the release refusals answer;
 //   - a stopped key is unauthenticated.
+//
+// A check that passes is recorded on the request's cell (rpcRequest.checked,
+// found through the commit's own context), so a release whose bearer cannot
+// be re-admitted never answers a published result as if nothing happened
+// (releaseFrame).
 func (o *Owner) checkCommit(ctx context.Context) error {
-	return commitRefusal(o.fence.CheckCommit(ctx))
+	err := commitRefusal(o.fence.CheckCommit(ctx))
+	if err == nil {
+		requestCell(ctx).commitChecked()
+	}
+	return err
 }
 
 // commitRefusalHint completes the hint of a deadline or capacity refusal of

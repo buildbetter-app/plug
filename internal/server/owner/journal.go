@@ -297,8 +297,20 @@ const mutateAttempts = 8
 // resolved rollback returns ErrNotPublished, and an outcome that cannot be
 // decided returns the original error with admission still latched.
 func (j *journal) mutate(ctx context.Context, intent publication.CommitIntent, principal model.PrincipalRef, change func(*journalState, *publication.CommitGate) (bool, error)) (journalState, bool, error) {
+	return j.mutateHolding(ctx, nil, intent, principal, change)
+}
+
+// mutateHolding is mutate for a publisher that serializes with other
+// journal publishers only around its write transaction. hold, when not nil,
+// is acquired within ctx after the reads before each transaction and
+// released when that publication, including the resolution of an unknown
+// outcome, has ended. A read that stalls therefore never holds what hold
+// serializes; a publication that commits between those reads and the
+// transaction makes the checkpoint CAS conflict, which retries from a fresh
+// read like any other conflict.
+func (j *journal) mutateHolding(ctx context.Context, hold func(context.Context) (func(), error), intent publication.CommitIntent, principal model.PrincipalRef, change func(*journalState, *publication.CommitGate) (bool, error)) (journalState, bool, error) {
 	for attempt := 1; ; attempt++ {
-		state, changed, err := j.mutateOnce(ctx, intent, principal, change)
+		state, changed, err := j.mutateOnce(ctx, hold, intent, principal, change)
 		if errors.Is(err, driver.ErrCheckpointConflict) && attempt < mutateAttempts && ctx.Err() == nil {
 			continue
 		}
@@ -306,7 +318,7 @@ func (j *journal) mutate(ctx context.Context, intent publication.CommitIntent, p
 	}
 }
 
-func (j *journal) mutateOnce(caller context.Context, intent publication.CommitIntent, principal model.PrincipalRef, change func(*journalState, *publication.CommitGate) (bool, error)) (journalState, bool, error) {
+func (j *journal) mutateOnce(caller context.Context, hold func(context.Context) (func(), error), intent publication.CommitIntent, principal model.PrincipalRef, change func(*journalState, *publication.CommitGate) (bool, error)) (journalState, bool, error) {
 	if j.fence == nil {
 		return journalState{}, false, errors.New("owner: the journal has no publication fence")
 	}
@@ -342,6 +354,13 @@ func (j *journal) mutateOnce(caller context.Context, intent publication.CommitIn
 	body, err := json.Marshal(state)
 	if err != nil {
 		return journalState{}, false, err
+	}
+	if hold != nil {
+		release, err := hold(caller)
+		if err != nil {
+			return journalState{}, false, err
+		}
+		defer release()
 	}
 	// The last use of the caller's context: it must still be waiting, with
 	// budget left (checked on the caller itself; the read context ends after
