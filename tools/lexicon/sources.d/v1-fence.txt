@@ -58,6 +58,7 @@ internal/integration/v1fence/stop_queue_test.go
 internal/integration/v1fence/stop_test.go
 internal/integration/v1fence/store_test.go
 internal/integration/v1fence/term_test.go
+internal/integration/v1fence/transient_test.go
 internal/server/authn/credential.go
 internal/server/authn/credential_test.go
 internal/server/owner/BUILD.bazel

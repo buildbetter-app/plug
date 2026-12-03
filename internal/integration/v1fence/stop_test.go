@@ -100,7 +100,10 @@ func openWatch(t *testing.T, h *host, c *conn, token, label string) (subscriptio
 func createBead(t *testing.T, h *host, c *conn, token, label, title string) wireCall {
 	t.Helper()
 	h.renew()
-	call := c.call(token, label, "bead.create", map[string]any{"type": "issue", "fields": map[string]any{"title": title}},
+	// Setup, not the behaviour under test: a transient time-limit refusal is
+	// resent under the classified, zero-write-proven, recorded rules of
+	// setupCall (transient_test.go).
+	call := setupCall(t, h, c, token, label, "bead.create", map[string]any{"type": "issue", "fields": map[string]any{"title": title}},
 		map[string]any{"project": project, "idempotencyKey": idem(label + ":" + title), "return": "full"})
 	if call.Status != http.StatusOK || call.Reply.Error != nil {
 		t.Fatalf("create %s: %s", title, describe(call))

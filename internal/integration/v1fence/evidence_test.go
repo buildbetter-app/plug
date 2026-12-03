@@ -41,6 +41,10 @@ type cellRecord struct {
 	Finished time.Time         `json:"finished"`
 	Files    map[string]string `json:"files"`
 	Notes    []string          `json:"notes"`
+	// TransientRefusals counts the transient time-limit refusals that
+	// setupCall classified and resent for this cell's setup steps; every
+	// refusal it saw is in transient-refusals.json.
+	TransientRefusals int `json:"transient_refusals"`
 }
 
 func outputRoot(t *testing.T) string {
@@ -134,12 +138,22 @@ func (e *evidence) finish() {
 	for name, value := range extra {
 		e.writeQuiet(name, value())
 	}
+	transient := transientLogFor(e.t).all()
+	retried := 0
+	for _, note := range transient {
+		if note.Transient {
+			retried++
+		}
+	}
+	if len(transient) != 0 {
+		e.writeQuiet("transient-refusals", transient)
+	}
 	status := "PASS"
 	if e.t.Failed() {
 		status = "RED"
 	}
 	e.mu.Lock()
-	record := cellRecord{Cell: e.cell, Engine: e.engine, Test: e.t.Name(), Status: status, Started: e.start, Finished: time.Now().UTC(), Files: map[string]string{}, Notes: append([]string(nil), e.notes...)}
+	record := cellRecord{Cell: e.cell, Engine: e.engine, Test: e.t.Name(), Status: status, Started: e.start, Finished: time.Now().UTC(), Files: map[string]string{}, Notes: append([]string(nil), e.notes...), TransientRefusals: retried}
 	for name, sum := range e.files {
 		record.Files[name] = sum
 	}
