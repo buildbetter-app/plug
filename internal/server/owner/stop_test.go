@@ -956,6 +956,9 @@ func TestConcurrentStopsWaitBoundedlyOnOneSender(t *testing.T) {
 			defer wg.Done()
 			replies[i], errs[i] = f.selfStop(f.ctx, tokens[i], fmt.Sprintf("p8-%02d", i), nil)
 		}()
+		// A short stagger keeps authentication (50 ms budget) out of a burst;
+		// every stop still waits on the stalled floor at the same time.
+		time.Sleep(5 * time.Millisecond)
 	}
 	waitUntil(t, "every deny", 30*time.Second, func() bool {
 		_, _, denies := effects(f.recorder.Events())

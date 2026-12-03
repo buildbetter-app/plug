@@ -122,13 +122,32 @@ func TestF4StopQueue(t *testing.T) {
 		base, _ := h.journalCheckpoint()
 		floor.pause(t)
 
-		// 1. Concurrent stops against the paused registry.
+		// 1. Concurrent stops against the paused registry. They start 10 ms
+		// apart, so authentication sees no burst, and all of them wait on the
+		// floor at once.
 		results := make(chan queuedCall, stops)
 		for i := range tokens {
 			go func() {
 				call, err := conns[i].callE(tokens[i], labels[i], owner.StopMethod, map[string]any{"statusSecret": secret(labels[i])}, map[string]any{"idempotencyKey": idem(labels[i])})
 				results <- queuedCall{label: labels[i], call: call, err: err}
 			}()
+			time.Sleep(10 * time.Millisecond)
+		}
+		answered := map[string]owner.StopStatus{}
+		var slowest time.Duration
+		// accept requires one stop's answer to be the durable floor-pending
+		// status within the bound.
+		accept := func(got queuedCall) {
+			t.Helper()
+			if got.err != nil {
+				t.Fatalf("stop %s: %v", got.label, got.err)
+			}
+			status := decodeResult[owner.StopStatus](t, got.call)
+			if status.Status != owner.StatusFloorPending || status.Confirmed || status.Sequence == 0 || status.Sequence > stops || got.latency() > limit {
+				t.Fatalf("stop %s = %+v after %v, want the floor-pending status within %v", got.label, status, got.latency(), limit)
+			}
+			answered[got.label] = status
+			slowest = max(slowest, got.latency())
 		}
 		keys := map[publication.Key]bool{}
 		for _, token := range tokens {
@@ -136,6 +155,17 @@ func TestF4StopQueue(t *testing.T) {
 		}
 		deadline := time.Now().Add(60 * time.Second)
 		for {
+			// An answer that arrives before every deny is installed must
+			// already be the floor-pending status: a refused stop fails here
+			// at once instead of leaving its deny missing.
+			for drained := false; !drained; {
+				select {
+				case got := <-results:
+					accept(got)
+				default:
+					drained = true
+				}
+			}
 			installed := 0
 			for _, event := range recorder.Events() {
 				if event.Kind == publication.EventDenyInstalled && len(event.Keys) == 1 && keys[event.Keys[0]] {
@@ -171,19 +201,8 @@ func TestF4StopQueue(t *testing.T) {
 			t.Fatalf("unrelated reader while stops wait: %s", describe(read))
 		}
 
-		answered := map[string]owner.StopStatus{}
-		var slowest time.Duration
-		for range stops {
-			got := <-results
-			if got.err != nil {
-				t.Fatalf("stop %s: %v", got.label, got.err)
-			}
-			status := decodeResult[owner.StopStatus](t, got.call)
-			if status.Status != owner.StatusFloorPending || status.Confirmed || status.Sequence == 0 || status.Sequence > stops || got.latency() > limit {
-				t.Fatalf("stop %s = %+v after %v, want the floor-pending status within %v", got.label, status, got.latency(), limit)
-			}
-			answered[got.label] = status
-			slowest = max(slowest, got.latency())
+		for len(answered) < stops {
+			accept(<-results)
 		}
 		var slowestPoll time.Duration
 		for range polls {
