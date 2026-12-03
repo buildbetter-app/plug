@@ -9,9 +9,12 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"slices"
 	"strings"
+	"sync/atomic"
 	"time"
 
+	"github.com/buildbetter-app/plugs/internal/api/wire"
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/core/publication"
 	"github.com/buildbetter-app/plugs/internal/server/authn"
@@ -105,10 +108,12 @@ func copyHeader(dst, src http.Header) {
 }
 
 // rpcCall is one JSON-RPC call of a request body: its raw id (nil when the
-// call has none) and its method name.
+// call has none), its method name and the idempotency key of its
+// params._meta ("" when it carries none).
 type rpcCall struct {
-	id     json.RawMessage
-	method string
+	id             json.RawMessage
+	method         string
+	idempotencyKey string
 }
 
 // requestCalls returns the JSON-RPC calls of a request body and whether it
@@ -129,13 +134,28 @@ func requestCalls(body []byte) ([]rpcCall, bool) {
 		var envelope struct {
 			ID     json.RawMessage `json:"id"`
 			Method string          `json:"method"`
+			Params json.RawMessage `json:"params"`
 		}
 		if json.Unmarshal(raw, &envelope) != nil {
 			return nil, batch
 		}
-		calls = append(calls, rpcCall{id: envelope.ID, method: envelope.Method})
+		calls = append(calls, rpcCall{id: envelope.ID, method: envelope.Method, idempotencyKey: metaIdempotencyKey(envelope.Params)})
 	}
 	return calls, batch
+}
+
+// metaIdempotencyKey returns the idempotency key of one call's params
+// exactly as the dispatcher reads it: params._meta decoded into wire.Meta,
+// keeping what decoded. It is "" when the params carry none.
+func metaIdempotencyKey(params json.RawMessage) string {
+	if len(params) == 0 {
+		return ""
+	}
+	var envelope struct {
+		Meta wire.Meta `json:"_meta"`
+	}
+	_ = json.Unmarshal(params, &envelope)
+	return envelope.Meta.IdempotencyKey
 }
 
 // callMethods returns the method names of calls, nil for no calls (a
@@ -152,41 +172,131 @@ func callMethods(calls []rpcCall) []string {
 }
 
 // rpcRequest is the request-scoped cell the dispatch seam fills with the
-// validated request's calls.
+// validated request's calls. checked records that a commit of the request
+// passed the owner's pre-COMMIT check (checkCommit, which marks it from the
+// commit's own context).
 type rpcRequest struct {
 	calls   []rpcCall
 	methods []string
 	batch   bool
+	checked atomic.Bool
 }
 
-// method names the call that the response element with id answers: the
+// call returns the call that the response element with id answers: the
 // single call of a request, or the batch call with the same raw id (the
-// dispatcher echoes the request's id bytes). Otherwise it names every method
-// of the request.
+// dispatcher echoes the request's id bytes). It is nil when none matches.
+func (r *rpcRequest) call(id json.RawMessage) *rpcCall {
+	if r == nil {
+		return nil
+	}
+	if !r.batch && len(r.calls) == 1 {
+		return &r.calls[0]
+	}
+	for i := range r.calls {
+		if len(id) != 0 && bytes.Equal(bytes.TrimSpace(r.calls[i].id), bytes.TrimSpace(id)) {
+			return &r.calls[i]
+		}
+	}
+	return nil
+}
+
+// method names the call that the response element with id answers (call).
+// Otherwise it names every method of the request.
 func (r *rpcRequest) method(id json.RawMessage) string {
 	if r == nil {
 		return ""
 	}
-	if !r.batch && len(r.calls) == 1 {
-		return r.calls[0].method
-	}
-	for _, call := range r.calls {
-		if len(id) != 0 && bytes.Equal(bytes.TrimSpace(call.id), bytes.TrimSpace(id)) {
-			return call.method
-		}
+	if call := r.call(id); call != nil {
+		return call.method
 	}
 	return strings.Join(r.methods, ",")
 }
 
+// commitChecked records that a commit of the request passed the owner's
+// pre-COMMIT check. A nil cell (a commit outside an /rpc/v1 request)
+// records nothing.
+func (r *rpcRequest) commitChecked() {
+	if r != nil {
+		r.checked.Store(true)
+	}
+}
+
+// publishedResult is the buffered result of a request whose commit was
+// published.
+type publishedResult struct {
+	// methods names the calls whose response elements carry a result.
+	methods string
+	// idempotencyKey is the one idempotency key those calls carry: "" when
+	// they carry none, or more than one.
+	idempotencyKey string
+}
+
+// published reports the published result of a buffered response body (a
+// single response object or a batch array): a commit of the request passed
+// the owner's pre-COMMIT check, and at least one response element carries a
+// result, not an error. A request whose commit never passed the check (a
+// read, or a write refused before COMMIT), a response that carries only
+// errors and a malformed body report nothing published.
+func (r *rpcRequest) published(body []byte) (publishedResult, bool) {
+	if r == nil || !r.checked.Load() {
+		return publishedResult{}, false
+	}
+	body = bytes.TrimSpace(body)
+	elements := []json.RawMessage{body}
+	if len(body) > 0 && body[0] == '[' {
+		if json.Unmarshal(body, &elements) != nil {
+			return publishedResult{}, false
+		}
+	}
+	var methods []string
+	keys := map[string]bool{}
+	for _, element := range elements {
+		var response map[string]json.RawMessage
+		if json.Unmarshal(element, &response) != nil {
+			continue
+		}
+		if _, result := response["result"]; !result {
+			continue
+		}
+		if _, failed := response["error"]; failed {
+			continue
+		}
+		if method := r.method(response["id"]); !slices.Contains(methods, method) {
+			methods = append(methods, method)
+		}
+		if call := r.call(response["id"]); call != nil && call.idempotencyKey != "" {
+			keys[call.idempotencyKey] = true
+		}
+	}
+	if len(methods) == 0 {
+		return publishedResult{}, false
+	}
+	result := publishedResult{methods: strings.Join(methods, ",")}
+	if len(keys) == 1 {
+		for key := range keys {
+			result.idempotencyKey = key
+		}
+	}
+	return result, true
+}
+
 type rpcRequestKey struct{}
+
+// requestCell returns the request cell serveRPC bound to ctx, or nil.
+func requestCell(ctx context.Context) *rpcRequest {
+	cell, _ := ctx.Value(rpcRequestKey{}).(*rpcRequest)
+	return cell
+}
 
 // beforeDispatch is the owner's httpjson BeforeDispatch seam. It runs after
 // authentication admission (including the stop-set check) and request
-// validation, with the bytes the transport read under its own limits.
+// validation, with the bytes the transport read under its own limits. It
+// fills the request cell with the request's calls: their ids, methods and
+// idempotency keys.
 func (o *Owner) beforeDispatch(ctx context.Context, data []byte) context.Context {
 	calls, batch := requestCalls(data)
 	methods := callMethods(calls)
-	if cell, ok := ctx.Value(rpcRequestKey{}).(*rpcRequest); ok && cell != nil {
+	if cell := requestCell(ctx); cell != nil {
 		cell.calls, cell.methods, cell.batch = calls, methods, batch
 	}
 	keys := publication.KeysFrom(ctx)
@@ -345,12 +455,35 @@ func (o *Owner) release(ctx context.Context, w http.ResponseWriter, buffer *resp
 // precedence over a size or capacity refusal (stageRefusal). Admission and
 // the write are bound to the request's context, so a caller that went away
 // is refused as cancelled and receives nothing.
+//
+// An unavailable provider is answered with the bare retryable
+// authn_unavailable refusal only when the request published nothing. When
+// the request's commit was published (rpcRequest.published: a commit of the
+// request passed the owner's pre-COMMIT check and the response carries a
+// result), the bearer is re-admitted again with bounded backoff within the
+// frame's own deadline (readmitPublished), and a provider that stays
+// unavailable is answered with the typed committed-outcome control response
+// (answerWithheld), never with a refusal that reads as if nothing happened.
 func (o *Owner) releaseFrame(ctx context.Context, w http.ResponseWriter, header http.Header, body []byte, frame publication.Frame) {
 	frame.Bytes = body
 	if credential := bearerCredentialFrom(ctx); credential != nil && containsKey(frame.Keys, credential.key) {
+		started := time.Now()
 		notAfter, err := credential.readmit(ctx)
+		var result publishedResult
+		published := false
+		if errors.Is(err, authn.ErrUnavailable) {
+			if result, published = requestCell(ctx).published(body); published {
+				notAfter, err = o.readmitPublished(ctx, credential, frame, started, err)
+			}
+		}
 		if err != nil {
 			o.trace(publication.Event{Kind: EventCredentialRefused, Route: frame.Route, Connection: frame.Connection, Stream: frame.Stream, Sequence: frame.Sequence, Keys: frame.Keys, Error: endReason(err)})
+			if published && errors.Is(err, authn.ErrUnavailable) {
+				o.trace(publication.Event{Kind: EventResultWithheld, Route: frame.Route, Connection: frame.Connection, Stream: frame.Stream, Sequence: frame.Sequence, Keys: frame.Keys,
+					Method: result.methods, Error: endReason(err), Detail: result.idempotencyKey, WaitNanos: time.Since(started).Nanoseconds()})
+				o.answerWithheld(w, result.idempotencyKey)
+				return
+			}
 			o.refuse(w, err)
 			return
 		}
@@ -395,6 +528,96 @@ func (o *Owner) releaseFrame(ctx context.Context, w http.ResponseWriter, header 
 	if err != nil && !begun {
 		o.refuse(w, o.credentialExpired(frame.NotAfter, err))
 	}
+}
+
+// EventResultWithheld reports an /rpc/v1 result whose commit was published
+// and whose bearer the provider could still not re-admit when the frame's
+// deadline passed: the owner withheld the result and answered the typed
+// committed-outcome control response instead (answerWithheld). It follows
+// the frame's EventCredentialRefused. Route, Connection, Stream (the request
+// nonce) and Sequence name the frame, Keys its credential key, Method the
+// calls whose response elements carried a result, Error the refusal
+// ("authn_unavailable"), Detail the request's idempotency key ("" when it
+// has none) and WaitNanos the time spent re-admitting the bearer. It carries
+// no result bytes.
+const EventResultWithheld = "result_withheld"
+
+// Waits between the re-admissions of a published result (readmitPublished):
+// the first wait, doubled after every unavailable answer up to the cap.
+const (
+	readmitBackoffFirst = 10 * time.Millisecond
+	readmitBackoffCap   = 250 * time.Millisecond
+)
+
+// readmitPublished keeps re-admitting the bearer of a request whose commit
+// was published, after its re-admission found the provider unavailable
+// (err). It asks again after waits that double from readmitBackoffFirst up
+// to readmitBackoffCap until an admission succeeds or is definitively
+// refused, the caller goes away, or the frame's own deadline passes: the
+// earlier of its NotAfter and its lifetime (its Lifetime, capped by the
+// fence's FrameLifetime) counted from started, when the re-admission began.
+// The deadline bounds every attempt, and none starts at or after it. It
+// returns the last answer: authn.ErrUnavailable while the provider stays
+// unavailable, publication.ErrCancelled for a caller that went away.
+func (o *Owner) readmitPublished(ctx context.Context, credential *bearerCredential, frame publication.Frame, started time.Time, err error) (time.Time, error) {
+	lifetime := o.fence.Config().FrameLifetime
+	if frame.Lifetime > 0 && frame.Lifetime < lifetime {
+		lifetime = frame.Lifetime
+	}
+	deadline := started.Add(lifetime)
+	if !frame.NotAfter.IsZero() {
+		// NotAfter is on the fence's clock, the waits on the wall clock.
+		if end := time.Now().Add(frame.NotAfter.Sub(o.clock())); end.Before(deadline) {
+			deadline = end
+		}
+	}
+	bounded, cancel := context.WithDeadline(ctx, deadline)
+	defer cancel()
+	for wait := readmitBackoffFirst; errors.Is(err, authn.ErrUnavailable); wait = min(2*wait, readmitBackoffCap) {
+		timer := time.NewTimer(wait)
+		select {
+		case <-bounded.Done():
+			timer.Stop()
+		case <-timer.C:
+		}
+		if bounded.Err() != nil {
+			break
+		}
+		var notAfter time.Time
+		if notAfter, err = credential.readmit(bounded); err == nil {
+			return notAfter, nil
+		}
+	}
+	if errors.Is(ctx.Err(), context.Canceled) {
+		return time.Time{}, publication.ErrCancelled
+	}
+	return time.Time{}, err
+}
+
+// withheldHint is the hint of the control response that replaces a
+// published result whose bearer could not be re-admitted (answerWithheld).
+const withheldHint = "commit published; its result was withheld because the credential could not be re-admitted; replay a keyed write with the same idempotency key to read its result; do not resend an unkeyed write"
+
+// answerWithheld writes the typed control response that replaces the result
+// of a request whose commit was published when its bearer could not be
+// re-admitted because the provider stayed unavailable: HTTP 503 and the
+// retryable authn_unavailable error (id null) an unavailable provider is
+// answered with, whose details carry the committed outcome and the request's
+// idempotency key (omitted when it has none) and whose hint (withheldHint)
+// says that the commit was published and its result withheld. It is written
+// as a control response, never through data admission, and carries no
+// protected data: none of the buffered status, headers or bytes reach the
+// socket. A client that resends only bare refusals (no hint, no details)
+// does not resend it.
+func (o *Owner) answerWithheld(w http.ResponseWriter, key string) {
+	details := map[string]any{"outcome": "committed"}
+	if key != "" {
+		details["idempotencyKey"] = key
+	}
+	o.writeControl(w, http.StatusServiceUnavailable, &model.Error{
+		Message: "commit published; result withheld",
+		Data:    model.ErrorData{Code: model.ErrorCode(authn.ErrUnavailable), Retryable: true, Hint: withheldHint, Details: details},
+	})
 }
 
 // Hints of the control response that replaces a result reporting an
