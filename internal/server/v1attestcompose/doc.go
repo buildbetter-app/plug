@@ -28,6 +28,13 @@
 // node.transition deploy requires the exact successful decision and consumes
 // it once.
 //
+// Composition: New builds a Composer from explicit dependencies for one
+// host. Its ObligationHook goes to authzrpc.V1OrdinaryExtension.Obligations;
+// its Ports method is the authzrpc.AttestPortsFactory; Extension returns
+// authzrpc.NewAttestExtension(c.Ports). On the V1 full host builder,
+// Attestation.Attest has exactly the type of v1compose.V1.Attest and builds a
+// new composer per host build.
+//
 // The V1 rule holds for every adapter: no store or pool read runs inside a
 // write transaction after Lock or Head. A port method that runs before the
 // transaction may read through the store; a method that runs inside it

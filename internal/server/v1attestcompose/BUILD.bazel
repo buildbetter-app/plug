@@ -2,9 +2,10 @@ load("@rules_go//go:def.bzl", "go_library", "go_test")
 
 # Provisional V1 composition of the gate.attest writer ports with the real V1
 # leaves (ledger issue 0000000011). The deps cover every adapter of the
-# package design: ordinary (gatestate, edition-2), authority (authz, authzrpc,
-# authzfixed), presence (principal, presence, authn), fence (publication) and
-# the attestation track (gateattest).
+# package: ordinary (gatestate, edition-2, pipeline), authority (authz,
+# authzrpc, authzfixed), presence (principal, presence, authn), fence
+# (publication), the attestation track (gateattest), and the V1 full host
+# builder whose V1.Attest seam the Attestation type satisfies (v1compose).
 go_library(
     name = "v1attestcompose",
     srcs = glob(
@@ -27,6 +28,7 @@ go_library(
         "//internal/plugins/authzfixed",
         "//internal/server/authn",
         "//internal/server/authzrpc",
+        "//internal/server/v1compose",
         "//internal/storage/driver",
     ],
 )
@@ -34,7 +36,8 @@ go_library(
 # Unit tests. The store-backed tests run on a disposable file SQLite store and
 # on a disposable PostgreSQL container that each top-level store test starts
 # with the run label PLUG_TEST_CONTAINER_LABEL (injected by the local-bazel
-# wrapper) and removes by its exact name. Both engines are mandatory.
+# wrapper) and removes by its exact name. Both engines are mandatory. The V1
+# full host test also serves an in-process floor registry on a loopback port.
 go_test(
     name = "v1attestcompose_test",
     size = "large",
@@ -45,6 +48,7 @@ go_test(
         "requires-network",
     ],
     deps = [
+        "//internal/core/authorityfloor",
         "//internal/core/authz",
         "//internal/core/gateattest",
         "//internal/core/gatestate",
@@ -53,6 +57,7 @@ go_test(
         "//internal/core/presence",
         "//internal/core/principal",
         "//internal/core/publication",
+        "//internal/core/service",
         "//internal/plugins/authnapikey",
         "//internal/plugins/authzfixed",
         "//internal/plugins/authzpermits",
@@ -60,6 +65,7 @@ go_test(
         "//internal/server/authzrpc",
         "//internal/server/principalauthn",
         "//internal/server/stepup",
+        "//internal/server/v1compose",
         "//internal/storage/conformance",
         "//internal/storage/driver",
         "//internal/storage/postgres",

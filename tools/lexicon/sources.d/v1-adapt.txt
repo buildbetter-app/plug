@@ -2,6 +2,8 @@ internal/server/v1attestcompose/BUILD.bazel
 internal/server/v1attestcompose/README.md
 internal/server/v1attestcompose/authority.go
 internal/server/v1attestcompose/authority_test.go
+internal/server/v1attestcompose/compose.go
+internal/server/v1attestcompose/compose_test.go
 internal/server/v1attestcompose/doc.go
 internal/server/v1attestcompose/fence.go
 internal/server/v1attestcompose/fence_test.go
