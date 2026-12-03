@@ -10,10 +10,26 @@ no retry.
 
 | Cell | File | Host | Routes | State |
 |---|---|---|---|---|
-| `AD1-policy-digest` | not yet | stock Profile I | | not implemented: `NOT_RUN` |
+| `AD1-policy-digest` | `ad1_policy_digest_test.go` | stock Profile I | `public-wire`, `readback`, `construction` | implemented |
 | `AD2-authority` | not yet | stock Profile I, then CP7 alone on the same store | | not implemented: `NOT_RUN` |
 | `AD3-obligation` | not yet | V1 full host (`v1compose.New`) | | not implemented: `NOT_RUN` |
 | `AD4-no-tx-store-reads` | not yet | V1 full host with a strict store wrapper | | not implemented: `NOT_RUN` |
+
+**AD1-policy-digest.** The author creates a release through the public
+`bead.create` route. The ordinary create path seals a gate instance. A
+labelled readback shows that its policy digest is the reviewed
+`deploy_review` digest (`b9a6bd74...dbdf33`). It is also the digest of the
+host's installed layer and the digest the `Policies` adapter serves.
+Built from that layer, the adapter serves the policy only under that digest.
+The policy it serves equals gateattest's strict decode of the document.
+The derived attest digest (`d9f41efc...72ff`), attest's own `DeployReview`
+digest (`b2618aa0...bbe7`) and the empty digest all miss. Construction
+refuses three tampered sources, each with `ErrPolicyMismatch` and an error
+that names both digests:
+
+- the document with `human_approval.min` set to 2 (`e9f798ef...42b1`);
+- a compiled layer whose leaf was edited after sealing (the re-hash check);
+- a wrong pin.
 
 ## Hosts
 
@@ -78,4 +94,5 @@ Under `$TEST_UNDECLARED_OUTPUTS_DIR/v1-adapt/<engine>/`:
 - `digests.jsonl`: driver-oracle and SQL-table digests before and after
   every public step;
 - `readback.jsonl`: labelled direct readback;
+- `construction.jsonl`: AD1's adapter constructions;
 - `redactions.jsonl`.
