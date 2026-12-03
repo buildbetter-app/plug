@@ -24,6 +24,17 @@ func Build(ctx context.Context, req Request, source RowSource, pre ValidatingPre
 		}
 		report.Refusals = append(report.Refusals, r)
 	}
+	if req.Target != nil {
+		if err := req.Target.Validate(); err != nil {
+			refuse(Refusal{Code: "invalid_params", Message: "invalid management target: " + err.Error()})
+			return finish(report), nil
+		}
+		targetCopy, err := detached(*req.Target)
+		if err != nil {
+			return Plan{}, fmt.Errorf("copy management target: %w", err)
+		}
+		report.Target = &targetCopy
+	}
 	for _, pair := range []struct {
 		version Version
 		ref     *Reference
@@ -74,7 +85,12 @@ func Build(ctx context.Context, req Request, source RowSource, pre ValidatingPre
 			continue
 		}
 		used[d.ID] = false
-		if err := directiveShape(req.Candidate.Snapshot.Effective(d.Target.Project), d); err != nil {
+		projKey, keyErr := targetProjectKey(d.Target)
+		if keyErr != nil {
+			refuse(Refusal{Code: "invalid_params", Directive: d.ID, Message: keyErr.Error()})
+			continue
+		}
+		if err := directiveShape(req.Candidate.Snapshot.Effective(projKey), d); err != nil {
 			refuse(Refusal{Code: "invalid_params", Directive: d.ID, Message: err.Error()})
 			continue
 		}
@@ -182,19 +198,11 @@ func Build(ctx context.Context, req Request, source RowSource, pre ValidatingPre
 	for _, binding := range manifest.Bindings {
 		projects[binding.Project] = true
 	}
-	activeTypes := map[string]bool{}
-	for project := range projects {
-		for key, typ := range req.Candidate.Snapshot.Effective(project).Document().Types {
-			if !typ.Archived {
-				activeTypes[key] = true
-			}
-		}
-	}
+	activeTypes := collectActiveTypes(req.Candidate.Snapshot, projects)
 	for _, binding := range manifest.Bindings {
 		active := activeTypes[binding.Type]
 		if binding.Project != "" {
-			t, exists := req.Candidate.Snapshot.Effective(binding.Project).Document().Types[binding.Type]
-			active = exists && !t.Archived
+			active = isTypeActiveInProject(req.Candidate.Snapshot, binding.Project, binding.Type)
 		}
 		if !active {
 			refuse(Refusal{Code: "invalid_params", Message: "validating-pre binding targets an unknown or archived candidate type: " + binding.ID})
@@ -212,28 +220,37 @@ func Build(ctx context.Context, req Request, source RowSource, pre ValidatingPre
 		matching := matchingDirectives(valid, before)
 		applyDirectives(req, &row, matching, used, refuse)
 		effective := req.Candidate.Snapshot.Effective(before.State.Project).ForRuntime()
-		// Defaults come from the compiled runtime schema, skip owned fields and
-		// never replace explicit nulls or other invalid existing values.
-		withDefaults, violations := ontology.Defaults(effective, row.After.State)
-		if len(violations) == 0 {
-			for field := range withDefaults.Fields {
-				if _, exists := row.After.State.Fields[field]; !exists {
-					row.Defaults = append(row.Defaults, field)
-				}
-			}
-			sort.Strings(row.Defaults)
+		var violations []ontology.Violation
+		if effective.Edition2Mode() {
+			withDefaults, addedDefaults, e2Violations := validateEdition2Row(effective.Edition2G(), row.After.State)
+			row.Defaults = addedDefaults
 			row.After.State = withDefaults
+			violations = e2Violations
+		} else {
+			// Defaults come from the compiled runtime schema, skip owned fields and
+			// never replace explicit nulls or other invalid existing values.
+			withDefaults, defaultViolations := ontology.Defaults(effective, row.After.State)
+			violations = defaultViolations
+			if len(violations) == 0 {
+				for field := range withDefaults.Fields {
+					if _, exists := row.After.State.Fields[field]; !exists {
+						row.Defaults = append(row.Defaults, field)
+					}
+				}
+				sort.Strings(row.Defaults)
+				row.After.State = withDefaults
+			}
+			// An unchanged image passed as both pre/post asks the existing checker
+			// for strict state validation without pretending a migration is a slot
+			// verb or bypassing runtime transition checks in the ontology package.
+			checks := ontology.Check(effective, &row.After.State, &row.After.State, model.FieldSet{"type"}, "ontology.plan", ontology.GuardFacts{})
+			violations = append(violations, checks.Violations...)
 		}
-		// An unchanged image passed as both pre/post asks the existing checker
-		// for strict state validation without pretending a migration is a slot
-		// verb or bypassing runtime transition checks in the ontology package.
-		checks := ontology.Check(effective, &row.After.State, &row.After.State, model.FieldSet{"type"}, "ontology.plan", ontology.GuardFacts{})
-		violations = append(violations, checks.Violations...)
 		for _, violation := range violations {
 			addFinding(&row, report.Candidate, violation, "")
 		}
-		row.BeforeStatus, _ = req.Current.Snapshot.Effective(before.State.Project).Status(before.State.Status)
-		row.AfterStatus, _ = effective.Status(row.After.State.Status)
+		row.BeforeStatus = statusInfo(req.Current.Snapshot.Effective(before.State.Project), before.State.Status)
+		row.AfterStatus = statusInfo(effective, row.After.State.Status)
 		row.Affected = len(matching) != 0 || len(row.Findings) != 0 || !equal(before, row.After) || !equal(rowRules(req.Current.Snapshot, before), rowRules(req.Candidate.Snapshot, before))
 		if row.Affected {
 			report.Affected++
@@ -302,7 +319,11 @@ func matchingDirectives(directives []Directive, row Row) []Directive {
 // Only rules applicable to this row's type count toward affected-row sizing;
 // an unrelated type addition does not turn every bead into a migration write.
 func rowRules(snapshot ontology.Snapshot, row Row) any {
-	doc := snapshot.Effective(row.State.Project).ForRuntime().Document()
+	eff := snapshot.Effective(row.State.Project).ForRuntime()
+	if eff.Edition2Mode() {
+		return rowRulesEdition2(eff.Edition2G(), row)
+	}
+	doc := eff.Document()
 	t := doc.Types[row.State.Type]
 	w := doc.Workflows[t.Workflow]
 	statuses := map[string]ontology.Status{}

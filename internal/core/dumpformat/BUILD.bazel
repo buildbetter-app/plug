@@ -6,6 +6,7 @@ go_library(
     importpath = "github.com/buildbetter-app/plugs/internal/core/dumpformat",
     visibility = ["//:__subpackages__"],
     deps = [
+        "//internal/core/gedition",
         "//internal/core/model",
         "//internal/core/ontology",
         "//internal/storage/driver",
@@ -22,6 +23,7 @@ go_test(
     srcs = glob(["*_test.go"]),
     embed = [":dumpformat"],
     deps = [
+        "//internal/core/gedition",
         "//internal/core/model",
         "//internal/core/ontology",
         "//internal/storage/driver",

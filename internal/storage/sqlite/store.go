@@ -22,6 +22,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/buildbetter-app/plugs/internal/core/gedition"
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
 	nativesqlite "modernc.org/sqlite"
@@ -144,8 +145,12 @@ func (d Driver) Open(ctx context.Context, cfg driver.Config) (driver.Store, erro
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if len(cfg.Options) != 0 || cfg.DSN == "" || cfg.DSN == ":memory:" || strings.ContainsRune(cfg.DSN, '\x00') {
-		return nil, fmt.Errorf("%w: sqlite requires a file DSN and no options", driver.ErrUnsupported)
+	formatGRequested, err := parseSQLiteOptions(cfg.Options)
+	if err != nil {
+		return nil, err
+	}
+	if cfg.DSN == "" || cfg.DSN == ":memory:" || strings.ContainsRune(cfg.DSN, '\x00') {
+		return nil, fmt.Errorf("%w: sqlite requires a file DSN", driver.ErrUnsupported)
 	}
 	path := cfg.DSN
 	if strings.HasPrefix(path, "file:") {
@@ -161,7 +166,7 @@ func (d Driver) Open(ctx context.Context, cfg driver.Config) (driver.Store, erro
 	if path == "" || path == ":memory:" {
 		return nil, driver.ErrUnsupported
 	}
-	path, err := filepath.Abs(path)
+	path, err = filepath.Abs(path)
 	if err != nil {
 		return nil, err
 	}
@@ -211,10 +216,17 @@ func (d Driver) Open(ctx context.Context, cfg driver.Config) (driver.Store, erro
 		if e := c.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='meta')`).Scan(&hasMeta); e != nil {
 			return e
 		}
+		targetVersion := schemaVersion
+		if formatGRequested {
+			targetVersion = formatGSchemaVersion
+		}
 		if hasMeta {
 			var version int
 			if e := c.QueryRowContext(ctx, `SELECT schema_version FROM meta WHERE singleton=1`).Scan(&version); e != nil {
 				return e
+			}
+			if formatGRequested && version != formatGSchemaVersion {
+				return fmt.Errorf("%w: sqlite existing store has schema version %d, cannot open with format_edition=%s without quiesced physical switch", driver.ErrUnsupported, version, gedition.EditionG)
 			}
 			if version == 1 {
 				// Additive upgrade from the published SQLite checkpoint. Existing
@@ -304,9 +316,10 @@ func (d Driver) Open(ctx context.Context, cfg driver.Config) (driver.Store, erro
 					}
 				}
 			}
-			if version != schemaVersion && version != streamSchemaVersion {
+			if !supportedSchemaVersion(driver.SchemaVersion(version)) {
 				return fmt.Errorf("%w: sqlite schema version %d", driver.ErrUnsupported, version)
 			}
+			targetVersion = version
 		} else {
 			var tables int
 			if e := c.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'`).Scan(&tables); e != nil {
@@ -354,7 +367,12 @@ func (d Driver) Open(ctx context.Context, cfg driver.Config) (driver.Store, erro
 		if _, e = c.ExecContext(ctx, childIDSchema); e != nil {
 			return e
 		}
-		_, e = c.ExecContext(ctx, `INSERT OR IGNORE INTO meta VALUES(1,?,?,?,?,?)`, randomID(), randomID(), schemaVersion, revKey(0), revKey(0))
+		if targetVersion == formatGSchemaVersion {
+			if e = ensureFormatGBlobSchema(ctx, c); e != nil {
+				return e
+			}
+		}
+		_, e = c.ExecContext(ctx, `INSERT OR IGNORE INTO meta VALUES(1,?,?,?,?,?)`, randomID(), randomID(), targetVersion, revKey(0), revKey(0))
 		if e != nil {
 			return e
 		}
@@ -577,7 +595,7 @@ func readMeta(ctx context.Context, q queryer) (driver.Meta, error) {
 	if err != nil {
 		return m, err
 	}
-	if version != schemaVersion && version != streamSchemaVersion {
+	if !supportedSchemaVersion(driver.SchemaVersion(version)) {
 		return m, fmt.Errorf("%w: sqlite schema version %d", driver.ErrUnsupported, version)
 	}
 	m.SchemaVersion = driver.SchemaVersion(version)

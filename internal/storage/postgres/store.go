@@ -15,6 +15,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/buildbetter-app/plugs/internal/core/gedition"
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
 	"github.com/jackc/pgx/v5/stdlib"
@@ -24,6 +25,7 @@ import (
 // Independent Open calls share only the durable state in the DSN's database.
 type Store struct {
 	db       *sql.DB
+	schema   string
 	lockConn *sql.Conn
 	// renewConn is reserved from the pool so lease heartbeats cannot wait for
 	// request transactions to return a general-purpose connection.
@@ -47,17 +49,37 @@ func (*Store) SupportsRestore(mode driver.RestoreMode) bool {
 	return mode == driver.RestoreModeCurrentImage
 }
 
-// Open opens a real database and initializes schema version 1 atomically.
-// Options are deliberately refused until they have specified semantics.
+// Open opens a real database and initializes either legacy schema plug_postgres
+// (version 1) or Format-G schema plug_postgres_g2 (version 2). When an existing
+// Format-G schema is already initialized, Open skips all DDL so restricted
+// DML-only runtime roles open and serve cleanly.
 func Open(ctx context.Context, cfg driver.Config) (*Store, error) {
-	if cfg.DSN == "" || len(cfg.Options) != 0 {
-		return nil, fmt.Errorf("%w: postgres requires DSN and no options", driver.ErrUnsupported)
+	if cfg.DSN == "" {
+		return nil, fmt.Errorf("%w: postgres requires DSN", driver.ErrUnsupported)
+	}
+	schema, explicit, err := parsePostgresOptions(cfg.Options)
+	if err != nil {
+		return nil, err
 	}
 	connector, err := stdlib.GetDefaultDriver().(sqldriver.DriverContext).OpenConnector(cfg.DSN)
 	if err != nil {
 		return nil, fmt.Errorf("postgres: invalid connection configuration")
 	}
-	db := sql.OpenDB(commitEntryConnector{Connector: connector})
+	if !explicit {
+		detected, err := detectPostgresSchema(ctx, connector)
+		if err != nil {
+			return nil, err
+		}
+		schema = detected
+	}
+	return openWithSchema(ctx, connector, schema)
+}
+
+func openWithSchema(ctx context.Context, connector sqldriver.Connector, schema string) (*Store, error) {
+	if err := validatePostgresSchema(schema); err != nil {
+		return nil, err
+	}
+	db := sql.OpenDB(commitEntryConnector{Connector: connector, schema: schema})
 	db.SetMaxOpenConns(96)
 	db.SetMaxIdleConns(16)
 	lockConn, err := db.Conn(ctx)
@@ -71,7 +93,7 @@ func Open(ctx context.Context, cfg driver.Config) (*Store, error) {
 		_ = db.Close()
 		return nil, err
 	}
-	s := &Store{db: db, lockConn: lockConn, renewConn: renewConn, resources: make(map[interface{ Close() error }]struct{}), leases: make(map[*activeLease]struct{})}
+	s := &Store{db: db, schema: schema, lockConn: lockConn, renewConn: renewConn, resources: make(map[interface{ Close() error }]struct{}), leases: make(map[*activeLease]struct{})}
 	if err := s.initialize(ctx); err != nil {
 		_ = renewConn.Close()
 		_ = lockConn.Close()
@@ -90,6 +112,13 @@ func identity() (string, error) {
 }
 
 func (s *Store) initialize(ctx context.Context) error {
+	if s.schema == gedition.PostgresSchemaG {
+		if ready, err := s.isFormatGInitialized(ctx); err != nil {
+			return err
+		} else if ready {
+			return nil
+		}
+	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -99,10 +128,16 @@ func (s *Store) initialize(ctx context.Context) error {
 	if _, err = tx.ExecContext(ctx, "SELECT pg_advisory_xact_lock(58193481276901)"); err != nil {
 		return err
 	}
-	if err = upgradeScopeReadyIndexes(ctx, tx); err != nil {
+	if err = upgradeScopeReadyIndexes(ctx, tx, s.schema); err != nil {
 		return err
 	}
-	if _, err = tx.ExecContext(ctx, schemaDDL); err != nil {
+	ddl := schemaDDL
+	metaVersion := uint64(1)
+	if s.schema == gedition.PostgresSchemaG {
+		ddl = formatGSchemaDDL()
+		metaVersion = formatGSchemaVersion
+	}
+	if _, err = tx.ExecContext(ctx, ddl); err != nil {
 		return err
 	}
 	if err = ensureHistoricalQueryFields(ctx, tx); err != nil {
@@ -119,7 +154,7 @@ func (s *Store) initialize(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if _, err = tx.ExecContext(ctx, `INSERT INTO plug_postgres.meta VALUES (true,$1,$2,1,0,0) ON CONFLICT DO NOTHING`, id, incarnation); err != nil {
+	if _, err = tx.ExecContext(ctx, `INSERT INTO plug_postgres.meta VALUES (true,$1,$2,$3,0,0) ON CONFLICT DO NOTHING`, id, incarnation, metaVersion); err != nil {
 		return err
 	}
 	if _, err = tx.ExecContext(ctx, `INSERT INTO plug_postgres.lease VALUES (true,0,'','','epoch') ON CONFLICT DO NOTHING`); err != nil {
@@ -144,7 +179,7 @@ var scopeReadyIndexSpecs = []scopeReadyIndexSpec{
 	},
 }
 
-func upgradeScopeReadyIndexes(ctx context.Context, tx *sql.Tx) error {
+func upgradeScopeReadyIndexes(ctx context.Context, tx *sql.Tx, schema string) error {
 	for _, spec := range scopeReadyIndexSpecs {
 		var definition string
 		err := tx.QueryRowContext(ctx, `SELECT indexdef FROM pg_indexes WHERE schemaname='plug_postgres' AND indexname=$1`, spec.name).Scan(&definition)
@@ -154,7 +189,11 @@ func upgradeScopeReadyIndexes(ctx context.Context, tx *sql.Tx) error {
 		if err != nil {
 			return err
 		}
-		if strings.Contains(normalizeIndexDefinition(definition), spec.shape) {
+		wantShape := spec.shape
+		if schema != "" && schema != defaultPostgresSchema {
+			wantShape = strings.ReplaceAll(wantShape, defaultPostgresSchema+".", schema+".")
+		}
+		if strings.Contains(normalizeIndexDefinition(definition), wantShape) {
 			continue
 		}
 		if _, err := tx.ExecContext(ctx, `DROP INDEX IF EXISTS plug_postgres.`+spec.name); err != nil {

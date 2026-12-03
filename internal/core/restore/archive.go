@@ -2568,8 +2568,11 @@ func restoreRecords(archive *dumpformat.Archive) ([]driver.Record, error) {
 		// document/ontology field rules before apply can open a transaction or
 		// mutate allocator state. The validator names the offending record and
 		// the caller maps it to the typed restore_violation envelope.
+		if err := validateFormatGRestoreRecords(records); err != nil {
+			return nil, err
+		}
 		if !marked {
-			if err := service.ValidateNativeRestoreRecords(records); err != nil {
+			if err := validateNativeRestoreRecordsFormatG(records); err != nil {
 				return nil, err
 			}
 		}
@@ -2776,19 +2779,25 @@ func decodeNativeRecordImage(line []byte, streamed, marked bool) (driver.Record,
 		if value.Kind != "ontology" || !ontologyID || !value.Ref.Branch.IsZero() {
 			return driver.Record{}, fmt.Errorf("native ontology requires a protected branch-zero ontology ID and kind")
 		}
-		source, err := service.DecodeOntologySource(value.Body)
-		if err != nil {
-			return driver.Record{}, fmt.Errorf("invalid native ontology source: %w", err)
-		}
-		compile := source.Compile
-		if marked {
-			compile = source.Candidate
-		}
-		if _, problems := compile(value.Revision); len(problems) != 0 {
-			if problem := problems[0]; problem.Code == model.CodeUnsupported {
-				return driver.Record{}, fmt.Errorf("native ontology source does not compile: %s: %s", problem.Path, problem.Message)
+		if isEdition2OntologyBody(value.Body) {
+			if _, err := validateFormatGOntologyBody(value.Body); err != nil {
+				return driver.Record{}, fmt.Errorf("invalid native Format-G ontology source: %w", err)
 			}
-			return driver.Record{}, fmt.Errorf("native ontology source does not compile")
+		} else {
+			source, err := service.DecodeOntologySource(value.Body)
+			if err != nil {
+				return driver.Record{}, fmt.Errorf("invalid native ontology source: %w", err)
+			}
+			compile := source.Compile
+			if marked {
+				compile = source.Candidate
+			}
+			if _, problems := compile(value.Revision); len(problems) != 0 {
+				if problem := problems[0]; problem.Code == model.CodeUnsupported {
+					return driver.Record{}, fmt.Errorf("native ontology source does not compile: %s: %s", problem.Path, problem.Message)
+				}
+				return driver.Record{}, fmt.Errorf("native ontology source does not compile")
+			}
 		}
 	}
 	return driver.Record{Ref: value.Ref, Kind: value.Kind, Revision: value.Revision, Body: value.Body}, nil

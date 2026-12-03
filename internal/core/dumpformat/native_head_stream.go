@@ -236,13 +236,14 @@ func validateNativeIdentityRecordStream(ctx context.Context, raw *io.SectionRead
 		return bufio.ScanLines(data, atEOF)
 	})
 	count := 0
+	formatG := newFormatGNativeRecords(head)
 	for scan.Scan() {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
 		line := scan.Bytes()
 		if marked {
-			if err := validateNativeLine(line, "record", migration); err != nil {
+			if err := validateNativeLine(line, "record", migration, formatG); err != nil {
 				return nil, err
 			}
 		} else {
@@ -255,7 +256,11 @@ func validateNativeIdentityRecordStream(ctx context.Context, raw *io.SectionRead
 			if err := json.Unmarshal(line, &header); err != nil {
 				return nil, fmt.Errorf("invalid streamed native record envelope: %w", err)
 			}
-			if header.Kind == "migration" || header.Ref.ID == model.ScopeMigrationMarkerID || header.Ref.ID == model.ScopeMigrationMappingID {
+			if header.Kind == "migration" && IsFormatGRecordID(header.Ref.ID) {
+				if err := formatG.record(line); err != nil {
+					return nil, err
+				}
+			} else if header.Kind == "migration" || header.Ref.ID == model.ScopeMigrationMarkerID || header.Ref.ID == model.ScopeMigrationMappingID {
 				return nil, fmt.Errorf("marked native head requires %s", NativeIdentityMember)
 			}
 		}
@@ -266,6 +271,9 @@ func validateNativeIdentityRecordStream(ctx context.Context, raw *io.SectionRead
 	}
 	if count != want {
 		return nil, fmt.Errorf("native record count mismatch")
+	}
+	if err := formatG.finalize(); err != nil {
+		return nil, err
 	}
 	return migration, nil
 }
@@ -305,8 +313,11 @@ func ValidateNativeHeadRecord(raw []byte) error {
 	}
 	decoder := json.NewDecoder(bytes.NewReader(raw))
 	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&record); err != nil || !knownNativeKinds[record.Kind] ||
-		record.Ref.Validate() != nil || len(record.Body) == 0 {
+	if err := decoder.Decode(&record); err != nil {
+		return fmt.Errorf("invalid streamed native record envelope")
+	}
+	validKind := knownNativeKinds[record.Kind] || (record.Kind == "migration" && record.Ref.IsID() && IsFormatGRecordID(record.Ref.ID))
+	if !validKind || record.Ref.Validate() != nil || len(record.Body) == 0 {
 		return fmt.Errorf("invalid streamed native record envelope")
 	}
 	if err := driver.CheckReverseRecordJSON(record.Ref, record.Kind, record.Body, 1); err != nil {

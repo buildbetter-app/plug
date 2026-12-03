@@ -475,7 +475,11 @@ func validateNativeArchive(manifest Manifest, members map[string][]byte, paths [
 		}
 		migration = &nativeMigrationRecords{head: head}
 	}
-	if err := validateNativeLines(members["records/native.ndjson"], manifest.RecordCount, "record", migration); err != nil {
+	formatG := newFormatGNativeRecords(head)
+	if err := validateNativeLines(members["records/native.ndjson"], manifest.RecordCount, "record", migration, formatG); err != nil {
+		return err
+	}
+	if err := formatG.finalize(); err != nil {
 		return err
 	}
 	if migration != nil && (migration.seal == 0 || migration.seal != migration.mapping || migration.claimedDigest != migration.mappingDigest) {
@@ -491,10 +495,10 @@ func validateNativeArchive(manifest Manifest, members map[string][]byte, paths [
 			return fmt.Errorf("native cutover history carries the workflow checkpoint; a separate member is not allowed")
 		}
 	}
-	if err := validateNativeLines(members["versions.ndjson"], manifest.VersionCount, "version", nil); err != nil {
+	if err := validateNativeLines(members["versions.ndjson"], manifest.VersionCount, "version", nil, nil); err != nil {
 		return err
 	}
-	if err := validateNativeLines(members["changesets.ndjson"], manifest.ChangesetCount, "changeset", nil); err != nil {
+	if err := validateNativeLines(members["changesets.ndjson"], manifest.ChangesetCount, "changeset", nil, nil); err != nil {
 		return err
 	}
 	// NativeDigest binds all non-manifest members in canonical path order. The
@@ -553,7 +557,7 @@ func validateNativeAllocatorMember(raw []byte) error {
 	return nil
 }
 
-func validateNativeLines(data []byte, want int, label string, migration *nativeMigrationRecords) error {
+func validateNativeLines(data []byte, want int, label string, migration *nativeMigrationRecords, formatG *formatGNativeRecords) error {
 	if want == 0 {
 		if len(data) != 0 {
 			return fmt.Errorf("native %s member is not empty", label)
@@ -568,14 +572,14 @@ func validateNativeLines(data []byte, want int, label string, migration *nativeM
 		return fmt.Errorf("native %s count mismatch", label)
 	}
 	for _, line := range lines {
-		if err := validateNativeLine(line, label, migration); err != nil {
+		if err := validateNativeLine(line, label, migration, formatG); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func validateNativeLine(line []byte, label string, migration *nativeMigrationRecords) error {
+func validateNativeLine(line []byte, label string, migration *nativeMigrationRecords, formatG *formatGNativeRecords) error {
 	var value any
 	if err := decodeJSON(line, &value); err != nil {
 		return fmt.Errorf("invalid native %s: %w", label, err)
@@ -586,14 +590,21 @@ func validateNativeLine(line []byte, label string, migration *nativeMigrationRec
 	}
 	if label == "record" {
 		kind, ok := object["kind"].(string)
-		if kind == "migration" && migration != nil {
-			return migration.record(line)
+		ref, refOK := object["ref"].(map[string]any)
+		if kind == "migration" {
+			if refOK {
+				if id, idOK := ref["id"].(string); idOK && IsFormatGRecordID(id) && formatG != nil {
+					return formatG.record(line)
+				}
+			}
+			if migration != nil {
+				return migration.record(line)
+			}
 		}
 		if !ok || !knownNativeKinds[kind] {
 			return fmt.Errorf("unknown native record kind %q", kind)
 		}
-		ref, ok := object["ref"].(map[string]any)
-		if !ok {
+		if !refOK {
 			return fmt.Errorf("native record ref must be an object")
 		}
 		if migration != nil && (ref["id"] == model.ScopeMigrationMarkerID || ref["id"] == model.ScopeMigrationMappingID) {

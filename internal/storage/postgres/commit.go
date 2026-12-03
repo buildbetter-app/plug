@@ -21,19 +21,41 @@ import (
 
 type commitEntryKey struct{}
 
-type commitEntryConnector struct{ sqldriver.Connector }
+type commitEntryConnector struct {
+	sqldriver.Connector
+	schema string
+}
 
 func (c commitEntryConnector) Connect(ctx context.Context) (sqldriver.Conn, error) {
 	conn, err := c.Connector.Connect(ctx)
 	if err != nil {
 		return nil, err
 	}
-	return &commitEntryConn{Conn: conn.(*stdlib.Conn)}, nil
+	return &commitEntryConn{Conn: conn.(*stdlib.Conn), schema: c.schema}, nil
 }
 
 // Embedding stdlib.Conn preserves its optional database/sql interfaces and
 // the connector still resolves pgx's registered connection configurations.
-type commitEntryConn struct{ *stdlib.Conn }
+type commitEntryConn struct {
+	*stdlib.Conn
+	schema string
+}
+
+func (c *commitEntryConn) ExecContext(ctx context.Context, query string, args []sqldriver.NamedValue) (sqldriver.Result, error) {
+	return c.Conn.ExecContext(ctx, rewriteSchemaSQL(query, c.schema), args)
+}
+
+func (c *commitEntryConn) QueryContext(ctx context.Context, query string, args []sqldriver.NamedValue) (sqldriver.Rows, error) {
+	return c.Conn.QueryContext(ctx, rewriteSchemaSQL(query, c.schema), args)
+}
+
+func (c *commitEntryConn) PrepareContext(ctx context.Context, query string) (sqldriver.Stmt, error) {
+	return c.Conn.PrepareContext(ctx, rewriteSchemaSQL(query, c.schema))
+}
+
+func (c *commitEntryConn) Prepare(query string) (sqldriver.Stmt, error) {
+	return c.Conn.Prepare(rewriteSchemaSQL(query, c.schema))
+}
 
 func (c *commitEntryConn) BeginTx(ctx context.Context, opts sqldriver.TxOptions) (sqldriver.Tx, error) {
 	tx, err := c.Conn.BeginTx(ctx, opts)

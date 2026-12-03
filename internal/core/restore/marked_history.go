@@ -388,7 +388,31 @@ func readMarkedReplay(ctx context.Context, archive *dumpformat.Archive, records 
 	if err := audit.checkCurrentSlugs(out.plan.Records); err != nil {
 		return nil, err
 	}
-	validateEdges, err := service.ValidateMarkedNativeRestoreRecords(out.plan.Records)
+	if err := validateFormatGRestoreRecords(out.plan.Records); err != nil {
+		return nil, err
+	}
+	recordsForEdgeValidation := out.plan.Records
+	hasEdition2Ont := false
+	for _, rec := range out.plan.Records {
+		if rec.Kind == "ontology" && isEdition2OntologyBody(rec.Body) {
+			hasEdition2Ont = true
+			break
+		}
+	}
+	if hasEdition2Ont {
+		if err := validateNativeRestoreRecordsFormatG(out.plan.Records); err != nil {
+			return nil, err
+		}
+		filtered := make([]driver.Record, 0, len(out.plan.Records))
+		for _, rec := range out.plan.Records {
+			if rec.Kind == "ontology" && isEdition2OntologyBody(rec.Body) {
+				continue
+			}
+			filtered = append(filtered, rec)
+		}
+		recordsForEdgeValidation = filtered
+	}
+	validateEdges, err := service.ValidateMarkedNativeRestoreRecords(recordsForEdgeValidation)
 	if err != nil {
 		return nil, err
 	}

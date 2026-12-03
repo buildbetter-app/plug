@@ -2,15 +2,20 @@ load("@rules_go//go:def.bzl", "go_library", "go_test")
 
 go_library(
     name = "ontologymigration",
-    srcs = ["digest.go", "directives.go", "guards.go", "planner.go", "types.go"],
+    srcs = ["digest.go", "directives.go", "format_g.go", "guards.go", "planner.go", "types.go"],
     importpath = "github.com/buildbetter-app/plugs/internal/core/ontologymigration",
     visibility = ["//internal:__subpackages__"],
-    deps = ["//internal/core/model", "//internal/core/ontology"],
+    deps = [
+        "//internal/core/gedition",
+        "//internal/core/model",
+        "//internal/core/ontology",
+        "//internal/core/ontology/edition2",
+    ],
 )
 
 go_test(
     name = "ontologymigration_test",
-    srcs = ["digest_test.go", "integration_test.go", "planner_test.go", "validation_test.go"],
+    srcs = ["digest_test.go", "format_g_test.go", "integration_test.go", "planner_test.go", "validation_test.go"],
     embed = [":ontologymigration"],
 )
 

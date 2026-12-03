@@ -155,7 +155,7 @@ func readRows(ctx context.Context, r driver.Reader, compiled ontology.Snapshot, 
 				return nil, failure("invalid_params", "stored bead is missing its status")
 			}
 			effective := compiled.Effective(doc.Project).ForStoredRevision(record.Revision)
-			rows = append(rows, ontologymigration.Row{BaseOverlay: catalog.members != nil && doc.Project == "", Revision: record.Revision, State: beadState(doc, effective)})
+			rows = append(rows, ontologymigration.Row{BaseOverlay: (catalog.members != nil || compiled.Edition2Envelope() != nil) && doc.Project == "", Revision: record.Revision, State: beadState(doc, effective)})
 		}
 		if page.NextCursor == nil {
 			return rows, nil

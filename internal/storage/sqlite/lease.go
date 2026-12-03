@@ -298,6 +298,9 @@ func (s *Store) Lease(ctx context.Context, holder string, ttl time.Duration) (dr
 		}
 		var acquired *activeLease
 		err := s.immediate(ctx, nil, func(c *sql.Conn) error {
+			if err := s.checkSelectionForLease(); err != nil {
+				return err
+			}
 			r, err := s.readLease(ctx, c)
 			if err != nil {
 				return err

@@ -19,12 +19,16 @@ import (
 // Plan replaces the requested base or project overlay document. Type mappings
 // use the existing planner; directives embedded in documents remain invalid.
 func (s *Service) Plan(ctx context.Context, by model.PrincipalRef, req PlanRequest) (PlanResult, error) {
+	overlayKey, _, err := resolveManagementTarget(req.Target, req.Project)
+	if err != nil {
+		return PlanResult{}, err
+	}
 	meta, r, err := s.reader(ctx, by, nil)
 	if err != nil {
 		return PlanResult{}, err
 	}
 	defer r.Close()
-	current, err := s.readSource(ctx, by, r, req.Project, meta.StoreID)
+	current, err := s.readSource(ctx, by, r, overlayKey, meta.StoreID)
 	if err != nil {
 		return PlanResult{}, err
 	}
@@ -44,46 +48,59 @@ func (s *Service) Plan(ctx context.Context, by model.PrincipalRef, req PlanReque
 	if err := s.checkExpect(ctx, by, r, catalog, req.Expect, true); err != nil {
 		return PlanResult{}, err
 	}
-	document, err := ontology.Decode(req.Document)
-	if err != nil {
-		return PlanResult{}, failure("invalid_params", "candidate ontology cannot be decoded: "+err.Error())
-	}
-	// Clone through the adopted source codec; neither caller edits nor plugin
-	// callbacks may retarget the candidate after compilation.
-	raw, err := service.MarshalOntologySource(current.document)
-	if err != nil {
-		return PlanResult{}, err
-	}
-	candidate, err := service.DecodeOntologySource(raw)
-	if err != nil {
-		return PlanResult{}, err
-	}
-	if req.Project == "" {
-		candidate.Base = document
+	var candidate service.OntologySource
+	var compiled ontology.Snapshot
+	var edition2Body json.RawMessage
+	if current.edition2Env != nil {
+		rawCand, _, candSnap, err := buildCandidateEdition2Envelope(current.edition2Raw, current.edition2Env, req.Target, overlayKey, req.Document)
+		if err != nil {
+			return PlanResult{}, err
+		}
+		edition2Body = json.RawMessage(rawCand)
+		compiled = candSnap
 	} else {
-		if candidate.Overlays == nil {
-			candidate.Overlays = map[string]ontology.Document{}
+		document, err := ontology.Decode(req.Document)
+		if err != nil {
+			return PlanResult{}, failure("invalid_params", "candidate ontology cannot be decoded: "+err.Error())
 		}
-		candidate.Overlays[req.Project] = document
-	}
-	compile := candidate.Compile
-	if s.cfg.Coverage != nil {
-		compile = candidate.Candidate
-	}
-	compiled, problems := compile(current.guard.Revision)
-	if len(problems) != 0 {
-		if problem := problems[0]; problem.Code == model.CodeUnsupported {
-			return PlanResult{}, failure(problem.Code, problem.Path+": "+problem.Message)
+		// Clone through the adopted source codec; neither caller edits nor plugin
+		// callbacks may retarget the candidate after compilation.
+		raw, err := service.MarshalOntologySource(current.document)
+		if err != nil {
+			return PlanResult{}, err
 		}
-		return PlanResult{}, failure("invalid_params", "candidate ontology does not compile")
-	}
-	if catalog.identity {
-		if err := compiled.ValidateTitleAliases(); err != nil {
-			return PlanResult{}, failure("invalid_params", err.Error())
+		candidate, err = service.DecodeOntologySource(raw)
+		if err != nil {
+			return PlanResult{}, err
 		}
-	}
-	if err := validateKeyContinuity(current.document, current.compiled, candidate, compiled, s.cfg.Coverage != nil); err != nil {
-		return PlanResult{}, err
+		if overlayKey == "" {
+			candidate.Base = document
+		} else {
+			if candidate.Overlays == nil {
+				candidate.Overlays = map[string]ontology.Document{}
+			}
+			candidate.Overlays[overlayKey] = document
+		}
+		compile := candidate.Compile
+		if s.cfg.Coverage != nil {
+			compile = candidate.Candidate
+		}
+		var problems []ontology.Problem
+		compiled, problems = compile(current.guard.Revision)
+		if len(problems) != 0 {
+			if problem := problems[0]; problem.Code == model.CodeUnsupported {
+				return PlanResult{}, failure(problem.Code, problem.Path+": "+problem.Message)
+			}
+			return PlanResult{}, failure("invalid_params", "candidate ontology does not compile")
+		}
+		if catalog.identity {
+			if err := compiled.ValidateTitleAliases(); err != nil {
+				return PlanResult{}, failure("invalid_params", err.Error())
+			}
+		}
+		if err := validateKeyContinuity(current.document, current.compiled, candidate, compiled, s.cfg.Coverage != nil); err != nil {
+			return PlanResult{}, err
+		}
 	}
 	revision, err := current.guard.Revision.Uint64()
 	if err != nil || revision == math.MaxUint64 {
@@ -100,6 +117,7 @@ func (s *Service) Plan(ctx context.Context, by model.PrincipalRef, req PlanReque
 		Current:    ontologymigration.Version{Revision: current.guard.Revision, Snapshot: current.compiled},
 		Candidate:  ontologymigration.Version{Revision: model.Natural64(revision + 1), Snapshot: compiled},
 		Directives: directives,
+		Target:     req.Target,
 	}, rowSource{s: s, by: by, r: r, catalog: catalog, current: current, candidate: compiled, graph: &storedGraph{}, checkDisclosure: true}, s.cfg.ValidatingPre)
 	if err != nil {
 		return PlanResult{}, mapped(err)
@@ -114,7 +132,7 @@ func (s *Service) Plan(ctx context.Context, by model.PrincipalRef, req PlanReque
 			}
 		}
 	}
-	artifact := PlannedRevision{StoreID: meta.StoreID, Incarnation: r.Snapshot().Incarnation, BaseRevision: *r.Snapshot().At, Principal: by, Project: req.Project, Source: current.guard, Document: candidate, Expect: req.Expect, Migration: plan.Report(), Ready: plan.Ready()}
+	artifact := PlannedRevision{StoreID: meta.StoreID, Incarnation: r.Snapshot().Incarnation, BaseRevision: *r.Snapshot().At, Principal: by, Project: overlayKey, Target: req.Target, Source: current.guard, Document: candidate, Edition2Body: edition2Body, Expect: req.Expect, Migration: plan.Report(), Ready: plan.Ready()}
 	if artifact.Expect == nil {
 		artifact.Expect = []model.Precondition{}
 	}

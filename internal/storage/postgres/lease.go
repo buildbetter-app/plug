@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/buildbetter-app/plugs/internal/core/gedition"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
 )
 
@@ -77,6 +78,18 @@ func (s *Store) Lease(ctx context.Context, holder string, ttl time.Duration) (dr
 				return nil, ctxErr
 			}
 			return nil, e
+		}
+		if s.schema == gedition.PostgresSchemaG {
+			var selState string
+			selErr := tx.QueryRowContext(ctx, `SELECT state FROM plug_postgres.installation_selection WHERE singleton`).Scan(&selState)
+			if selErr == nil && selState != gedition.SelectionStateSelected {
+				_ = tx.Rollback()
+				return nil, fmt.Errorf("%w: format G target selection state is %q, requires %q", driver.ErrFenced{}, selState, gedition.SelectionStateSelected)
+			}
+			if selErr != nil && !errors.Is(selErr, sql.ErrNoRows) {
+				_ = tx.Rollback()
+				return nil, selErr
+			}
 		}
 		var epoch string
 		var available bool

@@ -11,8 +11,11 @@ import (
 )
 
 func directiveShape(effective ontology.Effective, d Directive) error {
-	if strings.TrimSpace(d.ID) == "" || d.Target.Project == "" || d.Target.Type == "" {
+	if strings.TrimSpace(d.ID) == "" || d.Target.Type == "" {
 		return fmt.Errorf("directive ID, project and original type are required")
+	}
+	if _, err := targetProjectKey(d.Target); err != nil {
+		return err
 	}
 	allowed := map[string]bool{}
 	required := []string{}
@@ -60,7 +63,7 @@ func directiveShape(effective ontology.Effective, d Directive) error {
 }
 
 func matches(d Directive, row Row) bool {
-	return d.Target.Project == row.State.Project && d.Target.Type == row.State.Type && (d.Target.ID == "" || d.Target.ID == row.State.ID) && (d.Kind != MapStatus || d.From == row.State.Status)
+	return matchesManagementTarget(d.Target, row) && d.Target.Type == row.State.Type && (d.Target.ID == "" || d.Target.ID == row.State.ID) && (d.Kind != MapStatus || d.From == row.State.Status)
 }
 
 func member(d Directive) string {
@@ -95,6 +98,10 @@ func applyDirectives(req Request, row *RowPlan, directives []Directive, used map
 		seen[key] = true
 	}
 	if conflict {
+		return
+	}
+	if effective.Edition2Mode() {
+		applyDirectivesEdition2(req, row, directives, used, refuse)
 		return
 	}
 	for _, phase := range []Kind{MapType, MapStatus, SetField, ConvertField, DropField} {

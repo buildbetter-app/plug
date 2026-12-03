@@ -10,6 +10,7 @@ import (
 
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/core/ontology"
+	"github.com/buildbetter-app/plugs/internal/core/ontology/edition2"
 	"github.com/buildbetter-app/plugs/internal/core/pipeline"
 	"github.com/buildbetter-app/plugs/internal/core/port"
 	"github.com/buildbetter-app/plugs/internal/core/service"
@@ -230,7 +231,14 @@ func (s *Service) protectedRequest(ctx context.Context, by model.PrincipalRef, p
 	if err != nil {
 		return pipeline.ProtectedApplyRequest{}, ontology.Snapshot{}, err
 	}
-	if err := validateKeyContinuity(current.document, current.compiled, plan.Document, candidate, s.cfg.Coverage != nil); err != nil {
+	if len(plan.Edition2Body) != 0 {
+		if current.edition2Env == nil || candidate.Edition2Envelope() == nil {
+			return pipeline.ProtectedApplyRequest{}, ontology.Snapshot{}, failure("ontology_plan_stale", "Format-G Edition-2 source state changed")
+		}
+		if err := validateKeyContinuityEdition2(current.edition2Env, candidate.Edition2Envelope()); err != nil {
+			return pipeline.ProtectedApplyRequest{}, ontology.Snapshot{}, err
+		}
+	} else if err := validateKeyContinuity(current.document, current.compiled, plan.Document, candidate, s.cfg.Coverage != nil); err != nil {
 		return pipeline.ProtectedApplyRequest{}, ontology.Snapshot{}, err
 	}
 	catalog, err := s.rowCatalog(ctx, r, current.compiled)
@@ -276,7 +284,7 @@ func (s *Service) protectedRequest(ctx context.Context, by model.PrincipalRef, p
 	}
 	sort.Slice(rows, func(i, j int) bool { return rows[i].Ref.ID < rows[j].Ref.ID })
 	sourceAfter := candidateBody
-	if s.cfg.Coverage != nil && equalJSON(current.document, plan.Document) && plan.Migration.Affected == 0 {
+	if len(plan.Edition2Body) == 0 && s.cfg.Coverage != nil && equalJSON(current.document, plan.Document) && plan.Migration.Affected == 0 {
 		sourceAfter = sourceRecords[0].Body
 	}
 	sourceAfter = append([]byte(nil), sourceAfter...)
@@ -297,6 +305,17 @@ func candidateSnapshot(plan PlannedRevision) ([]byte, ontology.Snapshot, error) 
 	return candidateSnapshotFor(plan, false)
 }
 func candidateSnapshotFor(plan PlannedRevision, certifying bool) ([]byte, ontology.Snapshot, error) {
+	if len(plan.Edition2Body) != 0 {
+		env, err := edition2.CompileEnvelopeG(plan.Edition2Body)
+		if err != nil {
+			return nil, ontology.Snapshot{}, failure("ontology_plan_stale", "retained Edition-2 candidate no longer compiles")
+		}
+		snapshot, problems := ontology.CompileEdition2G(env)
+		if len(problems) != 0 {
+			return nil, ontology.Snapshot{}, failure("ontology_plan_stale", "retained Edition-2 candidate no longer compiles")
+		}
+		return append([]byte(nil), plan.Edition2Body...), snapshot, nil
+	}
 	candidateBody, err := service.MarshalOntologySource(plan.Document)
 	if err != nil {
 		return nil, ontology.Snapshot{}, failure("invalid_params", "retained ontology candidate cannot be encoded")

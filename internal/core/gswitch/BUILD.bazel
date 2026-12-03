@@ -1,0 +1,69 @@
+load("@rules_go//go:def.bzl", "go_library", "go_test")
+
+go_library(
+    name = "gswitch",
+    srcs = [
+        "genesis.go",
+        "replay.go",
+        "sections.go",
+        "switch.go",
+        "types.go",
+        "verify.go",
+    ],
+    importpath = "github.com/buildbetter-app/plugs/internal/core/gswitch",
+    visibility = ["//:__subpackages__"],
+    deps = [
+        "//internal/core/gedition",
+        "//internal/core/model",
+        "//internal/core/ontology",
+        "//internal/core/ontology/edition2",
+        "//internal/core/scopemigration",
+        "//internal/core/service",
+        "//internal/storage/driver",
+        "//internal/storage/postgres",
+        "//internal/storage/sqlite",
+    ],
+)
+
+go_test(
+    name = "gswitch_test",
+    srcs = ["gswitch_test.go"],
+    embed = [":gswitch"],
+    tags = ["exclusive"],
+    deps = [
+        "//internal/core/gedition",
+        "//internal/core/model",
+        "//internal/core/ontology",
+        "//internal/core/ontology/edition2",
+        "//internal/core/service",
+        "//internal/storage/driver",
+        "//internal/storage/memory",
+        "//internal/storage/sqlite",
+    ],
+)
+
+go_test(
+    name = "gswitch_postgres_test",
+    srcs = ["gswitch_postgres_test.go"],
+    embed = [":gswitch"],
+    size = "large",
+    tags = [
+        "exclusive",
+        "local",
+        "requires-network",
+    ],
+    deps = [
+        "//internal/core/gedition",
+        "//internal/core/model",
+        "//internal/core/ontology",
+        "//internal/storage/driver",
+        "//internal/storage/postgres",
+        "@com_github_jackc_pgx_v5//stdlib:stdlib",
+    ],
+)
+
+filegroup(
+    name = "lexicon_files",
+    srcs = glob(["**"]),
+    visibility = ["//visibility:public"],
+)
