@@ -558,14 +558,6 @@ func (h *termHarness) shutdown() {
 	}
 }
 
-// reopen builds a fresh owner instance on a reopened store.
-func (h *termHarness) reopen() {
-	h.t.Helper()
-	h.shutdown()
-	h.open()
-	h.build()
-}
-
 // backup copies the closed store file; restore replaces it.
 func (h *termHarness) backup() map[string][]byte {
 	h.t.Helper()
