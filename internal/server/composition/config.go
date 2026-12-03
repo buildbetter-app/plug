@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"net"
 	"net/http"
 	"net/netip"
@@ -27,6 +28,7 @@ import (
 	"time"
 
 	coreevents "github.com/buildbetter-app/plugs/internal/core/events"
+	"github.com/buildbetter-app/plugs/internal/core/gedition"
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/core/ontology"
 	"github.com/buildbetter-app/plugs/internal/core/ontologymigration"
@@ -140,9 +142,10 @@ type Config struct {
 	// Authority is the operator-controlled DNS endpoint used in node URIs.
 	Authority    string
 	Transport    *TransportConfig
-	Driver       string
-	DSN          string
-	Project      string
+	Driver        string
+	DSN           string
+	DriverOptions map[string]any
+	Project       string
 	DefaultScope *model.ScopeSelector
 	Address      string
 	UI           bool
@@ -213,6 +216,10 @@ type Config struct {
 	// runtime. When absent, the legacy process-local default remains in use and
 	// ontology management methods are not advertised.
 	Ontology *OntologyConfig
+	// OntologyPreset selects an expected genesis preset (currently "beads").
+	// It is genesis-only and never auto-mutates an uninitialized or existing
+	// store; startup directs the operator to `plug init --preset <name>`.
+	OntologyPreset string
 	// StaleOntologySource is an optional protected ontology source for read-only
 	// age/status selection. Without it, view.run uses the same immutable
 	// built-in ontology instance installed on the Writer and Service.
@@ -259,6 +266,7 @@ type Runtime struct {
 	beadsImportMarked  bool
 	sourceMarker       sourceWorkflowMarker
 	historicalWorkflow bool
+	editionInfo        StoreEditionInfo
 
 	config    Config
 	ctx       context.Context
@@ -1001,6 +1009,12 @@ func normalizeConfig(config Config) (Config, error) {
 	default:
 		return Config{}, fmt.Errorf("composition: unsupported storage driver %q", config.Driver)
 	}
+	if err := validateOntologyPreset(config.OntologyPreset); err != nil {
+		return Config{}, err
+	}
+	if config.OntologyPreset != "" && config.Ontology != nil {
+		return Config{}, errors.New("composition: ontology.preset and ontology.source are mutually exclusive")
+	}
 	if config.LeaseHolder == "" {
 		config.LeaseHolder = "plug-server-" + randomID()
 	}
@@ -1061,8 +1075,12 @@ func normalizeTransport(input *TransportConfig) (*TransportConfig, error) {
 }
 
 func openStore(ctx context.Context, config Config) (driver.Store, error) {
+	var options map[string]any
+	if len(config.DriverOptions) > 0 {
+		options = maps.Clone(config.DriverOptions)
+	}
 	if config.StoreFactory != nil {
-		store, err := config.StoreFactory(ctx, config.Driver, driver.Config{DSN: config.DSN})
+		store, err := config.StoreFactory(ctx, config.Driver, driver.Config{DSN: config.DSN, Options: options})
 		if err != nil {
 			return nil, err
 		}
@@ -1073,11 +1091,11 @@ func openStore(ctx context.Context, config Config) (driver.Store, error) {
 	}
 	switch config.Driver {
 	case "memory":
-		return (memory.Driver{}).Open(ctx, driver.Config{})
+		return (memory.Driver{}).Open(ctx, driver.Config{Options: options})
 	case "sqlite":
-		return (sqlite.Driver{AbortStalledCommit: config.AbortSQLiteStalledCommit}).Open(ctx, driver.Config{DSN: config.DSN})
+		return (sqlite.Driver{AbortStalledCommit: config.AbortSQLiteStalledCommit}).Open(ctx, driver.Config{DSN: config.DSN, Options: options})
 	case "postgres":
-		return (postgres.Driver{}).Open(ctx, driver.Config{DSN: config.DSN})
+		return (postgres.Driver{}).Open(ctx, driver.Config{DSN: config.DSN, Options: options})
 	default:
 		return nil, fmt.Errorf("composition: unsupported storage driver %q", config.Driver)
 	}
@@ -1088,6 +1106,17 @@ func (r *Runtime) bind(config Config, previous *Runtime) error {
 	if err != nil {
 		return fmt.Errorf("composition: read store metadata: %w", err)
 	}
+	verifiedEdition, err := verifyStoreEdition(r.ctx, r.Store, meta, config)
+	if err != nil {
+		return err
+	}
+	r.editionInfo = verifiedEdition.info
+	slog.InfoContext(r.ctx, "composition verified store edition",
+		"edition", r.editionInfo.Edition,
+		"profile", r.editionInfo.Profile,
+		"genesis", r.editionInfo.Genesis,
+		"source_edition", r.editionInfo.SourceEdition,
+	)
 	authConfig, oidc, err := composeAuth(config, r.Store)
 	if err != nil {
 		return err
@@ -1158,6 +1187,11 @@ func (r *Runtime) bind(config Config, previous *Runtime) error {
 			config.Ontology.Authorizer == nil && readAuthorize == nil && config.AuthorizeReadBatch == nil && config.EventAuthorization == nil
 		if config.NativeImportOntology && meta.Head.IsZero() {
 			ontologyLocator = config.Ontology.Source
+		} else if verifiedEdition.info.Edition == gedition.EditionG {
+			ontologyLocator, ontologySourceRef, ontologySnapshot, err = loadFormatGConfiguredOntology(r.ctx, r.Store, meta, config.Project, config.Ontology, verifiedEdition)
+			if err != nil {
+				return err
+			}
 		} else {
 			ontologyLocator, ontologySourceRef, ontologySnapshot, err = loadConfiguredOntology(r.ctx, r.Store, meta, config.Project, config.Ontology)
 			if err != nil {
@@ -1176,6 +1210,8 @@ func (r *Runtime) bind(config Config, previous *Runtime) error {
 	ontologyRuntime := service.NewOntology(nil)
 	if config.Ontology != nil && !(config.NativeImportOntology && meta.Head.IsZero()) {
 		ontologyRuntime.Refresh(ontologySnapshot)
+	} else if verifiedEdition.info.Edition == gedition.EditionG {
+		ontologyRuntime.Refresh(verifiedEdition.snapshot)
 	}
 	// Renewal is already running. Complete the current-image upgrade before
 	// any request is admitted; ordinary writes retain their two-second pre phase.
@@ -1376,6 +1412,11 @@ func (r *Runtime) bind(config Config, previous *Runtime) error {
 	if err := rpc.BindService(registry, r.Service); err != nil {
 		return fmt.Errorf("composition: bind service: %w", err)
 	}
+	if verifiedEdition.info.Edition == gedition.EditionG {
+		if err := rpc.BindNodeTransition(registry, r.Service, nil); err != nil {
+			return fmt.Errorf("composition: bind node.transition: %w", err)
+		}
+	}
 	if ontologyService != nil {
 		if err := ontologyrpc.Bind(registry, ontologyService); err != nil {
 			return fmt.Errorf("composition: bind ontology: %w", err)
@@ -1553,8 +1594,18 @@ func (r *Runtime) bind(config Config, previous *Runtime) error {
 	if limit := config.HTTP.MaxConcurrentRequests; limit > 0 {
 		writeCapacity = min(writeCapacity, max(1, limit-1))
 	}
+	if verifiedEdition.info.Edition == gedition.EditionG {
+		if err := verifyGOnlyRegistry(registry); err != nil {
+			return err
+		}
+	}
+	serverVersion := ""
+	if verifiedEdition.info.Edition == gedition.EditionG {
+		serverVersion = FormatGServerVersion
+	}
 	r.RPC, err = rpc.NewForLease(r.ctx, registry, rpc.Config{
-		Incarnation: meta.Incarnation, DefaultProject: config.Project, DefaultScope: config.DefaultScope, ScopeVisible: r.Service.CheckScopeAccess,
+		ServerVersion: serverVersion,
+		Incarnation:   meta.Incarnation, DefaultProject: config.Project, DefaultScope: config.DefaultScope, ScopeVisible: r.Service.CheckScopeAccess,
 		AuthMode: config.AuthMode, OntologyRevision: model.Natural64(1), CursorKey: key,
 		GraphWriteCapacity: writeCapacity,
 		ScopeProject:       r.Service.ScopeProject,

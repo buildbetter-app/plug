@@ -3671,6 +3671,7 @@ tools/lexicon/rules.go
 tools/lexicon/source_manifest.txt
 tools/lexicon/sources.d/cardb20.txt
 tools/lexicon/sources.d/g1.txt
+tools/lexicon/sources.d/g4.txt
 tools/lexicon/sources.d/ontologyv0pg-b14pg.txt
 tools/lexicon/sources.d/ontologyv0pg-fixtures.txt
 tools/lexicon/sources.d/ontologyv0pg-queryplans.txt

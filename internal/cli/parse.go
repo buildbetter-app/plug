@@ -16,7 +16,8 @@ import (
 
 const Usage = `Usage: plug [--server URL | --memory] [--scope TYPE/ID | --project PROJECT] [--agent LABEL] [--json] COMMAND
 
-Shared server:
+Shared server & genesis:
+  init (--preset beads | --ontology-file PATH) [--db PATH | --dsn DSN] [--idempotency-key KEY]
   server                 Start the configured shared HTTP server
   server --local         Start a disposable loopback server with embedded UI
 

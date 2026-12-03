@@ -110,6 +110,15 @@ func parseConfig(data []byte, directory string) (Config, error) {
 					config.Ontology = &OntologyConfig{Source: service.StaticOntologySource(ref)}
 				}
 			}
+		case "ontology.preset":
+			config.OntologyPreset, err = configString(raw, key)
+			if err == nil {
+				if config.OntologyPreset == "" {
+					err = errors.New("composition: unsupported ontology.preset; supported presets: beads")
+				} else {
+					err = validateOntologyPreset(config.OntologyPreset)
+				}
+			}
 		default:
 			// parseConfigMap canonicalizes and validates all keys. Keep this
 			// guard in case a future alias is added without a field mapping.
@@ -117,6 +126,11 @@ func parseConfig(data []byte, directory string) (Config, error) {
 		}
 		if err != nil {
 			return Config{}, err
+		}
+	}
+	if _, hasPreset := values["ontology.preset"]; hasPreset {
+		if _, hasSource := values["ontology.source"]; hasSource {
+			return Config{}, errors.New("composition: ontology.preset and ontology.source are mutually exclusive")
 		}
 	}
 	_, typeSet := values["defaultScope.type"]
@@ -305,7 +319,7 @@ func canonicalConfigKey(key string) (string, bool) {
 		return "project", true
 	case "ui", "server.ui":
 		return "ui", true
-	case "auth.mode", "ontology.source", "defaultScope.type", "defaultScope.id":
+	case "auth.mode", "ontology.source", "ontology.preset", "defaultScope.type", "defaultScope.id":
 		return key, true
 	case "transport.mode", "transport.cert_file", "transport.key_file", "transport.trusted_proxies":
 		return key, true

@@ -110,10 +110,38 @@
     renderCatalog(state.config.catalog || {});
     renderFrames(Array.isArray(state.config.frames) ? state.config.frames : []);
   }
-  const bridgeDeniedMethods = new Set(["plugin.plan", "plugin.apply", "ontology.apply"]);
-  const bridgeDeniedPrefixes = ["auth.", "network.", "http.", "secret."];
-  const bridgeDeniedFields = new Set(["authorization", "cookie", "credentials", "token", "access_token", "secret", "url", "endpoint", "origin"]);
-  function bridgeMethodDenied(method) { return bridgeDeniedMethods.has(method) || bridgeDeniedPrefixes.some((prefix) => method.startsWith(prefix)); }
+  const bridgeDeniedMethods = new Set([
+    "plugin.plan", "plugin.apply",
+    "ontology.plan", "ontology.apply",
+    "gate.attest",
+    "presence.challenge", "presence.verify",
+  ]);
+  const bridgeDeniedPrefixes = [
+    "auth.", "authn.", "identity.", "grant.", "attestation.", "enrollment.",
+    "network.", "http.", "secret.",
+  ];
+  const bridgeDeniedFields = new Set([
+    "authorization", "cookie", "credentials", "token", "access_token", "secret", "url", "endpoint", "origin",
+    "humanpresence", "human_presence",
+    "challengeid", "challenge_id",
+    "presenceproof", "presence_proof",
+    "presencehandle", "presence_handle",
+    "attestationproof", "attestation_proof",
+    "apikey", "api_key", "bearer",
+    "idtoken", "id_token",
+    "refreshtoken", "refresh_token",
+    "sessiontoken", "session_token",
+  ]);
+  function bridgeMethodDenied(method) {
+    if (typeof method !== "string" || !method) return true;
+    const lower = method.toLowerCase();
+    return bridgeDeniedMethods.has(lower) || bridgeDeniedPrefixes.some((prefix) => lower.startsWith(prefix));
+  }
+  function bridgeWrapperDenied(method, params) {
+    if (method !== "plug_call" && method !== "plug.call") return false;
+    if (!params || typeof params !== "object" || !Object.hasOwn(params, "method")) return false;
+    return bridgeMethodDenied(params.method);
+  }
   function bridgeFieldDenied(value) {
     if (!value || typeof value !== "object") return false;
     if (Array.isArray(value)) return value.some(bridgeFieldDenied);
@@ -137,7 +165,7 @@
     bridgeResponse(source, { jsonrpc: "2.0", id: id == null ? null : id, error: { code: -32000, message: detail, data: { code } } });
   }
   function installBridge(frame, descriptor) {
-    const methods = new Set(Array.isArray(descriptor.methods) ? descriptor.methods : []);
+    const methods = new Set((Array.isArray(descriptor.methods) ? descriptor.methods : []).filter((m) => typeof m === "string" && !bridgeMethodDenied(m)));
     const project = typeof descriptor.project === "string" ? descriptor.project : state.config.project;
     const callTimes = [];
     const pending = new Set();
@@ -175,6 +203,9 @@
       const params = request.params == null ? {} : request.params;
       if (!params || typeof params !== "object" || Array.isArray(params) || bridgeFieldDenied(params)) {
         bridgeFailure(event.source, request.id, "bridge_field_denied", "Bridge params contain a credential or egress field."); return;
+      }
+      if (bridgeWrapperDenied(request.method, params)) {
+        bridgeFailure(event.source, request.id, "method_not_granted", "Wrapped bridge method is not granted."); return;
       }
       if (bridgeProjectDenied(params, project)) {
         bridgeFailure(event.source, request.id, "scope_denied", "Bridge params are outside the granted project."); return;

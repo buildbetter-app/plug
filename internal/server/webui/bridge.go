@@ -131,6 +131,9 @@ func (b *Bridge) Authorize(data []byte) (BridgeCall, error) {
 	if err := rejectBridgeFields(values, "params"); err != nil {
 		return BridgeCall{}, err
 	}
+	if err := checkBridgeWrapper(envelope.Method, values); err != nil {
+		return BridgeCall{}, err
+	}
 	if err := checkBridgeProjects(values, b.grant.Project, "params"); err != nil {
 		return BridgeCall{}, err
 	}
@@ -185,20 +188,54 @@ func validBridgeMethod(method string) bool {
 }
 
 func bridgeMethodForbidden(method string) bool {
-	if method == "plugin.plan" || method == "plugin.apply" || method == "ontology.apply" {
+	lower := strings.ToLower(method)
+	switch lower {
+	case "plugin.plan", "plugin.apply",
+		"ontology.plan", "ontology.apply",
+		"gate.attest",
+		"presence.challenge", "presence.verify":
 		return true
 	}
-	for _, prefix := range []string{"auth.", "network.", "http.", "secret."} {
-		if strings.HasPrefix(method, prefix) {
+	for _, prefix := range []string{
+		"auth.", "authn.", "identity.", "grant.", "attestation.", "enrollment.",
+		"network.", "http.", "secret.",
+	} {
+		if strings.HasPrefix(lower, prefix) {
 			return true
 		}
 	}
 	return false
 }
 
+// checkBridgeWrapper ensures generic wrapper calls (plug_call / plug.call)
+// cannot forward a protected or malformed inner method.
+func checkBridgeWrapper(method string, values map[string]json.RawMessage) error {
+	if method != "plug_call" && method != "plug.call" {
+		return nil
+	}
+	rawInner, present := values["method"]
+	if !present {
+		return nil
+	}
+	var inner string
+	if err := json.Unmarshal(rawInner, &inner); err != nil || !validBridgeMethod(inner) || bridgeMethodForbidden(inner) {
+		return &BridgeError{Code: "method_not_granted", Message: "wrapped bridge method is not granted"}
+	}
+	return nil
+}
+
 var bridgeFieldNames = map[string]struct{}{
 	"authorization": {}, "cookie": {}, "credentials": {}, "token": {},
 	"access_token": {}, "secret": {}, "url": {}, "endpoint": {}, "origin": {},
+	"humanpresence": {}, "human_presence": {},
+	"challengeid": {}, "challenge_id": {},
+	"presenceproof": {}, "presence_proof": {},
+	"presencehandle": {}, "presence_handle": {},
+	"attestationproof": {}, "attestation_proof": {},
+	"apikey": {}, "api_key": {}, "bearer": {},
+	"idtoken": {}, "id_token": {},
+	"refreshtoken": {}, "refresh_token": {},
+	"sessiontoken": {}, "session_token": {},
 }
 
 func rejectBridgeFields(values map[string]json.RawMessage, location string) error {
@@ -212,21 +249,23 @@ func rejectBridgeFields(values map[string]json.RawMessage, location string) erro
 				return &BridgeError{Code: "scope_denied", Message: "bridge project must be a string"}
 			}
 		}
-		var nested map[string]json.RawMessage
-		if err := json.Unmarshal(raw, &nested); err == nil && nested != nil {
-			if err := rejectBridgeFields(nested, location+"."+key); err != nil {
-				return err
-			}
+		if err := rejectBridgeFieldValue(raw, location+"."+key); err != nil {
+			return err
 		}
-		var list []json.RawMessage
-		if err := json.Unmarshal(raw, &list); err == nil {
-			for index, item := range list {
-				var object map[string]json.RawMessage
-				if err := json.Unmarshal(item, &object); err == nil && object != nil {
-					if err := rejectBridgeFields(object, fmt.Sprintf("%s.%s[%d]", location, key, index)); err != nil {
-						return err
-					}
-				}
+	}
+	return nil
+}
+
+func rejectBridgeFieldValue(raw json.RawMessage, location string) error {
+	var nested map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &nested); err == nil && nested != nil {
+		return rejectBridgeFields(nested, location)
+	}
+	var list []json.RawMessage
+	if err := json.Unmarshal(raw, &list); err == nil && list != nil {
+		for index, item := range list {
+			if err := rejectBridgeFieldValue(item, fmt.Sprintf("%s[%d]", location, index)); err != nil {
+				return err
 			}
 		}
 	}
