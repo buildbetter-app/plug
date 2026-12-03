@@ -83,7 +83,7 @@ func TestUnmarkedCatalogInventory(t *testing.T) {
 		t.Fatal(err)
 	}
 	descriptors := sha256.Sum256(encoded)
-	if hex.EncodeToString(descriptors[:]) != "9f5d115c5ccd92d0c87f8c6e7076636b0d4f44e83dd8398b5e837739ace4af43" {
+	if hex.EncodeToString(descriptors[:]) != "029a0310bd2ec276172cf0c1adfa1109aaca447cf62cdcbe9225e442a705b4bb" {
 		t.Fatalf("unmarked descriptors changed: %x", descriptors)
 	}
 	var callable []wire.MethodDesc
@@ -97,7 +97,7 @@ func TestUnmarkedCatalogInventory(t *testing.T) {
 		t.Fatal(err)
 	}
 	hash := sha256.Sum256(document)
-	if hex.EncodeToString(hash[:]) != "2e148e590d0d2147f4e571c924ab04d5a5dfa8ccdce36cdc0d54c77ccc0a107b" {
+	if hex.EncodeToString(hash[:]) != "9469fd543277c535b18ab3d01d773c910bd93b1237a944298c312d6e680da5e9" {
 		t.Fatalf("unmarked callable OpenRPC changed: %x", hash)
 	}
 }

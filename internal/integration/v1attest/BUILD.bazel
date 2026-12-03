@@ -1,0 +1,41 @@
+load("@rules_go//go:def.bzl", "go_test")
+
+# Engine-level evidence for the protected gate.attest writer. Both engines are
+# mandatory: TestMain starts one labelled disposable PostgreSQL container per
+# run, and every cell also runs on a disposable file SQLite store. The cells
+# are engine-level diagnostics; the public-wire attestation cells run in the
+# owner's integrated matrix.
+go_test(
+    name = "v1attest_test",
+    size = "enormous",
+    srcs = glob(["*_test.go"]),
+    tags = [
+        "local",
+        "requires-network",
+    ],
+    deps = [
+        "//internal/core/authz",
+        "//internal/core/events",
+        "//internal/core/gateattest",
+        "//internal/core/gatestate",
+        "//internal/core/model",
+        "//internal/core/ontology",
+        "//internal/core/pipeline",
+        "//internal/core/service",
+        "//internal/plugins/authnapikey",
+        "//internal/plugins/authzfixed",
+        "//internal/server/authzrpc",
+        "//internal/server/events",
+        "//internal/server/transport/httpjson",
+        "//internal/storage/conformance",
+        "//internal/storage/driver",
+        "//internal/storage/postgres",
+        "//internal/storage/sqlite",
+    ],
+)
+
+filegroup(
+    name = "lexicon_files",
+    srcs = glob(["**"]),
+    visibility = ["//visibility:public"],
+)
