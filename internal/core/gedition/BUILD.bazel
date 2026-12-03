@@ -1,0 +1,38 @@
+load("@rules_go//go:def.bzl", "go_library", "go_test")
+
+go_library(
+    name = "gedition",
+    srcs = [
+        "constants.go",
+        "genesis.go",
+        "json_strict.go",
+        "manifest.go",
+        "marker.go",
+        "reader.go",
+        "replay.go",
+        "selection.go",
+        "target.go",
+    ],
+    importpath = "github.com/buildbetter-app/plugs/internal/core/gedition",
+    visibility = ["//:__subpackages__"],
+    deps = [
+        "//internal/core/model",
+        "//internal/storage/driver",
+    ],
+)
+
+go_test(
+    name = "gedition_test",
+    srcs = ["gedition_test.go"],
+    embed = [":gedition"],
+    deps = [
+        "//internal/core/model",
+        "//internal/storage/driver",
+    ],
+)
+
+filegroup(
+    name = "lexicon_files",
+    srcs = glob(["**"]),
+    visibility = ["//visibility:public"],
+)

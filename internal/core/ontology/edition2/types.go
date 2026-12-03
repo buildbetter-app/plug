@@ -25,6 +25,10 @@ const (
 	WriteOrdinary WriteClass = "ordinary"
 	// WriteCreateOnly fields may be supplied only by the creating request.
 	WriteCreateOnly WriteClass = "create_only"
+	// WriteImmutable fields may be set once and never altered or removed.
+	WriteImmutable WriteClass = "immutable"
+	// WriteServer fields are owned and written only by the core host.
+	WriteServer WriteClass = "server"
 	// WriteProtected fields are written only by a registered protected
 	// writer; every ordinary route that touches one refuses.
 	WriteProtected WriteClass = "protected"
@@ -34,27 +38,51 @@ const (
 type FieldKind string
 
 const (
-	KindString  FieldKind = "string"
-	KindBoolean FieldKind = "boolean"
-	KindInteger FieldKind = "integer"
-	KindEnum    FieldKind = "enum"
+	KindString    FieldKind = "string"
+	KindBoolean   FieldKind = "boolean"
+	KindInteger   FieldKind = "integer"
+	KindNumber    FieldKind = "number"
+	KindEnum      FieldKind = "enum"
+	KindStrings   FieldKind = "strings"
+	KindList      FieldKind = "list"
+	KindDate      FieldKind = "date"
+	KindTimestamp FieldKind = "timestamp"
+	KindNodeRef   FieldKind = "node_ref"
+	KindDuration  FieldKind = "duration"
+	KindObject    FieldKind = "object"
+	KindJSON      FieldKind = "json"
 )
 
 // Field is one compiled typed field. Default is the canonical JSON of the
 // typed default, applied only to absent data.
 type Field struct {
-	Key      string          `json:"key"`
-	Kind     FieldKind       `json:"type"`
-	Values   []string        `json:"values,omitempty"`
-	Required bool            `json:"required"`
-	Default  json.RawMessage `json:"default,omitempty"`
-	Write    WriteClass      `json:"write"`
+	Key               string           `json:"key"`
+	Kind              FieldKind        `json:"type"`
+	Values            []string         `json:"values,omitempty"`
+	Required          bool             `json:"required"`
+	Default           json.RawMessage  `json:"default,omitempty"`
+	Write             WriteClass       `json:"write"`
+	Minimum           *int64           `json:"minimum,omitempty"`
+	Maximum           *int64           `json:"maximum,omitempty"`
+	Owner             string           `json:"owner,omitempty"`
+	Nullable          bool             `json:"nullable,omitempty"`
+	NullNormalization string           `json:"null_normalization,omitempty"`
+	MaxScalars        *int             `json:"max_scalars,omitempty"`
+	MaxItems          *int             `json:"max_items,omitempty"`
+	MaxBytes          *int             `json:"max_bytes,omitempty"`
+	Unique            bool             `json:"unique,omitempty"`
+	Pattern           string           `json:"pattern,omitempty"`
+	Items             *Field           `json:"items,omitempty"`
+	TargetTypes       []string         `json:"target_types,omitempty"`
+	Many              bool             `json:"many,omitempty"`
+	Properties        map[string]Field `json:"properties,omitempty"`
 }
 
 // Status is one declared status key.
 type Status struct {
-	Key  string `json:"key"`
-	Name string `json:"name"`
+	Key      string `json:"key"`
+	Name     string `json:"name"`
+	Archived bool   `json:"archived,omitempty"`
 }
 
 // GateBinding is exactly self or one local subject-to-gate relation. Compile
@@ -78,13 +106,15 @@ type Obligation struct {
 // finite status lists; Default is the target dispatched by node.transition.
 // Guards lists guard IDs in declaration order; all must hold.
 type Action struct {
-	Key        string      `json:"key"`
-	Workflow   string      `json:"workflow"`
-	From       []string    `json:"from"`
-	Targets    []string    `json:"targets"`
-	Default    string      `json:"default"`
-	Guards     []string    `json:"guards,omitempty"`
-	Obligation *Obligation `json:"obligation,omitempty"`
+	Key         string      `json:"key"`
+	Workflow    string      `json:"workflow"`
+	From        []string    `json:"from"`
+	Targets     []string    `json:"targets"`
+	Default     string      `json:"default"`
+	Guards      []string    `json:"guards,omitempty"`
+	Effects     []Effect    `json:"effects,omitempty"`
+	Obligation  *Obligation `json:"obligation,omitempty"`
+	FromOmitted bool        `json:"-"`
 }
 
 // Admits reports whether status is a declared source of the action.
@@ -92,11 +122,15 @@ func (a Action) Admits(status string) bool { return contains(a.From, status) }
 
 // Workflow is one compiled state machine.
 type Workflow struct {
-	Key       string              `json:"key"`
-	Statuses  []string            `json:"statuses"`
-	Initial   string              `json:"initial"`
-	StateSets map[string][]string `json:"state_sets,omitempty"`
-	Actions   map[string]Action   `json:"actions,omitempty"`
+	Key          string              `json:"key"`
+	Statuses     []string            `json:"statuses"`
+	Initial      string              `json:"initial"`
+	StateSets    map[string][]string `json:"state_sets,omitempty"`
+	TargetGuards []TargetGuard       `json:"target_guards,omitempty"`
+	Actions      map[string]Action   `json:"actions,omitempty"`
+	Creation     *CreationBinding    `json:"creation,omitempty"`
+	ReadyOrder   *ReadyOrder         `json:"ready_order,omitempty"`
+	Archived     bool                `json:"archived,omitempty"`
 }
 
 // Type is one compiled node type.
@@ -105,6 +139,8 @@ type Type struct {
 	Name              string           `json:"name"`
 	Workflow          string           `json:"workflow"`
 	Fields            map[string]Field `json:"fields,omitempty"`
+	ReadyOrder        *ReadyOrder      `json:"ready_order,omitempty"`
+	Archived          bool             `json:"archived,omitempty"`
 	AttestationPolicy string           `json:"attestation_policy,omitempty"`
 }
 
@@ -112,39 +148,71 @@ type Type struct {
 // relation used by an obligation is a protected input that ordinary link,
 // unlink and update routes cannot create, remove or retarget.
 type EdgeKind struct {
-	Key         string   `json:"key"`
-	Name        string   `json:"name"`
-	SourceTypes []string `json:"source_types"`
-	TargetTypes []string `json:"target_types"`
-	TargetArms  []string `json:"target_arms"`
-	OnDelete    string   `json:"on_delete"`
-	Protected   bool     `json:"protected"`
+	Key          string              `json:"key"`
+	Name         string              `json:"name"`
+	Properties   map[string]Field    `json:"properties,omitempty"`
+	Indexes      []EdgePropertyIndex `json:"indexes,omitempty"`
+	SourceTypes  []string            `json:"source_types"`
+	TargetTypes  []string            `json:"target_types"`
+	TargetArms   []string            `json:"target_arms"`
+	Hierarchy    string              `json:"hierarchy,omitempty"`
+	Acyclic      *AcyclicConstraint  `json:"acyclic,omitempty"`
+	PairUnique   string              `json:"pair_unique,omitempty"`
+	OnDelete     string              `json:"on_delete"`
+	Satisfaction string              `json:"satisfaction,omitempty"`
+	Propagation  []EdgePropagation   `json:"propagation,omitempty"`
+	Archived     bool                `json:"archived,omitempty"`
+	Protected    bool                `json:"protected"`
 }
 
 // PredicateOp is a closed predicate IR tag.
 type PredicateOp string
 
 const (
-	OpAllOf        PredicateOp = "all_of"
-	OpAnyOf        PredicateOp = "any_of"
-	OpNot          PredicateOp = "not"
-	OpFieldPresent PredicateOp = "field_present"
-	OpFieldEquals  PredicateOp = "field_equals"
-	OpStatusIn     PredicateOp = "status_in"
+	OpAllOf          PredicateOp = "all_of"
+	OpAnyOf          PredicateOp = "any_of"
+	OpNot            PredicateOp = "not"
+	OpFieldPresent   PredicateOp = "field_present"
+	OpFieldEquals    PredicateOp = "field_equals"
+	OpFieldIn        PredicateOp = "field_in"
+	OpFieldCompare   PredicateOp = "field_compare"
+	OpStatusIn       PredicateOp = "status_in"
+	OpEdgeQuantified PredicateOp = "edge_quantified"
+	OpSatisfied      PredicateOp = "satisfied"
+	OpEvidence       PredicateOp = "evidence"
+	OpPermission     PredicateOp = "permission"
+	// Protected-translator-only legacy fact guards admitted solely via
+	// CompileGWithCompatibility and rejected in raw public JSON.
+	OpNotTemplate    PredicateOp = "not_template"
+	OpNoOpenChildren PredicateOp = "no_open_children"
+	OpNoOpenBlockers PredicateOp = "no_open_blockers"
 )
 
-// Predicate is one compiled row-local predicate. Path is a typed operand
+// Predicate is one compiled predicate IR node. Path is a typed operand
 // ("fields.<key>" or a core path), Value the canonical JSON operand of
-// field_equals, Set the state-set name of status_in (resolved to Statuses in
-// the bound workflow), Args the operands of all_of/any_of and Arg of not.
+// field_equals/field_compare, Set the state-set name of status_in (resolved
+// to Statuses in the bound workflow), Args the operands of all_of/any_of and
+// Arg of not.
 type Predicate struct {
-	Op       PredicateOp     `json:"op"`
-	Path     string          `json:"path,omitempty"`
-	Value    json.RawMessage `json:"value,omitempty"`
-	Set      string          `json:"set,omitempty"`
-	Statuses []string        `json:"statuses,omitempty"`
-	Args     []Predicate     `json:"args,omitempty"`
-	Arg      *Predicate      `json:"arg,omitempty"`
+	Op          PredicateOp                `json:"op"`
+	Path        string                     `json:"path,omitempty"`
+	Value       json.RawMessage            `json:"value,omitempty"`
+	Values      []json.RawMessage          `json:"values,omitempty"`
+	Cmp         string                     `json:"cmp,omitempty"`
+	OtherPath   string                     `json:"other_path,omitempty"`
+	Set         string                     `json:"set,omitempty"`
+	Statuses    []string                   `json:"statuses,omitempty"`
+	Args        []Predicate                `json:"args,omitempty"`
+	Arg         *Predicate                 `json:"arg,omitempty"`
+	Relation    string                     `json:"relation,omitempty"`
+	Direction   string                     `json:"direction,omitempty"`
+	TargetTypes []string                   `json:"target_types,omitempty"`
+	Quantifier  string                     `json:"quantifier,omitempty"`
+	Predicate   *Predicate                 `json:"predicate,omitempty"`
+	MaxDepth    int                        `json:"max_depth,omitempty"`
+	Properties  map[string]json.RawMessage `json:"properties,omitempty"`
+	Min         *int                       `json:"min,omitempty"`
+	Kinds       []string                   `json:"kinds,omitempty"`
 }
 
 // Statement is one admitted statement class of an attestation policy.
@@ -217,17 +285,29 @@ type Policy struct {
 	Digest     string               `json:"-"`
 }
 
-// Catalog is one compiled extension document. Digest is the lowercase hex
-// SHA-256 of the canonical normalized catalog.
+// Catalog is one compiled plug.ontology/2 document. Digest is the lowercase
+// hex SHA-256 of the canonical normalized catalog.
 type Catalog struct {
-	Format    string               `json:"format"`
-	Statuses  map[string]Status    `json:"statuses"`
-	Workflows map[string]Workflow  `json:"workflows"`
-	Types     map[string]Type      `json:"types"`
-	Guards    map[string]Predicate `json:"guards,omitempty"`
-	EdgeKinds map[string]EdgeKind  `json:"edge_kinds,omitempty"`
-	Policies  map[string]Policy    `json:"attestation_policies,omitempty"`
-	Digest    string               `json:"-"`
+	Format               string                   `json:"format"`
+	Statuses             map[string]Status        `json:"statuses"`
+	Workflows            map[string]Workflow      `json:"workflows"`
+	Types                map[string]Type          `json:"types"`
+	Guards               map[string]Predicate     `json:"guards,omitempty"`
+	Allocator            *Allocator               `json:"allocator,omitempty"`
+	EdgeKinds            map[string]EdgeKind      `json:"edge_kinds,omitempty"`
+	ScopeTypes           map[string]ScopeType     `json:"scope_types,omitempty"`
+	ScopeRelations       map[string]ScopeRelation `json:"scope_relations,omitempty"`
+	Queues               map[string]Queue         `json:"queues,omitempty"`
+	ValidatingPre        map[string]ValidatingPre `json:"validating_pre,omitempty"`
+	Policies             map[string]Policy        `json:"attestation_policies,omitempty"`
+	Compatibility        *Compatibility           `json:"compatibility,omitempty"`
+	Digest               string                   `json:"-"`
+	DeclarationDigest    string                   `json:"-"`
+	SourceSnapshotDigest string                   `json:"-"`
+	CompilationDigest    string                   `json:"-"`
+	// LegacyCompiled indicates whether this catalog was compiled via CompileG
+	// (full Format-G without Profile I).
+	FormatGMode bool `json:"-"`
 }
 
 // Type returns one compiled type.
