@@ -100,6 +100,34 @@ func (a *admissionHooks) call(ctx context.Context, keys []publication.Key, metho
 	}
 }
 
+// traceTap is a test seam on the composed host's tracer: after the recorder
+// has recorded an event, it runs the callback a cell installed, on the
+// reporting goroutine; nil installs nothing. The fence reports a decision
+// while the side of the fence that made it is still held, and the Tracer
+// contract permits only reads there. A cell may still use the seam to latch
+// the fence (Latch takes no gate side and never waits) or to sleep while a
+// request holds the shared side (C4's protected-gate cases); it must clear
+// the callback after each call.
+type traceTap struct {
+	mu sync.Mutex
+	fn func(publication.Event)
+}
+
+func (a *traceTap) set(fn func(publication.Event)) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.fn = fn
+}
+
+func (a *traceTap) Trace(event publication.Event) {
+	a.mu.Lock()
+	fn := a.fn
+	a.mu.Unlock()
+	if fn != nil {
+		fn(event)
+	}
+}
+
 // hostOptions tunes one host. Zero values select the K2 fence defaults and
 // the presence and fence composition alone; profile selects a full V1 host
 // (fullhost_test.go).
@@ -128,6 +156,7 @@ type host struct {
 	floor    *registryProcess
 	record   *publication.Recorder
 	hooks    *admissionHooks
+	tap      *traceTap
 
 	raw     driver.Store
 	store   *instrStore
@@ -183,7 +212,7 @@ func newHost(t *testing.T, e engine, cell string, opts hostOptions) *host {
 func newBareHost(t *testing.T, e engine, cell string, opts hostOptions) *host {
 	t.Helper()
 	h := &host{t: t, ctx: context.Background(), e: e, opts: opts, clock: &clock{}, ids: map[string]*identity{},
-		record: &publication.Recorder{}, hooks: &admissionHooks{}}
+		record: &publication.Recorder{}, hooks: &admissionHooks{}, tap: &traceTap{}}
 	h.ev = newEvidence(t, cell, e.name)
 	h.ev.attachTrace(h.record)
 	h.people = newIssuer(t, peopleIssuer, map[principal.Kind]string{principal.KindUser: "human", principal.KindAgent: "agent"}, h.clock)
@@ -286,7 +315,7 @@ func (h *host) config() v1compose.Config {
 		RelyingParty: presence.RelyingParty{ID: rpID, Origins: []string{confirmOrigin}, Timeout: presence.MaxLifetime},
 		Operators:    h.operator.Trust(),
 		Methods:      []string{"gate.attest"}, HumanTypes: []string{"human"},
-		Now: h.clock.now, Tracer: h.record, Fence: h.opts.fence,
+		Now: h.clock.now, Tracer: publication.Tee{h.record, h.tap}, Fence: h.opts.fence,
 		Hooks:        owner.Hooks{AfterAdmission: h.hooks.call},
 		FloorTimeout: 5 * time.Second,
 	}

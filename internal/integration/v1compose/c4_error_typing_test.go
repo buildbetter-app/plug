@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -25,37 +26,58 @@ import (
 // publishes nothing. Every refused request is then retried unchanged and
 // succeeds, so the retryable flag is honest.
 //
-// Two layers can write the refusal, and the cell attributes each case to
-// exactly one of them from the HTTP status and the fence trace of the
-// request (admit or admit_refused of its response frame); the hint alone
-// does not distinguish the layers for latched and not-serving refusals:
+// Three layers can write the refusal. The cell attributes each case to
+// exactly one of them from the fence trace of the request, never from the
+// hint: the intent method of the request's single commit refusal and the
+// admit or admit_refused of its response frame. The hint tells the layers
+// apart only for a deadline ("commit deadline; nothing was committed",
+// "publication fence deadline; retry" and "release deadline"); latched and
+// not-serving refusals carry the same code and hint in every layer.
 //
+//   - the owner commit check (owner.Owner.checkCommit -> commitRefusal): the
+//     request's own pre-COMMIT check, which runs first in the outer-first
+//     callback chain, refuses (commit_refused with no intent method) with a
+//     typed error that stepup.MapError passes through; the owner releases it
+//     through the fence as an ordinary HTTP 200 frame;
 //   - the step-up mapping (stepup.MapError -> stepup.FenceError): the
-//     handler returns a typed JSON-RPC error that the owner releases through
-//     the fence as an ordinary HTTP 200 frame;
+//     request's own check passed and the protected commit gate's acquisition
+//     refuses with a raw fence sentinel (commit_refused with the
+//     presence.protected or principal.protected intent); the typed JSON-RPC
+//     error is released through the fence as an HTTP 200 frame;
 //   - the owner release refusal (Owner.refuse): the fence refuses the
-//     response frame itself, so the owner writes HTTP 503 with the typed
-//     refusal and none of the handler's bytes.
+//     response frame itself, so the owner writes HTTP 503 (id null) with the
+//     typed refusal and none of the handler's bytes.
+//
+// The step-up mapping is reached only by a sentinel that arrives after the
+// request's own check passed and before the protected gate acquires. The
+// protected-gate cases place it there through a test seam on the fence
+// tracer (traceTap): a one-shot callback on the request's own commit_checked
+// event latches admission, or sleeps past the request's dispatch deadline
+// (_meta.deadlineMs) while the request still holds the shared side.
 //
 // ErrStopped (unauthenticated, not retryable) is driven end to end by
-// C2-stop-race and is not re-driven here. The step-up mapping table itself
-// is unit-tested against every sentinel in internal/server/stepup
-// (TestMapErrorTypesOwnerFenceRefusals); this cell proves the wire.
+// C2-stop-race and is not re-driven here. The step-up mapping table is
+// unit-tested against every sentinel in internal/server/stepup
+// (TestMapErrorTypesOwnerFenceRefusals), and the owner commit check's in
+// internal/server/owner (TestCommitRefusalsAreTyped and
+// TestCommitDeadlineAnswersRetryableBusy); this cell proves the wire.
 func TestC4ErrorTyping(t *testing.T) {
 	forEachEngine(t, func(t *testing.T, e engine) {
 		stage := &c4Staged{}
 		h := newHost(t, e, "C4-error-typing", hostOptions{fence: publication.Config{
+			AdmissionBudget:   c4AdmissionBudget,
 			PublicationBudget: c4Budget,
 			Hooks:             publication.Hooks{Staged: stage.hook},
 		}})
 		c := &c4Cell{h: h, stage: stage, cat: newC4Catalog(t), stores: []*instrStore{h.store}}
-		if got := h.app.Fence().Config().PublicationBudget; got != c4Budget {
-			t.Fatalf("fence publication budget %s, want %s", got, c4Budget)
+		if got := h.app.Fence().Config(); got.PublicationBudget != c4Budget || got.AdmissionBudget != c4AdmissionBudget {
+			t.Fatalf("fence publication budget %s and admission budget %s, want %s and %s", got.PublicationBudget, got.AdmissionBudget, c4Budget, c4AdmissionBudget)
 		}
 
-		// ErrDeadline at the commit: an exclusive holder outlasts the step-up
-		// commit's publication budget; the hold ends before the response
-		// frame is admitted, so the handler's typed error reaches the wire.
+		// ErrDeadline at the commit: an exclusive holder outlasts the
+		// request's own commit check's publication budget; the hold ends
+		// before the response frame is admitted, so the owner commit check's
+		// typed error reaches the wire.
 		c.begin("deadline-at-commit/begin", c4DeadlineAtCommit)
 		c.complete("deadline-at-commit/complete", c4DeadlineAtCommit)
 		// ErrDeadline at the commit and again at release: the hold also
@@ -67,17 +89,29 @@ func TestC4ErrorTyping(t *testing.T) {
 		c.begin("latched/begin", c4Latched)
 		c.complete("latched/complete", c4Latched)
 		// ErrLatched with the owner's recovery landing between the refused
-		// commit and the release: the handler's mapping reaches the wire.
+		// commit and the release: the owner commit check's typed error reaches
+		// the wire.
 		c.begin("latched-recovered-before-release/begin", c4LatchedRecovered)
 		c.complete("latched-recovered-before-release/complete", c4LatchedRecovered)
 		// ErrNotServing: the owner's own close transition lands between
 		// admission and commit; the term is closed and the next one opened.
 		c.begin("not-serving/begin", c4NotServing)
 		c.complete("not-serving/complete", c4NotServing)
+		// ErrLatched at the protected gate: admission latches after the
+		// request's own check passed and before the gate acquires; the
+		// owner's recovery lands before the release, so the step-up mapping
+		// reaches the wire.
+		c.begin("latched-at-protected-gate/begin", c4LatchedAtGate)
+		c.complete("latched-at-protected-gate/complete", c4LatchedAtGate)
+		// ErrDeadline at the protected gate: the request's dispatch deadline
+		// ends after its own check passed and before the gate acquires.
+		c.begin("deadline-at-protected-gate/begin", c4DeadlineAtGate)
+		c.complete("deadline-at-protected-gate/complete", c4DeadlineAtGate)
 
 		h.ev.write("c4-error-table.json", map[string]any{
 			"cell": "C4-error-typing", "engine": e.name,
 			"publicationBudget": c4Budget.String(),
+			"admissionBudget":   c4AdmissionBudget.String(),
 			"cases":             c.rows,
 			"notDrivenHere": []map[string]any{{
 				"sentinel": "publication.ErrStopped", "class": "unauthenticated", "retryable": false,
@@ -85,9 +119,16 @@ func TestC4ErrorTyping(t *testing.T) {
 			}, {
 				"sentinel": "publication.ErrCapacity, publication.ErrExpired", "class": "busy", "retryable": true,
 				"coveredBy": "not reachable by a step-up commit (release-lane refusals only); the step-up mapping is unit-tested",
+			}, {
+				"sentinel": "publication.ErrCancelled", "class": "busy", "retryable": true,
+				"coveredBy": "not observable on the wire: the owner commit check types it as busy, but the caller is gone, so the response is abandoned and no bytes are sent; the owner mapping is unit-tested",
 			}},
-			"mappingUnitTest": "internal/server/stepup/stepup_test.go TestMapErrorTypesOwnerFenceRefusals",
-			"layers":          map[string]string{c4LayerStepUp: c4LayerStepUpText, c4LayerRelease: c4LayerReleaseText},
+			"mappingUnitTest": []string{
+				"internal/server/stepup/stepup_test.go TestMapErrorTypesOwnerFenceRefusals",
+				"internal/server/owner/lifetime_test.go TestCommitRefusalsAreTyped",
+				"internal/server/owner/lifetime_test.go TestCommitDeadlineAnswersRetryableBusy",
+			},
+			"layers": map[string]string{c4LayerCommitCheck: c4LayerCommitCheckText, c4LayerStepUp: c4LayerStepUpText, c4LayerRelease: c4LayerReleaseText},
 		})
 
 		// The strict store tripwire: no store-level call while a write
@@ -107,13 +148,24 @@ const (
 	// c4Budget is the fence's publication budget for this cell: the longest
 	// a commit (or a commit check) waits for its side of the fence.
 	c4Budget = 150 * time.Millisecond
+	// c4AdmissionBudget is the fence's admission budget for this cell, raised
+	// from the K2 default (25 ms) so that a loaded host's scheduling delay
+	// cannot turn an admitted case's release into a deadline refusal. The
+	// deadline-through-release case still outlasts it with its hold.
+	c4AdmissionBudget = 250 * time.Millisecond
+	// c4GateDeadline is the dispatch deadline (_meta.deadlineMs) of the
+	// deadline-at-protected-gate case; its tap callback outlasts it while
+	// the request's own passed check holds the shared side.
+	c4GateDeadline = 2 * time.Second
 	// c4HoldMethod labels the cell's exclusive hold in the fence trace.
 	c4HoldMethod = "test.hold"
 
-	c4LayerStepUp      = "stepup"
-	c4LayerRelease     = "owner-release"
-	c4LayerStepUpText  = "step-up handler mapping (stepup.MapError -> stepup.FenceError); the typed JSON-RPC error is released through the fence as an HTTP 200 frame"
-	c4LayerReleaseText = "owner release refusal (Owner.refuse): the fence refused the response frame, so the owner wrote HTTP 503 with the typed refusal"
+	c4LayerCommitCheck     = "owner-commit-check"
+	c4LayerStepUp          = "stepup"
+	c4LayerRelease         = "owner-release"
+	c4LayerCommitCheckText = "owner commit check (owner.Owner.checkCommit -> commitRefusal): the request's own pre-COMMIT check refused with a typed error that stepup.MapError passes through; released through the fence as an HTTP 200 frame"
+	c4LayerStepUpText      = "step-up handler mapping (stepup.MapError -> stepup.FenceError) of a raw sentinel from the protected commit gate's acquisition; the typed JSON-RPC error is released through the fence as an HTTP 200 frame"
+	c4LayerReleaseText     = "owner release refusal (Owner.refuse): the fence refused the response frame, so the owner wrote HTTP 503 with the typed refusal"
 )
 
 // c4Fault is one way a fence sentinel is made to meet the step-up commit.
@@ -121,45 +173,82 @@ type c4Fault struct {
 	name     string
 	sentinel string
 	// want is the exact wire result and fence attribution.
-	status  int
-	code    string
-	hint    string
-	layer   string
-	commit  string // fence reason of the request's commit refusal
+	status int
+	code   string
+	hint   string
+	layer  string
+	commit string // fence reason of the request's commit refusal
+	// gate is the intent method of that refusal: "" when the request's own
+	// commit check refused, the protected gate's method when the gate did.
+	gate    string
 	release string // "" when the response frame is admitted, else the admit_refused reason
+	// staged reports that the case acts in the fence's Staged release hook.
+	staged bool
+	// deadline, when set, is the call's dispatch deadline (_meta.deadlineMs).
+	deadline time.Duration
 }
 
 var (
 	c4DeadlineAtCommit = c4Fault{name: "deadline-at-commit", sentinel: "publication.ErrDeadline",
-		status: http.StatusOK, code: "busy", hint: "publication fence deadline; retry", layer: c4LayerStepUp, commit: "deadline"}
+		status: http.StatusOK, code: "busy", hint: "commit deadline; nothing was committed", layer: c4LayerCommitCheck, commit: "deadline", staged: true}
 	c4DeadlineThroughRelease = c4Fault{name: "deadline-through-release", sentinel: "publication.ErrDeadline",
 		status: http.StatusServiceUnavailable, code: "busy", hint: "release deadline", layer: c4LayerRelease, commit: "deadline", release: "deadline"}
 	c4Latched = c4Fault{name: "latched", sentinel: "publication.ErrLatched",
 		status: http.StatusServiceUnavailable, code: "lease_not_held", hint: "owner admission is latched pending reconciliation", layer: c4LayerRelease, commit: "latched", release: "latched"}
 	c4LatchedRecovered = c4Fault{name: "latched-recovered-before-release", sentinel: "publication.ErrLatched",
-		status: http.StatusOK, code: "lease_not_held", hint: "owner admission is latched pending reconciliation", layer: c4LayerStepUp, commit: "latched"}
+		status: http.StatusOK, code: "lease_not_held", hint: "owner admission is latched pending reconciliation", layer: c4LayerCommitCheck, commit: "latched", staged: true}
 	c4NotServing = c4Fault{name: "not-serving", sentinel: "publication.ErrNotServing",
 		status: http.StatusServiceUnavailable, code: "lease_not_held", hint: "owner term is not open", layer: c4LayerRelease, commit: "not_serving", release: "not_serving"}
+	c4LatchedAtGate = c4Fault{name: "latched-at-protected-gate", sentinel: "publication.ErrLatched",
+		status: http.StatusOK, code: "lease_not_held", hint: "owner admission is latched pending reconciliation", layer: c4LayerStepUp, commit: "latched",
+		gate: v1compose.MethodPresenceCommit, staged: true}
+	c4DeadlineAtGate = c4Fault{name: "deadline-at-protected-gate", sentinel: "publication.ErrDeadline",
+		status: http.StatusOK, code: "busy", hint: "publication fence deadline; retry", layer: c4LayerStepUp, commit: "deadline",
+		gate: v1compose.MethodPresenceCommit, deadline: c4GateDeadline}
 )
+
+// order is the exact fence order of the request's own events: its passed
+// commit check when the gate refused, the commit refusal, the staged
+// response frame, then the frame's admission and write or its refusal.
+func (f c4Fault) order() []string {
+	var out []string
+	if f.gate != "" {
+		out = append(out, publication.EventCommitChecked)
+	}
+	out = append(out, publication.EventCommitRefused, publication.EventStage)
+	if f.release == "" {
+		return append(out, publication.EventAdmit, publication.EventWriteBegin, publication.EventWriteEnd)
+	}
+	return append(out, publication.EventAdmitRefused)
+}
+
+// meta adds the case's dispatch deadline to the call's params.
+func (f c4Fault) meta(params map[string]any) map[string]any {
+	if f.deadline != 0 {
+		params["_meta"] = map[string]any{"deadlineMs": f.deadline.Milliseconds()}
+	}
+	return params
+}
 
 // c4Row is one line of the evidence table.
 type c4Row struct {
-	Case            string `json:"case"`
-	Sentinel        string `json:"sentinel"`
-	Method          string `json:"method"`
-	Term            uint64 `json:"term"`
-	Request         string `json:"request"`
-	HTTPStatus      int    `json:"httpStatus"`
-	JSONRPCCode     int    `json:"jsonRpcCode"`
-	Code            string `json:"code"`
-	Retryable       bool   `json:"retryable"`
-	Hint            string `json:"hint"`
-	Layer           string `json:"layer"`
-	CommitRefusal   string `json:"commitRefusal"`
-	CommitWaitNanos int64  `json:"commitWaitNanos"`
-	Release         string `json:"release"`
-	FenceOrder      string `json:"fenceOrder"`
-	Retry           string `json:"retry"`
+	Case                string `json:"case"`
+	Sentinel            string `json:"sentinel"`
+	Method              string `json:"method"`
+	Term                uint64 `json:"term"`
+	Request             string `json:"request"`
+	HTTPStatus          int    `json:"httpStatus"`
+	JSONRPCCode         int    `json:"jsonRpcCode"`
+	Code                string `json:"code"`
+	Retryable           bool   `json:"retryable"`
+	Hint                string `json:"hint"`
+	Layer               string `json:"layer"`
+	CommitRefusal       string `json:"commitRefusal"`
+	CommitRefusalMethod string `json:"commitRefusalMethod"`
+	CommitWaitNanos     int64  `json:"commitWaitNanos"`
+	Release             string `json:"release"`
+	FenceOrder          string `json:"fenceOrder"`
+	Retry               string `json:"retry"`
 }
 
 // c4Staged routes the fence's Staged hook (a trusted composition callback
@@ -282,7 +371,7 @@ type c4Cell struct {
 func (c *c4Cell) begin(name string, fault c4Fault) {
 	c.h.t.Helper()
 	params := beginParams(attestOperation("c4-"+name), gateBinding("c4-"+name))
-	c.drive(name, fault, c4Begin, params, "")
+	c.drive(name, fault, c4Begin, fault.meta(params), "")
 }
 
 // complete begins a fresh challenge (successfully) and drives one
@@ -293,14 +382,14 @@ func (c *c4Cell) complete(name string, fault c4Fault) {
 	begun, r := h.begin("c4/"+name+"/prepare-begin", "alice", attestOperation("c4-"+name), gateBinding("c4-"+name))
 	h.ok("c4/"+name+"/prepare-begin", r)
 	params := map[string]any{"challengeId": begun.ChallengeID, "credential": h.assert("alice", begun.PublicKey)}
-	c.drive(name, fault, c4Complete, params, begun.ChallengeID)
+	c.drive(name, fault, c4Complete, fault.meta(params), begun.ChallengeID)
 }
 
 // drive sends one step-up call as alice with the fault injected by a
 // one-shot AfterAdmission hook (between admission and the protected
-// commit), asserts the exact wire refusal, its catalog class, its layer,
-// the request's fence decisions, that nothing was published, and then
-// retries the identical request after the fault cleared.
+// commit), asserts the exact wire refusal, its catalog class and envelope,
+// its layer, the request's fence decisions, that nothing durable changed,
+// and then retries the identical request after the fault cleared.
 func (c *c4Cell) drive(name string, fault c4Fault, method string, params map[string]any, challengeID string) {
 	h, t := c.h, c.h.t
 	t.Helper()
@@ -328,6 +417,7 @@ func (c *c4Cell) drive(name string, fault c4Fault, method string, params map[str
 	})
 	r := h.call(step, "alice", method, params)
 	h.hooks.set(nil)
+	h.tap.set(nil)
 	stagedRan, stagedErr := c.stage.disarm()
 	var request string
 	select {
@@ -347,21 +437,24 @@ func (c *c4Cell) drive(name string, fault c4Fault, method string, params map[str
 	if stagedErr != nil {
 		t.Fatalf("%s: release-path hook: %v", step, stagedErr)
 	}
-	if wantStaged := fault.name == c4DeadlineAtCommit.name || fault.name == c4LatchedRecovered.name; stagedRan != wantStaged {
-		t.Fatalf("%s: release-path hook ran %v, want %v", step, stagedRan, wantStaged)
+	if stagedRan != fault.staged {
+		t.Fatalf("%s: release-path hook ran %v, want %v", step, stagedRan, fault.staged)
 	}
 
 	// The wire: exact HTTP status, code, retryable flag and hint; the class
-	// is declared by the descriptor and matches the closed catalog.
+	// is declared by the descriptor and matches the closed catalog; the
+	// envelope is the layer's.
 	h.refused(step, r, fault.status, fault.code, true)
 	if r.Error.Data.Hint != fault.hint {
 		t.Fatalf("%s: hint %q, want %q (%s)", step, r.Error.Data.Hint, fault.hint, r.Response)
 	}
 	c.cat.check(t, step, method, r)
+	c.envelope(step, r)
 
-	// Nothing published: graph, head, protected records and other
-	// checkpoints are unchanged (labelled readback).
-	h.nothingPublished(step, before)
+	// Nothing durable changed: the graph, head, protected records, other
+	// checkpoints and the owner journal are all unchanged (labelled
+	// readback).
+	h.conserve(step, before)
 	if challengeID != "" {
 		pending, generation := h.challenge(step+"/readback-pending", challengeID)
 		if generation != 1 || pending.State != presence.StatePending {
@@ -371,7 +464,7 @@ func (c *c4Cell) drive(name string, fault c4Fault, method string, params map[str
 
 	// The fence's decisions for this request (labelled trace diagnostics).
 	order, wait := c.requireFenceDecisions(step, fault, method, request, mark)
-	c.requireRolledBack(step, request, calls, txs)
+	c.requireRolledBack(step, method, request, calls, txs)
 
 	// Clear the fault the way the owner would, then retry the identical
 	// request.
@@ -390,8 +483,10 @@ func (c *c4Cell) drive(name string, fault c4Fault, method string, params map[str
 			refusedMark := h.record.Mark()
 			admission := h.call(step+"/after-close", "alice", method, params)
 			h.refused(step+"/after-close", admission, http.StatusServiceUnavailable, "lease_not_held", true)
-			if admission.Error.Data.Hint != "owner term is not open" || len(h.eventsOf(refusedMark, owner.EventRefusedNew, "")) != 1 || len(h.eventsOf(refusedMark, owner.EventDispatch, "")) != 0 {
-				t.Fatalf("%s: after the close transition: %s", step, admission.Response)
+			entry := h.eventsOf(refusedMark, owner.EventRefusedNew, "")
+			if admission.Error.Data.Hint != "owner term is not open" || len(entry) != 1 || entry[0].Error != publication.Reason(publication.ErrNotServing) ||
+				len(h.eventsOf(refusedMark, owner.EventDispatch, "")) != 0 {
+				t.Fatalf("%s: after the close transition: %s (entry refusals %+v)", step, admission.Response, entry)
 			}
 			c.cat.check(t, step+"/after-close", method, admission)
 		}
@@ -420,24 +515,52 @@ func (c *c4Cell) drive(name string, fault c4Fault, method string, params map[str
 
 	// The summary row is filled from observed values: the request's own
 	// commit refusal and release decision in the fence trace, and the wire.
-	commitRefusal, release := c4Observed(h, request, mark)
-	layer := c4LayerStepUp
-	if release != "admitted" {
-		layer = c4LayerRelease
+	commitRefusal, refusalMethod, release := c4Observed(h, request, mark)
+	layer := c4Layer(refusalMethod, release)
+	wantRelease := "admitted"
+	if fault.release != "" {
+		wantRelease = "admit_refused:" + fault.release
 	}
-	if layer != fault.layer || commitRefusal != fault.commit || (fault.release != "" && release != "admit_refused:"+fault.release) {
-		t.Fatalf("%s: observed layer %s, commit refusal %q and release %q; the case expects %s, %q and %q", step, layer, commitRefusal, release, fault.layer, fault.commit, fault.release)
+	if layer != fault.layer || commitRefusal != fault.commit || refusalMethod != fault.gate || release != wantRelease {
+		t.Fatalf("%s: observed layer %s, commit refusal %q by %q and release %q; the case expects %s, %q by %q and %q",
+			step, layer, commitRefusal, refusalMethod, release, fault.layer, fault.commit, fault.gate, wantRelease)
 	}
 	row := c4Row{Case: name, Sentinel: c4SentinelOf(commitRefusal), Method: method, Term: term, Request: request, HTTPStatus: r.Status,
 		JSONRPCCode: r.Error.Code, Code: r.Error.Data.Code, Retryable: r.Error.Data.Retryable, Hint: r.Error.Data.Hint,
-		Layer: layer, CommitRefusal: commitRefusal, CommitWaitNanos: wait, Release: release, FenceOrder: joined(order), Retry: outcome}
+		Layer: layer, CommitRefusal: commitRefusal, CommitRefusalMethod: refusalMethod, CommitWaitNanos: wait, Release: release,
+		FenceOrder: joined(order), Retry: outcome}
 	c.rows = append(c.rows, row)
 	h.ev.readback(step, "C4 case summary", row)
 }
 
-// c4Observed reads the request's commit refusal reason and the release
-// decision of its response frame from the fence trace after mark.
-func c4Observed(h *host, request string, mark uint64) (commitRefusal, release string) {
+// envelope requires the refusal's JSON-RPC envelope: a frame released
+// through the fence (HTTP 200) echoes the request's id, an owner release
+// refusal (HTTP 503) has id null, and neither carries data.details.
+func (c *c4Cell) envelope(step string, r reply) {
+	t := c.h.t
+	t.Helper()
+	var request, response struct {
+		ID any `json:"id"`
+	}
+	if err := json.Unmarshal(r.Request, &request); err != nil || request.ID == nil {
+		t.Fatalf("%s: request id: %v", step, err)
+	}
+	if err := json.Unmarshal(r.Response, &response); err != nil {
+		t.Fatalf("%s: response envelope: %v", step, err)
+	}
+	want := request.ID
+	if r.Status != http.StatusOK {
+		want = nil
+	}
+	if response.ID != want || r.Error.Data.Details != nil {
+		t.Fatalf("%s: response id %v and details %v, want id %v and no details (%s)", step, response.ID, r.Error.Data.Details, want, r.Response)
+	}
+}
+
+// c4Observed reads the request's commit refusal reason and intent method and
+// the release decision of its response frame from the fence trace after
+// mark.
+func c4Observed(h *host, request string, mark uint64) (commitRefusal, refusalMethod, release string) {
 	release = "none"
 	for _, event := range h.record.Since(mark) {
 		if event.Stream != request || event.Source != publication.SourceFence {
@@ -445,14 +568,33 @@ func c4Observed(h *host, request string, mark uint64) (commitRefusal, release st
 		}
 		switch event.Kind {
 		case publication.EventCommitRefused:
-			commitRefusal = event.Error
+			commitRefusal, refusalMethod = event.Error, event.Method
 		case publication.EventAdmit:
 			release = "admitted"
 		case publication.EventAdmitRefused:
 			release = "admit_refused:" + event.Error
 		}
 	}
-	return commitRefusal, release
+	return commitRefusal, refusalMethod, release
+}
+
+// c4Layer derives the refusing layer from the fence trace alone: a refused
+// response frame is the owner release refusal; an admitted frame carries the
+// owner commit check's typed error when the commit refusal has no intent
+// method, and the step-up mapping's when a protected commit gate refused.
+func c4Layer(refusalMethod, release string) string {
+	switch {
+	case strings.HasPrefix(release, "admit_refused:"):
+		return c4LayerRelease
+	case release != "admitted":
+		return "unobserved:" + release
+	case refusalMethod == "":
+		return c4LayerCommitCheck
+	case refusalMethod == v1compose.MethodPresenceCommit || refusalMethod == v1compose.MethodRegistryCommit:
+		return c4LayerStepUp
+	default:
+		return "unobserved:" + refusalMethod
+	}
 }
 
 // c4SentinelOf names the fence sentinel behind a trace refusal reason.
@@ -475,6 +617,16 @@ func c4SentinelOf(reason string) string {
 // therefore before the step-up handler's protected commit. It never calls t.
 func (c *c4Cell) inject(fault c4Fault, request string, mark uint64, released chan struct{}) error {
 	h := c.h
+	recoverBeforeRelease := func() {
+		// The owner's own recovery (journal readback against the external
+		// floor, then the fence's control commit) lands after the refused
+		// commit and before the response frame's admission.
+		c.stage.arm(request, func() error {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			return h.app.Recover(ctx)
+		})
+	}
 	switch fault.name {
 	case c4DeadlineAtCommit.name:
 		// The response frame is staged only after the hold ended, so its
@@ -499,14 +651,7 @@ func (c *c4Cell) inject(fault c4Fault, request string, mark uint64, released cha
 		return nil
 	case c4LatchedRecovered.name:
 		close(released)
-		// The owner's own recovery (journal readback against the external
-		// floor, then the fence's control commit) lands after the refused
-		// commit and before the response frame's admission.
-		c.stage.arm(request, func() error {
-			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-			defer cancel()
-			return h.app.Recover(ctx)
-		})
+		recoverBeforeRelease()
 		h.app.Fence().Latch("c4: latched between admission and commit")
 		return nil
 	case c4NotServing.name:
@@ -514,10 +659,37 @@ func (c *c4Cell) inject(fault c4Fault, request string, mark uint64, released cha
 		// The owner's own close transition (the first step of Owner.Close):
 		// data admission and data commits stop.
 		return h.app.Fence().BeginClose(context.Background())
+	case c4LatchedAtGate.name:
+		close(released)
+		recoverBeforeRelease()
+		c.onChecked(request, func() {
+			h.app.Fence().Latch("c4: latched between the request's check and the protected gate")
+		})
+		return nil
+	case c4DeadlineAtGate.name:
+		close(released)
+		c.onChecked(request, func() {
+			// The request's own check passed; its dispatch deadline
+			// (_meta.deadlineMs) ends before the protected gate acquires.
+			time.Sleep(c4GateDeadline + 100*time.Millisecond)
+		})
+		return nil
 	default:
 		close(released)
 		return errors.New("unknown fault " + fault.name)
 	}
+}
+
+// onChecked installs a one-shot callback on the request's own commit_checked
+// event through the host's trace tap (a test seam, see traceTap); drive
+// clears the tap after each call.
+func (c *c4Cell) onChecked(request string, fn func()) {
+	var once atomic.Bool
+	c.h.tap.set(func(event publication.Event) {
+		if event.Source == publication.SourceFence && event.Kind == publication.EventCommitChecked && event.Stream == request && once.CompareAndSwap(false, true) {
+			fn()
+		}
+	})
 }
 
 // hold takes the fence's exclusive side as a trusted control writer (as a
@@ -549,11 +721,14 @@ func (c *c4Cell) hold(request string, mark uint64, kind string, released chan st
 	return nil
 }
 
-// requireFenceDecisions asserts the fence's decisions for the request: one
-// commit refusal by the request's own commit check with the fault's reason
-// (the protected commit gate never took the exclusive side and nothing
-// committed), the injected transition between dispatch and that refusal,
-// and the response frame admitted or refused as the fault predicts.
+// requireFenceDecisions asserts the fence's decisions for the request: the
+// exact order of its own fence events; one commit refusal with the fault's
+// reason, by the request's own commit check or, in the protected-gate cases,
+// by the gate after the request's check passed once; nothing took the
+// exclusive side, committed or reported an unknown outcome for it; no owner
+// credential refusal or indeterminate latch of it; the injected transition
+// at its place in the global trace; and the response frame admitted or
+// refused as the fault predicts.
 func (c *c4Cell) requireFenceDecisions(step string, fault c4Fault, method, request string, mark uint64) ([]string, int64) {
 	h, t := c.h, c.h.t
 	t.Helper()
@@ -562,17 +737,23 @@ func (c *c4Cell) requireFenceDecisions(step string, fault c4Fault, method, reque
 		t.Fatalf("%s: dispatch request %q, hook saw %q", step, dispatched, request)
 	}
 	order := kinds(events)
-	var dispatch, refusal, admit, admitRefused, writeBegin []publication.Event
+	var dispatch, checked, refusal, stage, admit, admitRefused, writeBegin []publication.Event
 	for _, event := range events {
 		switch {
 		case event.Source == owner.SourceOwner && event.Kind == owner.EventDispatch:
 			dispatch = append(dispatch, event)
+		case event.Source == owner.SourceOwner && (event.Kind == owner.EventCredentialRefused || event.Kind == owner.EventIndeterminateLatched):
+			t.Fatalf("%s: the owner recorded %s for the request: %+v", step, event.Kind, event)
 		case event.Source != publication.SourceFence:
 		case event.Kind == publication.EventCommitRefused:
 			refusal = append(refusal, event)
+		case event.Kind == publication.EventCommitChecked && fault.gate != "":
+			checked = append(checked, event)
 		case event.Kind == publication.EventCommitBegin, event.Kind == publication.EventCommitted,
 			event.Kind == publication.EventCommitChecked, event.Kind == publication.EventIndeterminate:
 			t.Fatalf("%s: the refused request reached %s (%s): %s", step, event.Kind, event.Method, joined(order))
+		case event.Kind == publication.EventStage:
+			stage = append(stage, event)
 		case event.Kind == publication.EventAdmit:
 			admit = append(admit, event)
 		case event.Kind == publication.EventAdmitRefused:
@@ -581,11 +762,24 @@ func (c *c4Cell) requireFenceDecisions(step string, fault c4Fault, method, reque
 			writeBegin = append(writeBegin, event)
 		}
 	}
-	if len(dispatch) != 1 || len(refusal) != 1 || refusal[0].Error != fault.commit || refusal[0].Method != "" {
-		t.Fatalf("%s: want one commit refusal %q by the request's own commit check, got %+v (%s)", step, fault.commit, refusal, joined(order))
+	if want := fault.order(); !slices.Equal(order, want) {
+		t.Fatalf("%s: request fence order %s, want %s", step, joined(order), joined(want))
+	}
+	if len(dispatch) != 1 || len(refusal) != 1 || refusal[0].Error != fault.commit || refusal[0].Method != fault.gate {
+		t.Fatalf("%s: want one commit refusal %q with intent %q, got %+v (%s)", step, fault.commit, fault.gate, refusal, joined(order))
+	}
+	if fault.gate != "" && (len(checked) != 1 || checked[0].Error != "" || checked[0].Seq > refusal[0].Seq) {
+		t.Fatalf("%s: want the request's own commit check passed once before the gate's refusal, got %+v", step, checked)
 	}
 	wait := refusal[0].WaitNanos
-	if fault.commit == "deadline" && time.Duration(wait) < c4Budget-5*time.Millisecond {
+	switch {
+	case fault.name == c4DeadlineAtGate.name:
+		// The dispatch deadline had passed when the gate asked: it refuses
+		// before any wait.
+		if wait != 0 {
+			t.Fatalf("%s: the gate's deadline refusal waited %s, want none", step, time.Duration(wait))
+		}
+	case fault.commit == "deadline" && time.Duration(wait) < c4Budget-5*time.Millisecond:
 		t.Fatalf("%s: the deadline refusal waited %s, less than the %s publication budget", step, time.Duration(wait), c4Budget)
 	}
 	switch fault.release {
@@ -610,6 +804,15 @@ func (c *c4Cell) requireFenceDecisions(step string, fault c4Fault, method, reque
 		t.Fatalf("%s: no %s %s between trace seq %d and %d", step, kind, label, after, before)
 		return publication.Event{}
 	}
+	// The owner's recovery in the Staged hook: its control commit begins,
+	// clears the latch and commits, all after the frame was staged and
+	// before it was admitted.
+	recovered := func() {
+		t.Helper()
+		begun := between(publication.EventCommitBegin, "owner.recover", stage[0].Seq, admit[0].Seq)
+		cleared := between(publication.EventLatchRecovered, "", begun.Seq, admit[0].Seq)
+		between(publication.EventCommitted, "owner.recover", cleared.Seq, admit[0].Seq)
+	}
 	switch fault.name {
 	case c4DeadlineAtCommit.name:
 		between(publication.EventCommitBegin, c4HoldMethod, 0, refusal[0].Seq)
@@ -621,9 +824,13 @@ func (c *c4Cell) requireFenceDecisions(step string, fault c4Fault, method, reque
 		between(publication.EventLatched, "", dispatch[0].Seq, refusal[0].Seq)
 	case c4LatchedRecovered.name:
 		between(publication.EventLatched, "", dispatch[0].Seq, refusal[0].Seq)
-		between(publication.EventLatchRecovered, "", refusal[0].Seq, admit[0].Seq)
+		recovered()
 	case c4NotServing.name:
 		between(publication.EventTermClosing, "", dispatch[0].Seq, refusal[0].Seq)
+	case c4LatchedAtGate.name:
+		between(publication.EventLatched, "", checked[0].Seq, refusal[0].Seq)
+		between(publication.EventLatchRecovered, "", refusal[0].Seq, admit[0].Seq)
+		recovered()
 	}
 	// No protected commit of either kind began for this request.
 	for _, label := range []string{v1compose.MethodPresenceCommit, v1compose.MethodRegistryCommit} {
@@ -634,14 +841,16 @@ func (c *c4Cell) requireFenceDecisions(step string, fault c4Fault, method, reque
 		}
 	}
 	h.ev.readback(step, "fence decisions of the request", map[string]any{"request": request, "order": order,
-		"commitRefusal": map[string]any{"error": refusal[0].Error, "waitNanos": wait, "keys": refusal[0].Keys}})
+		"commitRefusal": map[string]any{"error": refusal[0].Error, "method": refusal[0].Method, "waitNanos": wait, "keys": refusal[0].Keys}})
 	return order, wait
 }
 
 // requireRolledBack requires (labelled store diagnostics) that the request
-// opened exactly one write transaction, that its commit returned an error,
-// and that it never committed.
-func (c *c4Cell) requireRolledBack(step, request string, calls, txs int) {
+// opened exactly one write transaction of the canonical shape whose commit
+// returned an error and which rolled back, staging the method's protected
+// checkpoints (one challenge for begin; the authenticator and the challenge
+// for complete).
+func (c *c4Cell) requireRolledBack(step, method, request string, calls, txs int) {
 	h, t := c.h, c.h.t
 	t.Helper()
 	_, violations, done := h.store.since(calls, txs)
@@ -654,8 +863,13 @@ func (c *c4Cell) requireRolledBack(step, request string, calls, txs int) {
 			mine = append(mine, tx)
 		}
 	}
-	if len(mine) != 1 || mine[0].Outcome == "committed" || mine[0].Outcome == "published-reply-lost" || !strings.Contains(strings.Join(mine[0].Phases, ","), "commit-error") {
-		t.Fatalf("%s: the request's write transactions %+v, want one that failed its commit and did not publish", step, mine)
+	staged := 1
+	if method == c4Complete {
+		staged = 2
+	}
+	if len(mine) != 1 || mine[0].Outcome != "rolled-back" || !slices.Equal(mine[0].Phases, []string{"open", "lock", "head", "commit", "commit-error"}) ||
+		len(mine[0].Staged) != staged {
+		t.Fatalf("%s: the request's write transactions %+v, want one that staged %d checkpoints, failed its commit and rolled back", step, mine, staged)
 	}
 	h.ev.readback(step, "write transaction of the refused request", mine[0])
 }
