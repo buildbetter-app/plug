@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -431,18 +432,59 @@ func directBeadExists(t *testing.T, store driver.Store, id string) bool {
 	return err == nil && len(records) == 1 && len(records[0].Body) != 0
 }
 
-// unknownOutcome asserts the typed wire result of an unknown commit outcome:
-// HTTP 200 carrying JSON-RPC error -32016, data.code busy,
-// data.details.outcome unknown and the request's idempotency key, and no
-// result.
+// unknownOutcome asserts the owner's typed answer to an unresolved
+// indeterminate commit: the owner latched admission and answered with a
+// control response (HTTP 503, JSON-RPC error -32016, data.code busy,
+// retryable, data.details.outcome unknown and the request's idempotency key,
+// no result) instead of releasing the buffered response through the fence.
 func unknownOutcome(t *testing.T, call wireCall, key string) {
 	t.Helper()
-	if call.Status != http.StatusOK || call.Reply.Error == nil || len(call.Reply.Result) != 0 {
-		t.Fatalf("want the typed unknown outcome, got %s", describe(call))
+	if call.Status != http.StatusServiceUnavailable || call.Reply.Error == nil || len(call.Reply.Result) != 0 {
+		t.Fatalf("want the typed unknown-outcome control response, got %s", describe(call))
 	}
 	details := call.Reply.Error.Data.Details
-	if call.Reply.Error.Code != -32016 || call.Reply.code() != "busy" || details["outcome"] != "unknown" || details["idempotencyKey"] != key {
-		t.Fatalf("want -32016 busy outcome unknown with idempotency key %s, got %s", key, describe(call))
+	if call.Reply.Error.Code != -32016 || call.Reply.code() != "busy" || !call.Reply.Error.Data.Retryable ||
+		details["outcome"] != "unknown" || details["idempotencyKey"] != key || !strings.Contains(call.Reply.Error.Data.Hint, "latched") {
+		t.Fatalf("want retryable -32016 busy outcome unknown with idempotency key %s and the latched hint, got %s", key, describe(call))
+	}
+}
+
+// latchedRequest returns the owner's indeterminate_latched event for the
+// unresolved commit with idempotency key key, recorded after mark. It
+// requires that the fence is latched and that the request staged no frame:
+// none of the buffered response reached the fence or the socket.
+func latchedRequest(t *testing.T, h *host, recorder *publication.Recorder, mark uint64, key string) publication.Event {
+	t.Helper()
+	var latched []publication.Event
+	events := recorder.Since(mark)
+	for _, event := range events {
+		if event.Source == owner.SourceOwner && event.Kind == owner.EventIndeterminateLatched && event.Detail == key {
+			latched = append(latched, event)
+		}
+	}
+	if len(latched) != 1 || latched[0].Stream == "" {
+		t.Fatalf("want exactly one indeterminate_latched event for idempotency key %s, got %+v", key, latched)
+	}
+	for _, event := range events {
+		if event.Source == publication.SourceFence && event.Kind == publication.EventStage && event.Stream == latched[0].Stream {
+			t.Fatalf("the latched request %s staged a frame: %+v", latched[0].Stream, event)
+		}
+	}
+	if !h.owner.Fence().Status().Latched {
+		t.Fatal("the fence is not latched after an unresolved indeterminate commit")
+	}
+	return latched[0]
+}
+
+// recoverLatch clears the latch through Owner.Recover and checks the trace.
+func recoverLatch(t *testing.T, h *host, recorder *publication.Recorder) {
+	t.Helper()
+	mark := recorder.Mark()
+	if err := h.owner.Recover(context.Background()); err != nil {
+		t.Fatalf("recover after the indeterminate latch: %v", err)
+	}
+	if h.owner.Fence().Status().Latched || countKind(recorder.Since(mark), publication.EventLatchRecovered) != 1 {
+		t.Fatalf("recover did not clear the latch exactly once: status %+v", h.owner.Fence().Status())
 	}
 }
 
@@ -484,6 +526,8 @@ type faultControl struct {
 	RetryRequest    string                  `json:"retryRequest"`
 	AfterRetry      readback                `json:"readbackAfterRetry"`
 	RetryBeadExists bool                    `json:"retryBeadExists"`
+	Latched         publication.Event       `json:"latchedEvent,omitempty"`
+	Recovered       bool                    `json:"recoveredBeforeRetry,omitempty"`
 }
 
 func beadCreate(c *conn, token, label, title, key string) wireCall {
@@ -509,8 +553,9 @@ func proxyCommitCutControls(t *testing.T, h *host, recorder *publication.Recorde
 	proxy.armCommitCut()
 	mark := recorder.Mark()
 	out.Faulted = beadCreate(c, token, "f6i-cut", "f6 commit cut", key)
-	out.Request = frameOf(t, recorder, mark, publication.CredentialKey(token)).Stream
 	unknownOutcome(t, out.Faulted, key)
+	out.Latched = latchedRequest(t, h, recorder, mark, key)
+	out.Request = out.Latched.Stream
 	// The server never received COMMIT: the write transaction ended
 	// aborted and nothing is left in progress. A committed ID in the window
 	// is expected: before the write transaction locks new keys, the
@@ -536,7 +581,10 @@ func proxyCommitCutControls(t *testing.T, h *host, recorder *publication.Recorde
 		t.Fatalf("commit cut: the cut COMMIT published: before %+v after %+v", out.Before, out.AfterFault)
 	}
 
-	// The retry with the same key commits exactly once.
+	// Recovery reopens admission; the retry with the same key then commits
+	// exactly once.
+	recoverLatch(t, h, recorder)
+	out.Recovered = true
 	h.renew()
 	mark = recorder.Mark()
 	out.Retry = beadCreate(c, token, "f6i-cut", "f6 commit cut", key)
@@ -697,11 +745,12 @@ func simulatedCommitControls(t *testing.T, h *host, recorder *publication.Record
 	probe.mark("simulated-start")
 	mark := recorder.Mark()
 	out.Faulted = beadCreate(c, token, "f6i-simulated", "f6 simulated commit", key)
-	stage := frameOf(t, recorder, mark, publication.CredentialKey(token))
+	unknownOutcome(t, out.Faulted, key)
+	out.Latched = latchedRequest(t, h, recorder, mark, key)
 	probe.mark("simulated-end")
 	after := h.probe.sample(t)
+	stage := out.Latched
 	out.Request = stage.Stream
-	unknownOutcome(t, out.Faulted, key)
 	// COMMIT was not performed: the write took the head lock, but nothing
 	// opened the publication gate (no BEGIN IMMEDIATE) and the engine saw
 	// no write.
@@ -736,7 +785,10 @@ func simulatedCommitControls(t *testing.T, h *host, recorder *publication.Record
 		t.Fatalf("simulated commit: something published: before %+v after %+v", out.Before, out.AfterFault)
 	}
 
-	// The fault is spent: the retry with the same key commits exactly once.
+	// Recovery reopens admission. The fault is spent: the retry with the
+	// same key commits exactly once.
+	recoverLatch(t, h, recorder)
+	out.Recovered = true
 	h.renew()
 	mark = recorder.Mark()
 	out.Retry = beadCreate(c, token, "f6i-simulated", "f6 simulated commit", key)
