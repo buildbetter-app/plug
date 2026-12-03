@@ -270,10 +270,35 @@ func TestJournalCancel(t *testing.T) {
 		if hp := readHealth(t, c); !hp.Serving {
 			t.Fatalf("health after the cancelled stop = %+v", hp)
 		}
-		// A durable deny in the journal, installed in the fence.
+		// A durable deny in the journal, installed in the fence. The owner's
+		// background floor sender may already have recorded this stop's own
+		// confirmation (one more journal publication, owner.confirm) before
+		// this readback; anything else moving the journal is a failure.
 		generation, stop, ok := journalStopOf(t, h, key)
-		if !ok || generation != before+1 || stop.Term != 1 {
-			t.Fatalf("journal after the cancelled stop: generation %d -> %d, stop %+v %v", before, generation, stop, ok)
+		confirmedEarly := len(stop.Confirmation) != 0 && string(stop.Confirmation) != "null"
+		stopCommits, confirmCommits := 0, 0
+		for _, event := range recorder.Since(mark) {
+			if event.Source != publication.SourceFence || event.Kind != publication.EventCommitted {
+				continue
+			}
+			switch event.Method {
+			case "identity.stop":
+				stopCommits++
+			case "owner.confirm":
+				confirmCommits++
+			}
+		}
+		wantGeneration := before + 1
+		if confirmedEarly {
+			wantGeneration = before + 2
+		}
+		// The trace is read after the journal: a confirmation committed in
+		// between shows in the trace but not in the readback, never the
+		// reverse.
+		confirmsConsistent := confirmCommits <= 1 && (!confirmedEarly || confirmCommits == 1)
+		if !ok || generation != wantGeneration || stop.Term != 1 || stopCommits != 1 || !confirmsConsistent {
+			t.Fatalf("journal after the cancelled stop: generation %d -> %d (confirmed early %v), stop %+v %v, identity.stop commits %d, owner.confirm commits %d",
+				before, generation, confirmedEarly, stop, ok, stopCommits, confirmCommits)
 		}
 		if record, denied := h.owner.Fence().Denied(key); !denied || record.StopID != stop.StopID {
 			t.Fatalf("fence deny after the cancelled stop = %+v %v", record, denied)

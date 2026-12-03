@@ -314,8 +314,13 @@ func TestF5Orderings(t *testing.T) {
 		}
 
 		// (b) commit staged before the stop: the commit's write transaction
-		// is open when the stop installs its deny, and the native pre-COMMIT
-		// fence check refuses it: zero stale commits and zero receipt bytes.
+		// is open when the stop installs its deny, and the owner's pre-COMMIT
+		// stop check refuses it: zero stale commits and zero receipt bytes.
+		// The refusal comes from the owner's CheckCommit at the pipeline's
+		// pre-commit authority check (Writer.transact, before tx.Commit,
+		// under Lock and Head; on SQLite before the publication gate and
+		// BEGIN IMMEDIATE), so the driver-level callback is not reached here.
+		// F6 block G pins the driver-level callback separately.
 		//
 		// The commit is paused inside the store, just after the counting
 		// store's inner Write returned (writePause): its write and lock sets
@@ -357,8 +362,8 @@ func TestF5Orderings(t *testing.T) {
 			}
 			order := stagedCommit(recorder.Events(), request, key)
 			// read_open and write_open of the paused commit precede the stop's
-			// deny_installed, which precedes the pre-COMMIT fence's refusal of
-			// that same transaction.
+			// deny_installed, which precedes the owner's pre-COMMIT stop check
+			// refusing that same transaction (at the pipeline-level check).
 			if !(order.ReadOpen >= 0 && order.ReadOpen < order.DenyInstalled && order.WriteOpen >= 0 && order.WriteOpen < order.WritePaused &&
 				order.WritePaused < order.DenyInstalled && order.DenyInstalled < order.WriteResumed && order.WriteResumed < order.CommitRefused) {
 				t.Fatalf("(b commit) order %+v", order)
@@ -373,7 +378,7 @@ func TestF5Orderings(t *testing.T) {
 				t.Fatalf("(b commit) published: commit_checked=%d write_begin=%d", order.CommitChecked, order.WriteBegins)
 			}
 			results["b-commit"] = map[string]any{"request": request, "stop": stop, "refusal": call, "head": headBefore.String(), "readDuringPause": during, "order": order}
-			ev.note("F5 ordering (b) commit: bead.create is paused inside its open store write transaction (TEST-ONLY write pause, just after the counting store's inner Write returned, before Lock and Head); a bystander read and the self-stop run while it is paused. The trace shows the commit's read_open and write_open before the stop's deny_installed, and the pre-COMMIT fence's commit_refused \"stopped\" of the same transaction after it. A pause at the pre-COMMIT fence check itself cannot interleave with a stop: by then the commit holds Head (the SQLite head file lock, the PostgreSQL meta row FOR UPDATE), and the stop's journal publication must take Head before its own pre-COMMIT callback installs the deny, so the stop waits until that commit has passed the fence and committed. Such a commit is entirely earlier than the stop, which is ordering (a).")
+			ev.note("F5 ordering (b) commit: bead.create is paused inside its open store write transaction (TEST-ONLY write pause, just after the counting store's inner Write returned, before Lock and Head); a bystander read and the self-stop run while it is paused. The trace shows the commit's read_open and write_open before the stop's deny_installed, and the owner's pre-COMMIT stop check (CheckCommit at the pipeline's pre-commit authority check in Writer.transact, under Lock and Head and before tx.Commit; the driver-level callback is not reached, and F6 block G pins that level) refusing the same transaction with commit_refused \"stopped\" after it. A pause at the pre-COMMIT fence check itself cannot interleave with a stop: by then the commit holds Head (the SQLite head file lock, the PostgreSQL meta row FOR UPDATE), and the stop's journal publication must take Head before its own pre-COMMIT callback installs the deny, so the stop waits until that commit has passed the fence and committed. Such a commit is entirely earlier than the stop, which is ordering (a).")
 		}
 
 		ev.write("orderings", results)
