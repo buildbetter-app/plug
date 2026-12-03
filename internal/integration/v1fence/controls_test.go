@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"runtime"
+	"runtime/debug"
 	"sort"
 	"strconv"
 	"strings"
@@ -108,6 +109,23 @@ var f6Instruments = map[string]string{
 	"simulatedCommit": simulatedCommitLabel + " (TEST-ONLY SQLite wrapper, faults_test.go).",
 	"registryPause":   "SIGSTOP and SIGCONT of the external registry process (registryProcess.pause and resume).",
 }
+
+// f6RaceDetector reports whether the test binary was built with -race. The
+// race detector slows the store work inside a local deny several fold, so the
+// wall-clock K2 bound on dispatch to deny_installed is asserted only without
+// it; the fence's own measured waits are asserted in both builds.
+var f6RaceDetector = func() bool {
+	info, ok := debug.ReadBuildInfo()
+	if !ok {
+		return false
+	}
+	for _, setting := range info.Settings {
+		if setting.Key == "-race" {
+			return setting.Value == "true"
+		}
+	}
+	return false
+}()
 
 func f6User(name string) model.PrincipalRef {
 	return model.PrincipalRef{Kind: "user", ID: "user:v1fence-f6-" + name}
@@ -220,6 +238,7 @@ func newF6Cell(t *testing.T, e engine) *f6Cell {
 			"admissionBudget": cfg.AdmissionBudget.String(), "publicationBudget": cfg.PublicationBudget.String(), "frameLifetime": cfg.FrameLifetime.String(),
 			"maxSlots": cfg.MaxSlots, "maxFrameBytes": cfg.MaxFrameBytes, "maxPayloadBytes": cfg.MaxPayloadBytes, "maxPerConnection": cfg.MaxPerConnection,
 			"floorTimeout": f6FloorTimeout.String(), "slack": f6Slack.String(), "localDenyBudget": f6LocalDenyBudget.String(),
+			"raceDetector": f6RaceDetector,
 		},
 		"retries":            f6RetryNote,
 		"instrumentControls": "the positive and negative controls of the lock probe, the transaction-ID boundary, the begin events, the pgProxy faults and the simulated commit are TestInstrumentControls (cell F6-instrument-controls)",
@@ -1823,8 +1842,11 @@ func (c *f6Cell) denyVersusFloor() {
 	}
 	localDeny := deny.At.Sub(events[dispatchAt].At)
 	commitWait := time.Duration(events[beginAt].WaitNanos)
-	if commitWait > fence.Config().PublicationBudget || localDeny > f6LocalDenyBudget {
-		t.Errorf("F: local deny took %v with a commit_begin wait of %v, want at most %v and %v", localDeny, commitWait, f6LocalDenyBudget, fence.Config().PublicationBudget)
+	if commitWait > fence.Config().PublicationBudget {
+		t.Errorf("F: the stop's commit_begin waited %v, want at most %v", commitWait, fence.Config().PublicationBudget)
+	}
+	if localDeny > f6LocalDenyBudget && !f6RaceDetector {
+		t.Errorf("F: local deny took %v (commit_begin wait %v), want at most %v", localDeny, commitWait, f6LocalDenyBudget)
 	}
 
 	// Resume the registry; the status route confirms the stop exactly once.
@@ -1893,6 +1915,7 @@ func (c *f6Cell) denyVersusFloor() {
 		"definition": "owner dispatch of identity.stop to the fence's deny_installed, with the stop's commit_begin wait; measured with the registry SIGSTOPped",
 		"dispatch":   events[dispatchAt], "commitBegin": events[beginAt], "denyInstalled": deny,
 		"localDeny": localDeny.String(), "commitBeginWait": commitWait.String(), "budget": f6LocalDenyBudget.String(),
+		"localDenyBoundAsserted": !f6RaceDetector, "raceDetector": f6RaceDetector,
 		"denyObservedAfter": denySeen.String(), "denyPrecedesFloorAppend": appendAt > denyAt, "firstAppendStartAfterDeny": appendStartAfterDeny.String(),
 		"floorEventsBeforeDeny": countWhere(all[:denyAt], func(event publication.Event) bool { return event.Source == publication.SourceFloor }),
 	}
