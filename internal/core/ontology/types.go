@@ -297,6 +297,10 @@ type Effective struct {
 	// edition2 is the provisional generalized-ontology V1 extension layer.
 	// It is attached by Snapshot.WithEdition2 and copied with the value.
 	edition2 *edition2.Catalog
+	// edition2G is the compiled Format-G catalog attached by
+	// Snapshot.WithEdition2G. When non-nil, the store runs exclusively in
+	// Edition-2 G mode.
+	edition2G *edition2.Catalog
 }
 
 // legacyBeadFields describes the fixed fields of the historical ledger format.
@@ -381,6 +385,7 @@ type Snapshot struct {
 	projects          map[string]Effective
 	digest            string
 	migrationRevision model.Revision
+	edition2Env       *edition2.Envelope
 }
 
 // HasEdgeKinds includes archived declarations because records using an
@@ -507,6 +512,11 @@ func (s Snapshot) Effective(project string) Effective {
 	e, ok := s.projects[project]
 	if !ok {
 		e = s.base
+		if s.edition2Env != nil && project != "" {
+			if ov := s.edition2Env.EffectiveForScope(project); ov != nil {
+				e.edition2G = ov
+			}
+		}
 	}
 	e.migrationRevision = s.migrationRevision
 	return e

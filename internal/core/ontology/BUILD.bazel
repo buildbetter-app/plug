@@ -2,7 +2,7 @@ load("@rules_go//go:def.bzl", "go_library", "go_test")
 
 go_library(
     name = "ontology",
-    srcs = ["await_members.go", "behavior.go", "check.go", "compile.go", "decode.go", "default.go", "edition2_layer.go", "edition2_runtime.go", "gate.go", "plan.go", "runtime.go", "schema.go", "scope.go", "source.go", "types.go"],
+    srcs = ["await_members.go", "behavior.go", "check.go", "compile.go", "decode.go", "default.go", "edition2_g.go", "edition2_layer.go", "edition2_lower.go", "edition2_runtime.go", "gate.go", "plan.go", "runtime.go", "schema.go", "scope.go", "source.go", "types.go"],
     importpath = "github.com/buildbetter-app/plugs/internal/core/ontology",
     deps = [
         "//internal/core/model",
@@ -13,9 +13,21 @@ go_library(
 
 go_test(
     name = "ontology_test",
-    srcs = ["await_members_test.go", "compile_test.go", "edition2_layer_test.go", "edition2_runtime_test.go", "gate_test.go", "native_categories_test.go", "ontology_test.go", "runtime_test.go", "schema_test.go", "scope_test.go"],
+    srcs = ["await_members_test.go", "compile_test.go", "edition2_layer_test.go", "edition2_lower_test.go", "edition2_runtime_test.go", "gate_test.go", "native_categories_test.go", "ontology_test.go", "runtime_test.go", "schema_test.go", "scope_test.go"],
     embed = [":ontology"],
     deps = [
+        "//internal/core/model",
+        "//internal/core/ontology/edition2",
+    ],
+)
+
+go_test(
+    name = "ontology_parity_test",
+    srcs = ["edition2_native_parity_test.go"],
+    data = ["//internal/core/dumpformat:testdata/producer-0f44-reprocody.tar"],
+    deps = [
+        ":ontology",
+        "//internal/core/dumpformat",
         "//internal/core/model",
         "//internal/core/ontology/edition2",
     ],

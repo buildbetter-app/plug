@@ -197,12 +197,16 @@ func (t Truth) String() string {
 	}
 }
 
-// Row is the stored record a row-local predicate observes: its workflow
-// status and its typed field values. Numbers are json.Number values; an
-// explicit nil is a present null.
+// Row is the stored record a predicate observes: its workflow status,
+// optional core identity/name metadata, and its typed field values. Numbers
+// are json.Number values; an explicit nil is a present null.
 type Row struct {
-	Status string
-	Fields map[string]any
+	ID                string
+	Type              string
+	Name              string
+	Status            string
+	ProjectedTemplate bool
+	Fields            map[string]any
 }
 
 // EvalPredicate evaluates a linked row-local predicate for a row of type
