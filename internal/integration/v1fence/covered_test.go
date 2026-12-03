@@ -16,6 +16,7 @@ import (
 	"github.com/buildbetter-app/plugs/internal/core/ontologyops"
 	"github.com/buildbetter-app/plugs/internal/core/pipeline"
 	"github.com/buildbetter-app/plugs/internal/core/publication"
+	"github.com/buildbetter-app/plugs/internal/core/scopemigration"
 	"github.com/buildbetter-app/plugs/internal/core/service"
 	"github.com/buildbetter-app/plugs/internal/server/owner"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
@@ -133,6 +134,20 @@ func (h *host) classify() []owner.CoveredSource {
 		h.t.Fatalf("classification readback: %v", err)
 	}
 	return covered
+}
+
+// scopeSeal reads the store's scope identity seal through the production
+// lookup the scope policy uses (labelled readback; nil before a scope
+// migration publishes one).
+func (h *host) scopeSeal() *scopemigration.Commitment {
+	h.t.Helper()
+	reader := h.rawReader()
+	defer reader.Close()
+	seal, err := scopemigration.IdentityEpoch(h.ctx, h.raw, reader)
+	if err != nil {
+		h.t.Fatalf("scope identity seal readback: %v", err)
+	}
+	return seal
 }
 
 // epochRead is one readback of the installed epoch through the engine's
@@ -282,7 +297,13 @@ func TestCoveredStoreStartRefusal(t *testing.T) {
 			covered[0].CoverageRevision == nil || *covered[0].CoverageRevision != install.Applied || covered[0].Digest != install.OntologyDigest {
 			t.Fatalf("classification readback = %+v, want %s installed at %s with digest %s", covered, sourceRef.ID, install.Applied, install.OntologyDigest)
 		}
-		ev.write("classification", map[string]any{"label": "readback: owner.CoveredOntologySources on the raw store before Start", "covered": covered})
+		// The store has no scope identity seal, so its scope policy is nil:
+		// the case the pre-fix guard let through as no_scope_policy.
+		if seal := h.scopeSeal(); seal != nil {
+			t.Fatalf("the covered store has a scope identity seal: %+v", seal)
+		}
+		ev.write("classification", map[string]any{"label": "readback: owner.CoveredOntologySources and the scope identity seal on the raw store before Start",
+			"covered": covered, "scopeIdentitySeal": nil})
 		epochBefore := h.readEpoch(install.OntologyDigest)
 		if epochBefore.DefErr != "" || epochBefore.CovErr != "" {
 			t.Fatalf("installed epoch unreadable before Start: %+v", epochBefore)
