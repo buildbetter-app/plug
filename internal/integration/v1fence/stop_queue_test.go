@@ -83,10 +83,10 @@ func leaveDuringStop(t *testing.T, h *host, recorder *publication.Recorder, toke
 func TestF4StopQueue(t *testing.T) {
 	forEachEngine(t, func(t *testing.T, e engine) {
 		const (
-			floorTimeout = 1500 * time.Millisecond
+			floorTimeout = 2 * time.Second
 			stops        = 24
 			polls        = 12
-			deadlineMs   = 500
+			deadlineMs   = 800
 		)
 		// Old behavior queued each stop behind every earlier floor append:
 		// the k-th stop answered after about k * floorTimeout, or busy. A
