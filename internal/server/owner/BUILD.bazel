@@ -1,0 +1,54 @@
+load("@rules_go//go:def.bzl", "go_library", "go_test")
+
+go_library(
+    name = "owner",
+    srcs = glob(["*.go"], exclude = ["*_test.go"]),
+    importpath = "github.com/buildbetter-app/plugs/internal/server/owner",
+    visibility = ["//:__subpackages__"],
+    deps = [
+        "//internal/api/wire",
+        "//internal/core/authorityfloor",
+        "//internal/core/authz",
+        "//internal/core/events",
+        "//internal/core/model",
+        "//internal/core/publication",
+        "//internal/core/service",
+        "//internal/server/authn",
+        "//internal/server/authzrpc",
+        "//internal/server/events",
+        "//internal/server/rpc",
+        "//internal/server/transport/httpjson",
+        "//internal/server/watch",
+        "//internal/server/watchhttp",
+        "//internal/storage/driver",
+    ],
+)
+
+go_test(
+    name = "owner_test",
+    size = "medium",
+    srcs = glob(["*_test.go"]),
+    embed = [":owner"],
+    deps = [
+        "//internal/core/authorityfloor",
+        "//internal/core/authz",
+        "//internal/core/model",
+        "//internal/core/ontology",
+        "//internal/core/publication",
+        "//internal/core/service",
+        "//internal/plugins/authnapikey",
+        "//internal/plugins/authzfixed",
+        "//internal/server/authzrpc",
+        "//internal/server/rpc",
+        "//internal/server/transport/httpjson",
+        "//internal/storage/conformance",
+        "//internal/storage/driver",
+        "//internal/storage/sqlite",
+    ],
+)
+
+filegroup(
+    name = "lexicon_files",
+    srcs = glob(["**"]),
+    visibility = ["//visibility:public"],
+)

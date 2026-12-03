@@ -1,0 +1,68 @@
+load("@rules_go//go:def.bzl", "go_library", "go_test")
+
+go_library(
+    name = "gateattest",
+    srcs = [
+        "consume.go",
+        "deploy.go",
+        "doc.go",
+        "errors.go",
+        "evaluate.go",
+        "node.go",
+        "policy.go",
+        "ports.go",
+        "records.go",
+        "request.go",
+        "storage.go",
+        "writer.go",
+    ],
+    importpath = "github.com/buildbetter-app/plugs/internal/core/gateattest",
+    visibility = ["//:__subpackages__"],
+    deps = [
+        "//internal/core/gatestate",
+        "//internal/core/model",
+        "//internal/core/pipeline",
+        "//internal/storage/driver",
+        "@com_github_gowebpki_jcs//:jcs",
+    ],
+)
+
+go_test(
+    name = "gateattest_test",
+    size = "small",
+    srcs = [
+        "consume_reevaluate_test.go",
+        "consume_test.go",
+        "errors_test.go",
+        "evaluate_test.go",
+        "node_test.go",
+        "policy_test.go",
+        "ports_test.go",
+        "records_test.go",
+        "request_test.go",
+        "storage_test.go",
+        "writer_lease_test.go",
+        "writer_race_test.go",
+        "writer_test.go",
+    ],
+    embed = [":gateattest"],
+    deps = [
+        "//internal/api/wire",
+        "//internal/core/gatestate",
+        "//internal/core/model",
+        "//internal/core/ontology",
+        "//internal/core/pipeline",
+        "//internal/core/service",
+        "//internal/server/events",
+        "//internal/storage/conformance",
+        "//internal/storage/driver",
+        "//internal/storage/memory",
+        "//internal/storage/sqlite",
+    ],
+)
+
+filegroup(
+    name = "lexicon_files",
+    srcs = glob(["**"]),
+    visibility = ["//visibility:public"],
+)

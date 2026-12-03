@@ -248,6 +248,9 @@ func (w *Writer) Heartbeat(ctx context.Context, by model.PrincipalRef, ref model
 	if !validKey(meta.IdempotencyKey) {
 		return port.HeartbeatOutcome{}, failure("invalid_params", "idempotency key must encode at least 128 bits as UUIDv4, ULID, hex or base64url")
 	}
+	if meta.Action != "" {
+		return port.HeartbeatOutcome{}, failure("invalid_params", "typed action context is only valid for node.transition")
+	}
 	select {
 	case <-w.lease.Lost():
 		return port.HeartbeatOutcome{}, failure("lease_not_held", "active storage lease has been lost")

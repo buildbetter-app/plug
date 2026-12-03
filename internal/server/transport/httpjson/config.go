@@ -30,6 +30,12 @@ type Config struct {
 	// transport never treats a client principal or session header as proof on
 	// its own.
 	SessionBridge func(context.Context, model.PrincipalRef, string, string) (context.Context, error)
+	// BeforeDispatch is an optional trusted composition hook. It runs after
+	// authentication admission and request validation, immediately before
+	// RPC dispatch, with the admitted request context and the request bytes
+	// read under this transport's limits, and returns the context to
+	// dispatch with. It holds no lock; it must not retain or modify data.
+	BeforeDispatch func(ctx context.Context, data []byte) context.Context
 }
 
 func (c Config) defaults() (Config, error) {

@@ -1,0 +1,62 @@
+load("@rules_go//go:def.bzl", "go_library", "go_test")
+
+# Shared V1 integration host: test support for the V1 integration packages
+# (it imports "testing"), hence testonly.
+go_library(
+    name = "v1host",
+    testonly = True,
+    srcs = glob(
+        ["*.go"],
+        exclude = ["*_test.go"],
+    ),
+    importpath = "github.com/buildbetter-app/plugs/internal/integration/v1host",
+    visibility = ["//internal/integration:__subpackages__"],
+    deps = [
+        "//internal/api/wire",
+        "//internal/core/authz",
+        "//internal/core/model",
+        "//internal/core/ontology",
+        "//internal/core/service",
+        "//internal/core/viewops",
+        "//internal/plugins/authnapikey",
+        "//internal/plugins/authzfixed",
+        "//internal/server/authn",
+        "//internal/server/authzrpc",
+        "//internal/server/transport/httpjson",
+        "//internal/server/viewrpc",
+        "//internal/storage/conformance",
+        "//internal/storage/driver",
+        "//internal/storage/postgres",
+        "//internal/storage/sqlite",
+    ],
+)
+
+# Unit tests: SQLite, pure logic, observed wire samples, httptest JSON-RPC
+# stubs and SQLite hosts on loopback only. They start no container and are
+# not acceptance cells. The recorder lifecycle test re-runs this test binary
+# as a child process.
+go_test(
+    name = "v1host_test",
+    srcs = glob(["*_test.go"]),
+    embed = [":v1host"],
+    tags = ["local"],
+    deps = [
+        "//internal/api/wire",
+        "//internal/core/authz",
+        "//internal/core/model",
+        "//internal/core/ontology",
+        "//internal/core/service",
+        "//internal/plugins/authnapikey",
+        "//internal/server/authn",
+        "//internal/server/authzrpc",
+        "//internal/server/transport/httpjson",
+        "//internal/storage/conformance",
+        "//internal/storage/driver",
+    ],
+)
+
+filegroup(
+    name = "lexicon_files",
+    srcs = glob(["**"]),
+    visibility = ["//visibility:public"],
+)

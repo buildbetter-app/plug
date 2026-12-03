@@ -11,6 +11,7 @@ import (
 
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/core/ontology"
+	"github.com/buildbetter-app/plugs/internal/core/ontology/edition2"
 	"github.com/buildbetter-app/plugs/internal/core/pipeline"
 	"github.com/buildbetter-app/plugs/internal/core/port"
 )
@@ -125,6 +126,12 @@ func (o *Ontology) ImmutableDefault() (ontology.Effective, bool) {
 	return o.resolve("").ForRuntime(), true
 }
 
+// Edition2 returns the provisional generalized-ontology extension layer of
+// the effective project catalog, or nil when none is installed.
+func (o *Ontology) Edition2(project string) *edition2.Catalog {
+	return o.effective(project).Edition2()
+}
+
 func (o *Ontology) effective(project string) ontology.Effective {
 	o.mu.RLock()
 	resolve := o.resolve
@@ -153,7 +160,13 @@ func violationsError(violations []ontology.Violation) error {
 	if len(violations) == 0 {
 		return nil
 	}
-	return &model.Error{Data: model.ErrorData{Code: violations[0].Code, Details: map[string]any{"violations": violations}}}
+	details := map[string]any{"violations": violations}
+	// A typed owned-type refusal also lifts its classification (reason and
+	// its action, guard, path or field) into the public details.
+	for key, value := range ontology.Edition2Details(violations[0]) {
+		details[key] = value
+	}
+	return &model.Error{Data: model.ErrorData{Code: violations[0].Code, Details: details}}
 }
 
 // CloseSlots is pure trusted lowering context, not a permission or guard.
@@ -173,7 +186,14 @@ func (o *Ontology) CloseStatuses(project, beadType string, requested *string) (s
 
 // CreateStatus is selection only. Ordered/final validation owns all guards.
 func (o *Ontology) CreateStatus(project, beadType string, requested *string) (string, bool) {
-	return o.effective(project).CreateStatus(beadType, requested)
+	e := o.effective(project)
+	if requested != nil && e.Edition2Owns(beadType) {
+		// An owned type admits no create selector. Selection stays on its
+		// initial status so that the typed initial_status_required refusal
+		// is raised by Validate, after authorization, never before it.
+		return e.InitialStatus(beadType)
+	}
+	return e.CreateStatus(beadType, requested)
 }
 
 func requestedStatus(proposal port.ProposedChange, change port.Change) *string {
@@ -204,6 +224,9 @@ func (o *Ontology) Normalize(ctx context.Context, proposal port.ProposedChange, 
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	if proposal.Meta.Method == ontology.TransitionMethod || proposal.Meta.Action != "" {
+		return o.normalizeEdition2Transition(proposal)
+	}
 	if isGateMethod(proposal.Meta.Method) && proposal.Meta.GateAction == "" {
 		return nil, failure("invalid_params", "gate method requires trusted gate lowering context")
 	}
@@ -221,6 +244,22 @@ func (o *Ontology) Normalize(ctx context.Context, proposal port.ProposedChange, 
 		if change.Resource.Kind != "bead" {
 			continue
 		}
+		// The proposed image is decoded once. A malformed image keeps its
+		// edition-1 refusal at the same point as before.
+		doc, decodeErr := o.edition2ProposedDocument(change)
+		if decodeErr == nil && hasDocument(change.After) && o.effective(doc.Project).Edition2Owns(doc.Type) {
+			// Owned types are lowered only by their layer: typed create
+			// defaults. Slot, gate and edition-1 input lowering never apply;
+			// Validate refuses every status change outside node.transition.
+			patch, err := o.normalizeEdition2Create(change, doc)
+			if err != nil {
+				return nil, err
+			}
+			if patch != nil {
+				patches = append(patches, *patch)
+			}
+			continue
+		}
 		var memberInput map[string]any
 		if change.Op.Create != nil {
 			memberInput = change.Op.Create.Fields
@@ -236,9 +275,8 @@ func (o *Ontology) Normalize(ctx context.Context, proposal port.ProposedChange, 
 		if change.Op.Kind == model.OpClose && lastClose[statusResource(change.Resource)] != i {
 			continue
 		}
-		doc, err := decodeChangeDocument(change.After, change)
-		if err != nil {
-			return nil, err
+		if decodeErr != nil {
+			return nil, decodeErr
 		}
 		e := o.effective(doc.Project)
 		if err := violationsError(e.CheckInputEncoding(doc.Fields)); err != nil {
@@ -540,6 +578,7 @@ func (o *Ontology) validate(ctx context.Context, proposal port.ProposedChange, r
 			v := nodeState(o.effective(old.Project), old)
 			before = &v
 		}
+		typed := o.edition2Governs(proposal, before, after)
 		facts := ontology.GuardFacts{SetBy: change.SetBy, TargetStatus: requestedStatus(proposal, change)}
 		if setter, ok := change.SetBy["name"]; ok && doc.Name != "" && o.effective(doc.Project).DeclaresField(doc.Type, "title") {
 			// The stored change belongs to /name. Its field projection needs
@@ -557,11 +596,23 @@ func (o *Ontology) validate(ctx context.Context, proposal port.ProposedChange, r
 		// value. Final-image comparison alone would let direct status edits pass.
 		if change.Op.Patch != nil {
 			for name := range change.Op.Patch.Fields {
-				if before == nil && name == "status" {
+				if before == nil && name == "status" && !typed {
 					return failure("ontology_use_slot_verb", "status must be changed through a lifecycle verb")
 				}
 				facts.Touched = append(facts.Touched, "fields."+name)
 			}
+		}
+		if typed {
+			// Owned types, typed actions and node.transition follow the
+			// edition-2 layer only: no slot lowering, settlement or edition-1
+			// transition rules. The original method (also for a same-claim)
+			// decides, so every slot verb refuses typed_action_required.
+			facts.Action = proposal.Meta.Action
+			facts.RequestTouched = edition2RequestTouched(change)
+			if err := violationsError(ontology.Validate(o.effective(doc.Project), before, &after, operationMethod(proposal, change), facts)); err != nil {
+				return err
+			}
+			continue
 		}
 		if graph != nil {
 			noBlockers, err := o.noOpenBlockers(doc, graph)

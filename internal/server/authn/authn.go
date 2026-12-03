@@ -113,6 +113,9 @@ func (a *Authenticator) configured() bool       { return a.provider != nil || a.
 type Identity struct {
 	principal model.PrincipalRef
 	session   CoreSession
+	// credential is a private copy of the issuer-verified credential reported
+	// by a CredentialProvider; nil for every other admission.
+	credential *Credential
 }
 
 // Principal returns a detached copy so callers cannot mutate stored caveats or
@@ -148,7 +151,7 @@ func (a *Authenticator) Admit(ctx context.Context, token string) (Identity, erro
 	if a.provider == nil {
 		return Identity{}, ErrUnauthenticated
 	}
-	p, err := a.provider.Authenticate(ctx, token)
+	p, credential, err := a.authenticate(ctx, token)
 	if ctx.Err() != nil {
 		return Identity{}, ErrUnavailable
 	}
@@ -171,6 +174,9 @@ func (a *Authenticator) Admit(ctx context.Context, token string) (Identity, erro
 	if err := ValidatePrincipal(p); err != nil {
 		return Identity{}, ErrUnauthenticated
 	}
+	if credential != nil && !validCredential(*credential, p) {
+		return Identity{}, ErrUnauthenticated
+	}
 	if IsScoped(p) && !a.hasAuthorization() {
 		return Identity{}, ErrAuthzNotInstalled
 	}
@@ -178,7 +184,23 @@ func (a *Authenticator) Admit(ctx context.Context, token string) (Identity, erro
 	if err != nil {
 		return Identity{}, ErrUnauthenticated
 	}
-	return Identity{principal: p}, nil
+	return Identity{principal: p, credential: credential}, nil
+}
+
+// authenticate calls AuthenticateCredential when the provider implements
+// CredentialProvider and Authenticate otherwise. The returned credential is
+// a private copy, nil for a plain provider or on error.
+func (a *Authenticator) authenticate(ctx context.Context, token string) (model.PrincipalRef, *Credential, error) {
+	provider, ok := a.provider.(CredentialProvider)
+	if !ok {
+		p, err := a.provider.Authenticate(ctx, token)
+		return p, nil, err
+	}
+	p, credential, err := provider.AuthenticateCredential(ctx, token)
+	if err != nil {
+		return p, nil, err
+	}
+	return p, &credential, nil
 }
 
 // IsScoped also treats an Agent credential as scoped when its caveats are

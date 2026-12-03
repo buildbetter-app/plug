@@ -1,0 +1,34 @@
+load("@rules_go//go:def.bzl", "go_library", "go_test")
+
+go_library(
+    name = "presence",
+    srcs = [
+        "contract.go",
+        "enroll.go",
+        "service.go",
+        "webauthn.go",
+    ],
+    importpath = "github.com/buildbetter-app/plugs/internal/core/presence",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//internal/core/model",
+        "//internal/core/principal",
+        "//internal/storage/driver",
+        "@com_github_gowebpki_jcs//:jcs",
+    ],
+)
+
+go_test(
+    name = "presence_test",
+    srcs = [
+        "contract_test.go",
+        "service_test.go",
+    ],
+    deps = [
+        ":presence",
+        "//internal/core/model",
+        "//internal/core/principal",
+        "//internal/storage/driver",
+        "//internal/storage/sqlite",
+    ],
+)

@@ -19,6 +19,7 @@ import (
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/core/pipeline"
 	"github.com/buildbetter-app/plugs/internal/core/port"
+	"github.com/buildbetter-app/plugs/internal/core/publication"
 	"github.com/buildbetter-app/plugs/internal/core/service"
 	"github.com/buildbetter-app/plugs/internal/plugins/authzfixed"
 	"github.com/buildbetter-app/plugs/internal/server/authn"
@@ -127,6 +128,41 @@ type Config struct {
 	LifecyclePolicy *LifecyclePolicyConfig
 	// ReadPolicyGeneration covers off-ledger changes in custom facts and caller sources.
 	ReadPolicyGeneration coreevents.ReadPolicyGeneration
+	// Extensions are trusted host composition for the provisional generalized
+	// ontology V1 routes. Each runs once, in order, after the stock fixed
+	// bindings and before the dispatcher snapshots the registry. Callers cannot
+	// select an extension; an extension error fails construction.
+	Extensions []HostExtension
+	// Fence is the I owner's local publication fence (internal/server/owner).
+	// It is passed to extensions through HostBinding.Fence so a protected
+	// writer can bind a publication.CommitGate before COMMIT. Nil in the
+	// stock composition.
+	Fence *publication.Fence
+}
+
+// HostExtension binds additional catalog methods to the same store, lease,
+// Writer, checker and chain as the stock fixed bindings. It receives no
+// caller-selected input and must route every write through the bound Writer.
+type HostExtension interface {
+	BindHost(context.Context, *HostBinding) error
+}
+
+// HostBinding is the construction-time view of one fixed composition. It is
+// valid only during BindHost; extensions retain the values they need.
+type HostBinding struct {
+	Store     driver.Store
+	Lease     driver.ActiveLease
+	Writer    *pipeline.Writer
+	Domain    *service.Service
+	Service   *GuardedService
+	Checker   *Checker
+	Chain     authz.Chain
+	Namespace authz.Namespace
+	Ontology  *service.Ontology
+	Registry  *rpc.Registry
+	Now       func() time.Time
+	// Fence is Config.Fence: nil unless an I owner composed this host.
+	Fence *publication.Fence
 }
 
 // Composition owns the installed chain and is useful to hosts that need the
@@ -138,6 +174,9 @@ type Composition struct {
 	Service   *GuardedService
 	Chain     authz.Chain
 	Namespace authz.Namespace
+	// RPC is the dispatcher behind Handler. An owner wrapping Handler uses it
+	// to frame typed transport errors with the same catalog.
+	RPC *rpc.Server
 }
 
 func New(ctx context.Context, config Config) (*Composition, error) {
@@ -238,6 +277,21 @@ func newWithClock(ctx context.Context, config Config, now func() time.Time) (*Co
 	if err := claimrpc.Bind(registry, guarded); err != nil {
 		return nil, err
 	}
+	if len(config.Extensions) != 0 {
+		binding := &HostBinding{
+			Store: config.Store, Lease: config.Lease, Writer: writer, Domain: domain,
+			Service: guarded, Checker: checker, Chain: chain, Namespace: ns,
+			Ontology: ontology, Registry: registry, Now: now, Fence: config.Fence,
+		}
+		for i, extension := range config.Extensions {
+			if nilValue(extension) {
+				return nil, fmt.Errorf("authzrpc: nil host extension %d", i)
+			}
+			if err := extension.BindHost(ctx, binding); err != nil {
+				return nil, fmt.Errorf("authzrpc: host extension %d: %w", i, err)
+			}
+		}
+	}
 	server, err := rpc.NewForLease(ctx, registry, rpc.Config{
 		Incarnation: ns.Incarnation, DefaultProject: config.DefaultProject, CursorKey: config.CursorKey,
 		AuthMode: "authenticated", OntologyRevision: model.Natural64(1),
@@ -255,7 +309,7 @@ func newWithClock(ctx context.Context, config Config, now func() time.Time) (*Co
 	if err != nil {
 		return nil, err
 	}
-	return &Composition{Handler: handler, Checker: checker, Service: guarded, Chain: chain, Namespace: ns}, nil
+	return &Composition{Handler: handler, Checker: checker, Service: guarded, Chain: chain, Namespace: ns, RPC: server}, nil
 }
 
 func nilValue(value any) bool {

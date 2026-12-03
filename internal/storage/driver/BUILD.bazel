@@ -48,6 +48,7 @@ go_test(
     name = "driver_test",
     srcs = [
         "allocator_contract_test.go",
+        "workflow_scope_authority_chain_test.go",
         "allocator_hash_test.go",
         "allocator_snapshot_test.go",
         "parent_counter_test.go",

@@ -1,0 +1,50 @@
+load("@rules_go//go:def.bzl", "go_test")
+
+# The integrated V1 acceptance matrix. Both engines are mandatory: TestMain
+# (v1host.RunWithPostgres) starts one labelled disposable PostgreSQL
+# container per run, and each cell also runs on a disposable file SQLite
+# store.
+go_test(
+    name = "v1vertical_test",
+    srcs = glob(["*_test.go"]),
+    size = "enormous",
+    tags = [
+        "local",
+        "requires-network",
+    ],
+    deps = [
+        "//internal/core/authorityfloor",
+        "//internal/core/authz",
+        "//internal/core/gateattest",
+        "//internal/core/gatestate",
+        "//internal/core/model",
+        "//internal/core/ontology",
+        "//internal/core/ontology/edition2",
+        "//internal/core/pipeline",
+        "//internal/core/presence",
+        "//internal/core/principal",
+        "//internal/core/publication",
+        "//internal/core/service",
+        "//internal/integration/v1host",
+        "//internal/integration/v1presence/virtualauthn",
+        "//internal/plugins/authnapikey",
+        "//internal/plugins/authzpermits",
+        "//internal/server/authn",
+        "//internal/server/authzrpc",
+        "//internal/server/owner",
+        "//internal/server/principalauthn",
+        "//internal/server/v1attestcompose",
+        "//internal/server/v1compose",
+        "//internal/storage/conformance",
+        "//internal/storage/driver",
+        "//internal/storage/postgres",
+        "//internal/storage/sqlite",
+        "@com_github_gowebpki_jcs//:jcs",
+    ],
+)
+
+filegroup(
+    name = "lexicon_files",
+    srcs = glob(["**"]),
+    visibility = ["//visibility:public"],
+)

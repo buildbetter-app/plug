@@ -15,10 +15,15 @@ key returns `token_expired`. Lookup cancellation returns `authn_unavailable`.
 Errors contain no credential material. Formatting and JSON encoding of an
 `IssuedKey` omit its secret; callers must explicitly select `Token` to deliver it.
 
-The provider implements only `Authenticate(context.Context, string)` for the
-admission layer. API keys, including keys bound to a `user`, never convey an
-interactive login session or human presence. `authn.Identity` enforces that
-distinction; consumers must not infer proof from the principal kind.
+The provider implements `Authenticate(context.Context, string)` for the
+admission layer. `AuthenticateKey` applies exactly the same checks and errors
+(`Authenticate` delegates to it) and returns a `Key`: the public lookup ID,
+never the secret or its digest, a detached copy of the stored principal and the
+explicit expiry. Trusted host composition such as `internal/server/principalauthn`
+uses the key ID as the issuer's credential identifier. API keys, including keys
+bound to a `user`, never convey an interactive login session or human presence.
+`authn.Identity` enforces that distinction; consumers must not infer proof from
+the principal kind.
 
 Sponsored agents and any principal with caveats require the host's current
 installed-authorization predicate in both the provider and authenticator.

@@ -1,0 +1,23 @@
+load("@rules_go//go:def.bzl", "go_library", "go_test")
+
+go_library(
+    name = "edition2",
+    srcs = glob(["*.go"], exclude = ["*_test.go"]),
+    embedsrcs = ["testdata/v1_extension.json"],
+    importpath = "github.com/buildbetter-app/plugs/internal/core/ontology/edition2",
+    visibility = ["//:__subpackages__"],
+    deps = ["//internal/core/model"],
+)
+
+go_test(
+    name = "edition2_test",
+    srcs = glob(["*_test.go"]),
+    embed = [":edition2"],
+    deps = ["//internal/core/model"],
+)
+
+filegroup(
+    name = "lexicon_files",
+    srcs = glob(["**"]),
+    visibility = ["//visibility:public"],
+)

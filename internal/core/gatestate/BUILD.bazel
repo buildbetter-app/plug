@@ -1,0 +1,37 @@
+load("@rules_go//go:def.bzl", "go_library", "go_test")
+
+go_library(
+    name = "gatestate",
+    srcs = [
+        "checkpoint.go",
+        "contract.go",
+        "obligation.go",
+    ],
+    importpath = "github.com/buildbetter-app/plugs/internal/core/gatestate",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//internal/core/model",
+        "//internal/storage/driver",
+    ],
+)
+
+go_test(
+    name = "gatestate_test",
+    srcs = [
+        "checkpoint_test.go",
+        "contract_test.go",
+        "obligation_test.go",
+    ],
+    embed = [":gatestate"],
+    deps = [
+        "//internal/core/model",
+        "//internal/storage/driver",
+        "//internal/storage/memory",
+    ],
+)
+
+filegroup(
+    name = "lexicon_files",
+    srcs = glob(["**"]),
+    visibility = ["//visibility:public"],
+)

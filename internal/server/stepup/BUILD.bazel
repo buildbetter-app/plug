@@ -1,0 +1,42 @@
+load("@rules_go//go:def.bzl", "go_library", "go_test")
+
+go_library(
+    name = "stepup",
+    srcs = ["stepup.go"],
+    importpath = "github.com/buildbetter-app/plugs/internal/server/stepup",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//internal/api/wire",
+        "//internal/core/model",
+        "//internal/core/presence",
+        "//internal/core/principal",
+        "//internal/core/publication",
+        "//internal/core/service",
+        "//internal/server/authn",
+        "//internal/server/authzrpc",
+        "//internal/server/rpc",
+        "//internal/storage/driver",
+    ],
+)
+
+go_test(
+    name = "stepup_test",
+    srcs = ["stepup_test.go"],
+    deps = [
+        ":stepup",
+        "//internal/core/authz",
+        "//internal/core/model",
+        "//internal/core/ontology",
+        "//internal/core/presence",
+        "//internal/core/principal",
+        "//internal/core/publication",
+        "//internal/core/service",
+        "//internal/plugins/authnapikey",
+        "//internal/plugins/authzfixed",
+        "//internal/server/authn",
+        "//internal/server/authzrpc",
+        "//internal/storage/conformance",
+        "//internal/storage/driver",
+        "//internal/storage/sqlite",
+    ],
+)

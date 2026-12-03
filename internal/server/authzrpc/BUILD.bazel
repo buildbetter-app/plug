@@ -2,27 +2,52 @@ load("@rules_go//go:def.bzl", "go_library", "go_test")
 
 go_library(
     name = "authzrpc",
-    srcs = ["authority.go", "authzrpc.go", "blocked.go", "checker.go", "claim.go", "cycles.go", "gate_listing.go", "hierarchy.go", "hierarchy_read.go", "history.go", "lifecycle.go", "node_reference_batch.go", "ready_compiled.go", "ready_count.go", "scope.go", "service.go", "slice.go", "source_workflow.go", "workflow_claimnext.go", "workflow_lifecycle.go", "workflow_reads.go"],
+    srcs = ["attest_extension.go", "authority.go", "authzrpc.go", "blocked.go", "checker.go", "claim.go", "cycles.go", "gate_listing.go", "hierarchy.go", "hierarchy_read.go", "history.go", "lifecycle.go", "node_reference_batch.go", "node_transition.go", "ready_compiled.go", "ready_count.go", "rule_install.go", "scope.go", "service.go", "slice.go", "source_workflow.go", "typed_authz.go", "v1_ordinary.go", "workflow_claimnext.go", "workflow_lifecycle.go", "workflow_reads.go"],
     importpath = "github.com/buildbetter-app/plugs/internal/server/authzrpc",
     visibility = ["//:__subpackages__"],
     deps = [
         "//internal/api/wire",
         "//internal/core/authz",
         "//internal/core/events",
+        "//internal/core/gateattest",
+        "//internal/core/gatestate",
         "//internal/core/model",
+        "//internal/core/ontology/edition2",
         "//internal/core/pipeline",
         "//internal/core/port",
+        "//internal/core/publication",
         "//internal/core/scopemigration",
         "//internal/core/scopeprojection",
         "//internal/core/scopeclosure",
         "//internal/core/service",
         "//internal/plugins/authzfixed",
+        "//internal/plugins/authzpermits",
         "//internal/server/authn",
         "//internal/server/claimrpc",
         "//internal/server/rpc",
         "//internal/server/transport/httpjson",
         "//internal/storage/driver",
         "//plugins/workflow",
+    ],
+)
+
+go_test(
+    name = "attest_extension_test",
+    srcs = ["attest_extension_test.go"],
+    embed = [":authzrpc"],
+    deps = [
+        "//internal/core/authz",
+        "//internal/core/gateattest",
+        "//internal/core/gatestate",
+        "//internal/core/model",
+        "//internal/core/ontology",
+        "//internal/core/pipeline",
+        "//internal/core/service",
+        "//internal/plugins/authnapikey",
+        "//internal/plugins/authzfixed",
+        "//internal/server/transport/httpjson",
+        "//internal/storage/driver",
+        "//internal/storage/memory",
     ],
 )
 
@@ -128,6 +153,70 @@ go_test(
         "//internal/storage/driver",
         "//internal/storage/memory",
         "//internal/storage/sqlite",
+    ],
+)
+
+go_test(
+    name = "v1_ordinary_test",
+    srcs = ["v1_ordinary_test.go"],
+    embed = [":authzrpc"],
+    deps = [
+        "//internal/api/wire",
+        "//internal/core/authz",
+        "//internal/core/gatestate",
+        "//internal/core/model",
+        "//internal/core/port",
+        "//internal/core/service",
+        "//internal/plugins/authnapikey",
+        "//internal/plugins/authzfixed",
+        "//internal/plugins/authzpermits",
+        "//internal/server/rpc",
+        "//internal/server/transport/httpjson",
+        "//internal/server/transport/inprocess",
+        "//internal/storage/driver",
+        "//internal/storage/memory",
+    ],
+)
+
+go_test(
+    name = "v1_ordinary_host_test",
+    srcs = ["v1_ordinary_host_test.go"],
+    embed = [":authzrpc"],
+    deps = [
+        "//internal/core/authz",
+        "//internal/core/model",
+        "//internal/core/ontology",
+        "//internal/core/ontology/edition2",
+        "//internal/core/service",
+        "//internal/plugins/authnapikey",
+        "//internal/plugins/authzfixed",
+        "//internal/plugins/authzpermits",
+        "//internal/server/transport/httpjson",
+        "//internal/storage/conformance",
+        "//internal/storage/driver",
+        "//internal/storage/memory",
+        "//internal/storage/sqlite",
+    ],
+)
+
+go_test(
+    name = "typed_authz_test",
+    srcs = ["typed_authz_test.go", "typed_rules_test.go"],
+    embed = [":authzrpc"],
+    deps = [
+        "//internal/api/wire",
+        "//internal/core/authz",
+        "//internal/core/model",
+        "//internal/core/ontology",
+        "//internal/core/ontology/edition2",
+        "//internal/core/port",
+        "//internal/core/service",
+        "//internal/plugins/authnapikey",
+        "//internal/plugins/authzfixed",
+        "//internal/plugins/authzpermits",
+        "//internal/storage/conformance",
+        "//internal/storage/driver",
+        "//internal/storage/memory",
     ],
 )
 

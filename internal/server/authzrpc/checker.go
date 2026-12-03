@@ -7,6 +7,7 @@ import (
 	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/buildbetter-app/plugs/internal/api/wire"
@@ -35,6 +36,14 @@ type Checker struct {
 	now                  func() time.Time
 	lifecycle            bool
 	ontology             *service.Ontology
+	// sealed is set when the checker first loads authority facts. After that
+	// no rule set can be installed (see InstallRuleSet). Value copies of the
+	// checker share it.
+	sealed *atomic.Bool
+	// typedRules are the separately installed rule sets (InstallRuleSet).
+	// Only typed decisions evaluate them, on typedChain; chain stays the
+	// exact base chain for every other route.
+	typedRules []authz.RuleSet
 }
 
 var _ port.Authorizer = (*Checker)(nil)
@@ -89,6 +98,9 @@ func (c *Checker) load(ctx context.Context, snapshot Snapshot, expected authz.Ca
 func (c *Checker) loadFacts(ctx context.Context, snapshot Snapshot, expected authz.Caller) (*slice, error) {
 	if c == nil || c.source == nil || snapshot == nil {
 		return nil, fmt.Errorf("authorization snapshot source is unavailable")
+	}
+	if c.sealed != nil {
+		c.sealed.Store(true)
 	}
 	facts, err := c.source.Load(ctx, snapshot)
 	if err != nil {
@@ -261,6 +273,12 @@ func (c *Checker) Authorize(ctx context.Context, stage port.AuthorizationStage, 
 func (c *Checker) authorize(ctx context.Context, stage port.AuthorizationStage, proposal port.ProposedChange, reader port.SnapshotReader, nativeClaim bool) error {
 	if proposal.Meta.Scope != nil {
 		ctx = model.WithScope(ctx, *proposal.Meta.Scope)
+	}
+	// Owned-type creates and node.transition are authorized only by explicit
+	// typed decisions on the live chain. They never reach the scoped-create,
+	// hierarchy, CP7 or lifecycle routes below; every other proposal does.
+	if handled, err := c.authorizeTyped(ctx, stage, proposal, reader); handled {
+		return err
 	}
 	for _, ch := range proposal.Changes {
 		if _, ok := scopedCreateTarget(ch, proposal.Meta); ok {
@@ -583,6 +601,16 @@ func (c *Checker) modifyDecision(ctx context.Context, snapshot Snapshot, p model
 func (c *Checker) Visible(_ context.Context, p model.PrincipalRef, d wire.MethodDesc) (bool, error) {
 	if d.Permission == "none" || d.Name == "server.hello" || strings.HasPrefix(d.Name, "rpc.") {
 		return true, nil
+	}
+	if d.Name == typedTransitionMethod {
+		// An explicit typed permit can name a User or a User-sponsored Agent.
+		return p.Kind == "user" || p.Kind == "agent" && p.Sponsor != nil && p.Sponsor.Kind == "user", nil
+	}
+	if d.Name == "gate.attest" {
+		// Bound only by the attest host extension. The explicit attest permits
+		// name people_idp users (approve) and build_issuer services (ci_pass,
+		// ci_fail); the writer still authorizes every call through the chain.
+		return p.Kind == "user" || p.Kind == "service", nil
 	}
 	if d.Permission == "read" {
 		return p.Kind == "user", nil

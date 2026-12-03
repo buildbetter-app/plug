@@ -1,0 +1,43 @@
+load("@rules_go//go:def.bzl", "go_test")
+
+# Every cell (O1-O6, and the Profile N cells O4/N and O5/N) on disposable
+# SQLite and PostgreSQL through loopback HTTP. TestMain starts one labelled
+# PostgreSQL container (PLUG_TEST_CONTAINER_LABEL, injected by the
+# local-bazel wrapper).
+go_test(
+    name = "v1ordinary_test",
+    srcs = glob(["*_test.go"]),
+    args = ["-test.v"],
+    size = "large",
+    tags = [
+        "local",
+        "requires-network",
+    ],
+    deps = [
+        "//internal/api/wire",
+        "//internal/core/authz",
+        "//internal/core/gatestate",
+        "//internal/core/model",
+        "//internal/core/ontology",
+        "//internal/core/ontology/edition2",
+        "//internal/core/pipeline",
+        "//internal/core/service",
+        "//internal/plugins/authnapikey",
+        "//internal/plugins/authzfixed",
+        "//internal/plugins/authzpermits",
+        "//internal/server/authn",
+        "//internal/server/authzrpc",
+        "//internal/server/rpc",
+        "//internal/server/transport/httpjson",
+        "//internal/storage/conformance",
+        "//internal/storage/driver",
+        "//internal/storage/postgres",
+        "//internal/storage/sqlite",
+    ],
+)
+
+filegroup(
+    name = "lexicon_files",
+    srcs = glob(["**"]),
+    visibility = ["//visibility:public"],
+)

@@ -149,6 +149,9 @@ func (w *Writer) applyWithOutcome(ctx context.Context, by model.PrincipalRef, cs
 	if meta.Method == "" {
 		meta.Method = "tx.apply"
 	}
+	if err := admitTypedAction(meta); err != nil {
+		return port.WriteOutcome{}, err
+	}
 	if meta.Scope != nil {
 		selected := *meta.Scope
 		if err := selected.Validate(); err != nil {
@@ -181,6 +184,9 @@ func (w *Writer) applyWithOutcome(ctx context.Context, by model.PrincipalRef, cs
 	cs, err = clone(cs)
 	if err != nil {
 		return port.WriteOutcome{}, failure("invalid_params", err.Error())
+	}
+	if err := w.admitTypedOperations(cs, meta); err != nil {
+		return port.WriteOutcome{}, err
 	}
 	if err := bindCreationScopes(cs, meta.Scope, meta.Method); err != nil {
 		return port.WriteOutcome{}, err
@@ -239,12 +245,16 @@ func (w *Writer) applyWithOutcome(ctx context.Context, by model.PrincipalRef, cs
 			p, err = w.prepareMemory(preCtx, reader, by, attemptCS, meta)
 		} else {
 			p, err = w.prepareSourceOperations(preCtx, reader, by, attemptCS, meta, release)
-			if err == nil && p.leaseRefusal != nil {
+			if err == nil && p.deferredRefusal() != nil {
 				// Only an authorized caller learns that a bead is claimed by
-				// someone else or has no live claim; anyone else is refused by
-				// authorization exactly as for an unclaimed bead.
+				// someone else or has no live claim, or that an operation
+				// touches protected gate state: preparation parks those
+				// refusals and runs no check that depends on the protected
+				// stored state (such as a link endpoint conflict with a
+				// generated gate edge) before them. Anyone else is refused by
+				// authorization exactly as for an ordinary bead.
 				if err = w.authorize(preCtx, port.AuthorizeBefore, p.proposal, p.snapshot); err == nil {
-					err = p.leaseRefusal
+					err = p.deferredRefusal()
 				}
 			} else if err == nil {
 				err = p.preserveWorkflowComments(preCtx)
@@ -293,6 +303,9 @@ func (w *Writer) applyWithOutcome(ctx context.Context, by model.PrincipalRef, cs
 		}
 		if err == nil && !memoryMethod(meta.Method) {
 			err = w.prepareReadySortKeys(p)
+		}
+		if err == nil && !memoryMethod(meta.Method) {
+			err = w.prepareTypedEffects(preCtx, p, by, meta)
 		}
 		if err == nil {
 			phaseStarted = time.Now()
@@ -413,7 +426,8 @@ func requestHash(cs model.ChangeSet, meta model.WriteMeta) (string, error) {
 	if meta.GateAction == "" {
 		// Keep the pre-gate request identity byte-for-byte compatible so a
 		// rolling restart can still replay receipts created by an older host.
-		// Omitted empty members keep older request hashes unchanged.
+		// Omitted empty members keep older request hashes unchanged. The
+		// typed action of node.transition is part of its request identity.
 		data, err = json.Marshal(struct {
 			ChangeSet               model.ChangeSet
 			Method, Project, Return string
@@ -423,7 +437,8 @@ func requestHash(cs model.ChangeSet, meta model.WriteMeta) (string, error) {
 			DryRun                  bool
 			TargetStatus            *string              `json:",omitempty"`
 			Scope                   *model.ScopeSelector `json:",omitempty"`
-		}{cs, meta.Method, meta.Project, meta.Return, meta.ClaimNextIdentity, meta.ScopeCommitment, meta.CompactionAfterID, meta.DryRun, meta.TargetStatus, meta.Scope})
+			Action                  string               `json:",omitempty"`
+		}{cs, meta.Method, meta.Project, meta.Return, meta.ClaimNextIdentity, meta.ScopeCommitment, meta.CompactionAfterID, meta.DryRun, meta.TargetStatus, meta.Scope, meta.Action})
 	} else {
 		data, err = json.Marshal(struct {
 			ChangeSet                                      model.ChangeSet
@@ -608,7 +623,9 @@ func replayExpectations(cs model.ChangeSet, results []model.OpResult) []model.Pr
 
 func (p *prepared) response(revision model.Revision, meta model.WriteMeta) (model.Commit, error) {
 	commit := model.Commit{Revision: revision, Results: []model.OpResult{}, Warnings: append([]model.Warning{}, p.warnings...)}
-	for i, ref := range p.refs {
+	// Generated gate operations trail the caller operations and are private:
+	// the receipt keeps exactly one result per caller operation.
+	for i, ref := range p.refs[:len(p.refs)-p.generatedRefs] {
 		if active, ok := p.external[i]; ok {
 			result := active.Result
 			if meta.Return == "minimal" {
@@ -685,6 +702,11 @@ func (w *Writer) transact(ctx context.Context, p *prepared, by model.PrincipalRe
 		if p.changed[id] {
 			writes[id] = pending
 		}
+	}
+	if len(writes) == 0 && (len(p.seals) != 0 || p.obligation != nil) {
+		// A sealed gate or a consumed obligation always rides a graph change;
+		// it is never published by a receipt-only commit.
+		return model.Commit{}, failure("internal_error", "typed gate effects require a graph change")
 	}
 	allocatorKeys := make([]driver.LockKey, 0)
 	allocatorPrefixes := map[string]bool{}
@@ -780,6 +802,16 @@ func (w *Writer) transact(ctx context.Context, p *prepared, by model.PrincipalRe
 		}
 		scopeLocks = claimScope.Locks
 	}
+	// Sealed gate creation and a planned obligation join the single lock set:
+	// share keys as guards, update keys with the other updates.
+	typedShare, typedUpdate, err := p.typedLocks()
+	if err != nil {
+		return model.Commit{}, err
+	}
+	if len(typedShare) != 0 {
+		scopeLocks = append(append([]driver.LockKey(nil), scopeLocks...), typedShare...)
+	}
+	allocatorKeys = append(allocatorKeys, typedUpdate...)
 	locks, err := p.snapshot.locks(writes, sentinels, scopeLocks, allocatorKeys)
 	if err != nil {
 		return model.Commit{}, err
@@ -926,6 +958,15 @@ func (w *Writer) transact(ctx context.Context, p *prepared, by model.PrincipalRe
 			return model.Commit{}, port.ErrClaimNextReady
 		}
 	}
+	// Sealed gate instances and the obligation consumption are checkpoint
+	// writes published atomically with this commit, after Head and the
+	// receipt recheck, under the locks acquired above.
+	if err := w.stageTypedEffects(ctx, tx, p, head); err != nil {
+		if errors.Is(err, driver.ErrCheckpointConflict) {
+			return model.Commit{}, errStale
+		}
+		return model.Commit{}, err
+	}
 	sort.Strings(identityIDs)
 	for _, id := range identityIDs {
 		old, next, create, changed := p.writes[id].identityTransition()
@@ -982,7 +1023,7 @@ func (w *Writer) transact(ctx context.Context, p *prepared, by model.PrincipalRe
 	// semantics. claimNext's terminal null is different: the contract gives
 	// it a durable H+1 receipt, with no graph changes, so it continues through
 	// the ordinary changeset commit path below.
-	if len(writes) == 0 && len(p.allocations) == 0 && providerAllocation == nil && refresh == nil && meta.Method != "bead.claimNext" {
+	if len(writes) == 0 && len(p.allocations) == 0 && providerAllocation == nil && refresh == nil && meta.Method != "bead.claimNext" && len(p.seals) == 0 && p.obligation == nil {
 		noop, ok := tx.(driver.NoopCommitter)
 		if !ok {
 			return model.Commit{}, driver.ErrUnsupported

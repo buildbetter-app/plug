@@ -1,0 +1,41 @@
+load("@rules_go//go:def.bzl", "go_test")
+
+go_test(
+    name = "v1fence_test",
+    srcs = glob(["*_test.go"]),
+    size = "large",
+    args = ["-test.v"],
+    tags = [
+        "exclusive",
+        "local",
+        "requires-network",
+    ],
+    deps = [
+        "//internal/core/authorityfloor",
+        "//internal/core/authz",
+        "//internal/core/model",
+        "//internal/core/ontology",
+        "//internal/core/ontologyops",
+        "//internal/core/pipeline",
+        "//internal/core/publication",
+        "//internal/core/scopemigration",
+        "//internal/core/service",
+        "//internal/plugins/authnapikey",
+        "//internal/plugins/authzfixed",
+        "//internal/server/authn",
+        "//internal/server/authzrpc",
+        "//internal/server/owner",
+        "//internal/server/transport/httpjson",
+        "//internal/storage/conformance",
+        "//internal/storage/driver",
+        "//internal/storage/postgres",
+        "//internal/storage/sqlite",
+        "//plugins/workflow",
+    ],
+)
+
+filegroup(
+    name = "lexicon_files",
+    srcs = glob(["**"]),
+    visibility = ["//visibility:public"],
+)

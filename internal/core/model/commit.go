@@ -75,9 +75,14 @@ type WriteMeta struct {
 	// GateAction and GateState/Details are trusted lowering context for the
 	// canonical gate service. They are carried through the existing Writer
 	// pipeline so idempotency lookup happens before the gate is evaluated.
-	GateAction     string
-	GateState      string
-	GateDetails    map[string]any
+	GateAction  string
+	GateState   string
+	GateDetails map[string]any
+	// Action is trusted typed-action lowering context for the provisional
+	// generalized-ontology node.transition route: the declared action of an
+	// edition-2 owned type. Only that route sets it; it participates in the
+	// request hash and is never accepted from a generic patch.
+	Action         string
 	AgentLabel     string
 	Project        string
 	Scope          *ScopeSelector `json:",omitempty"`
