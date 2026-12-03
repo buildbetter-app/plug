@@ -1,0 +1,44 @@
+load("@rules_go//go:def.bzl", "go_test")
+
+# Cells of the V1 attestation adapters (brief 70, ledger issue 0000000011):
+# AD1-policy-digest and AD2-authority on disposable SQLite and PostgreSQL,
+# with the stock Profile I host on loopback HTTP. TestMain starts one
+# labelled PostgreSQL container (PLUG_TEST_CONTAINER_LABEL, injected by the
+# local-bazel wrapper) and removes it by its exact name.
+go_test(
+    name = "v1adapt_test",
+    size = "large",
+    srcs = glob(["*_test.go"]),
+    args = ["-test.v"],
+    tags = [
+        "local",
+        "requires-network",
+    ],
+    deps = [
+        "//internal/api/wire",
+        "//internal/core/authz",
+        "//internal/core/gateattest",
+        "//internal/core/gatestate",
+        "//internal/core/model",
+        "//internal/core/ontology",
+        "//internal/core/ontology/edition2",
+        "//internal/core/pipeline",
+        "//internal/core/service",
+        "//internal/plugins/authnapikey",
+        "//internal/plugins/authzfixed",
+        "//internal/plugins/authzpermits",
+        "//internal/server/authzrpc",
+        "//internal/server/transport/httpjson",
+        "//internal/server/v1attestcompose",
+        "//internal/storage/conformance",
+        "//internal/storage/driver",
+        "//internal/storage/postgres",
+        "//internal/storage/sqlite",
+    ],
+)
+
+filegroup(
+    name = "lexicon_files",
+    srcs = glob(["**"]),
+    visibility = ["//visibility:public"],
+)

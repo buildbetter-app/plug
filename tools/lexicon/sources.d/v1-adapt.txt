@@ -1,3 +1,10 @@
+internal/integration/v1adapt/BUILD.bazel
+internal/integration/v1adapt/README.md
+internal/integration/v1adapt/engine_test.go
+internal/integration/v1adapt/evidence_test.go
+internal/integration/v1adapt/state_test.go
+internal/integration/v1adapt/stock_test.go
+internal/integration/v1adapt/wire_test.go
 internal/server/v1attestcompose/BUILD.bazel
 internal/server/v1attestcompose/README.md
 internal/server/v1attestcompose/authority.go
