@@ -11,7 +11,7 @@ no retry.
 | Cell | File | Host | Routes | State |
 |---|---|---|---|---|
 | `AD1-policy-digest` | `ad1_policy_digest_test.go` | stock Profile I | `public-wire`, `readback`, `construction` | implemented |
-| `AD2-authority` | not yet | stock Profile I, then CP7 alone on the same store | | not implemented: `NOT_RUN` |
+| `AD2-authority` | `ad2_authority_test.go` | stock Profile I, then CP7 alone on the same store | `public-wire`, `readback`, `construction`, `go-api` | implemented |
 | `AD3-obligation` | not yet | V1 full host (`v1compose.New`) | | not implemented: `NOT_RUN` |
 | `AD4-no-tx-store-reads` | not yet | V1 full host with a strict store wrapper | | not implemented: `NOT_RUN` |
 
@@ -30,6 +30,28 @@ that names both digests:
 - the document with `human_approval.min` set to 2 (`e9f798ef...42b1`);
 - a compiled layer whose leaf was edited after sealing (the re-hash check);
 - a wrong pin.
+
+**AD2-authority.** The `Authority` adapter decides one attest check per row
+of the design table. It uses the host checker's typed chain, the host's own
+facts source, and a planning snapshot opened as the attest writer opens it.
+On Profile I (CP7 plus the explicit permits), each statement is allowed for
+the principal and issuer of its tuple. It is refused for the wrong issuer,
+for another principal's statement, and for the author. On CP7 alone (the
+same store and configuration without the V1 extension), every check is
+refused. `Visible` is the checker's own `bead.get` decision, so it is true
+for the approver (a user) and false for the CI service and the agent author.
+Every decision must have a valid, sorted fence. The fence holds the
+namespace's ACL and context read facts and the `plugins` and `ontology`
+sentinels. Every decision must carry the chain marker `authz/fixed`. The
+decisions write nothing.
+
+The decisions use the `go-api` route. There is no public attest decision
+method. A wrong-issuer check cannot be sent on the wire either, because there
+the issuer is the caller's own credential issuer. As a public-wire control,
+the CP7-alone host refuses the author's typed release create with
+`forbidden`. This shows that host has no permit rule set. The design also
+backs rows 1, 2, 7 and 8 with AD3's `gate.attest` wire steps. Those
+references are added with AD3; they are not part of AD2's pass condition.
 
 ## Hosts
 
@@ -92,7 +114,9 @@ Under `$TEST_UNDECLARED_OUTPUTS_DIR/v1-adapt/<engine>/`:
 - `wire.jsonl`: exact request and response bytes, redacted where needed,
   with the SHA-256 of the bearer token instead of the token;
 - `digests.jsonl`: driver-oracle and SQL-table digests before and after
-  every public step;
+  every public step and around the AD2 decisions;
 - `readback.jsonl`: labelled direct readback;
 - `construction.jsonl`: AD1's adapter constructions;
+- `decisions.jsonl`: AD2's decisions, each with its fence keys, chain and
+  elapsed time;
 - `redactions.jsonl`.

@@ -1,6 +1,7 @@
 internal/integration/v1adapt/BUILD.bazel
 internal/integration/v1adapt/README.md
 internal/integration/v1adapt/ad1_policy_digest_test.go
+internal/integration/v1adapt/ad2_authority_test.go
 internal/integration/v1adapt/engine_test.go
 internal/integration/v1adapt/evidence_test.go
 internal/integration/v1adapt/state_test.go
