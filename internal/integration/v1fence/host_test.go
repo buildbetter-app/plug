@@ -18,8 +18,10 @@ import (
 	"github.com/buildbetter-app/plugs/internal/core/service"
 	"github.com/buildbetter-app/plugs/internal/plugins/authnapikey"
 	"github.com/buildbetter-app/plugs/internal/plugins/authzfixed"
+	"github.com/buildbetter-app/plugs/internal/server/authn"
 	"github.com/buildbetter-app/plugs/internal/server/authzrpc"
 	"github.com/buildbetter-app/plugs/internal/server/owner"
+	"github.com/buildbetter-app/plugs/internal/server/transport/httpjson"
 	"github.com/buildbetter-app/plugs/internal/storage/conformance"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
 )
@@ -51,6 +53,8 @@ type interceptor struct {
 	admitted  func(context.Context, publication.FrameInfo)
 	dispatch  func(context.Context, []string)
 	admitted2 func(context.Context, []publication.Key, []string)
+	// resolving is the owner's TEST-ONLY Hooks.Resolving (controls_test.go).
+	resolving func(context.Context)
 }
 
 func (i *interceptor) onStaged(ctx context.Context, info publication.FrameInfo) {
@@ -109,6 +113,35 @@ type hostOptions struct {
 	owner        string
 	fence        publication.Config
 	floorTimeout time.Duration
+	// pgProxy (TEST-ONLY, PostgreSQL only) makes the host open its store
+	// through the fault proxy's loopback address instead of the engine's
+	// direct DSN. Only the host's store (h.raw, h.store and the lease) goes
+	// through it; the engine probe, engines() admin connection and direct
+	// readback handles keep the direct DSN. Create the proxy before the host
+	// so its cleanup runs after the host has closed its store.
+	pgProxy *pgProxy
+	// prepare is fixture setup that newHost runs on the raw store and lease
+	// after the stock ontology seed and before the owner is composed. It
+	// runs once per store (never on reopen or for a second owner).
+	prepare func(*host)
+	// tracer (TEST-ONLY, optional) receives every event the owner reports
+	// through its Config.Tracer (owner and fence events, not the store or
+	// floor client events) after the recorder has recorded it. It runs on
+	// the reporting goroutine, inside the fence where the fence reports a
+	// decision: a pause there holds that side of the fence.
+	tracer publication.Tracer
+	// provider, when set, builds the host's authentication provider around
+	// its API-key ring (F4 composes credential issuers for issuer stops).
+	provider func(*authnapikey.Provider) authn.Provider
+	// beforeDispatch (TEST-ONLY) is installed as the composition's httpjson
+	// BeforeDispatch seam (authzrpc.Config.HTTP.BeforeDispatch). The owner
+	// runs it before its own seam on every validated /rpc/v1 dispatch, with
+	// the request's stop keys, request and connection already bound. A
+	// pre-COMMIT callback it binds with driver.WithWorkflowScopeAuthority
+	// replaces the owner's CheckCommit binding for that request, so such a
+	// callback must call the owner's CheckCommit (owner.Owner.CheckCommit:
+	// the fence's check with the owner's typed refusals) itself.
+	beforeDispatch func(context.Context, []byte) context.Context
 }
 
 // host is one owner instance on one engine.
@@ -152,15 +185,22 @@ func newHost(t *testing.T, e engine, floor *registryProcess, recorder *publicati
 	h.open()
 	t.Cleanup(h.close)
 	h.seed()
+	if opts.prepare != nil {
+		opts.prepare(h)
+	}
 	h.bind()
 	return h
 }
 
 func (h *host) open() {
 	h.t.Helper()
-	raw, err := h.e.open(h.ctx)
+	open := h.e.open
+	if h.opts.pgProxy != nil {
+		open = h.opts.pgProxy.opener(h.t, h.e)
+	}
+	raw, err := open(h.ctx)
 	if err != nil {
-		h.t.Fatal(err)
+		h.t.Fatal(redactDSN(err.Error()))
 	}
 	h.raw = raw
 	h.store = newCountingStore(h.t, raw, h.recorder)
@@ -204,20 +244,25 @@ func (h *host) bind() {
 	fence := h.opts.fence
 	fence.Hooks.Staged = h.hooks.onStaged
 	fence.Hooks.Admitted = h.hooks.onAdmitted
+	var provider authn.Provider = h.keys
+	if h.opts.provider != nil {
+		provider = h.opts.provider(h.keys)
+	}
 	h.owner, err = owner.New(h.ctx, owner.Config{
 		Host: authzrpc.Config{
-			Store: h.store, Lease: h.lease, Provider: h.keys, Facts: h.facts,
+			Store: h.store, Lease: h.lease, Provider: provider, Facts: h.facts,
 			Namespace: h.base.Namespace, DefaultProject: project, Hierarchy: true,
 			Audit: service.NewTrackedOntologyAudit(service.StaticOntologySource(sourceRef)),
+			HTTP:  httpjson.Config{BeforeDispatch: h.opts.beforeDispatch},
 		},
 		Registry:     h.floor.client(h.t, h.recorder),
 		Verifier:     h.floor.verifier(),
 		Binding:      owner.Binding{Installation: installation, Owner: h.opts.owner},
 		Fence:        fence,
-		Tracer:       h.recorder,
+		Tracer:       h.ownerTracer(),
 		FloorTimeout: h.opts.floorTimeout,
-		Issuers:      map[string]ed25519.PublicKey{"v1fence-issuer": h.issuer.Public().(ed25519.PublicKey)},
-		Hooks:        owner.Hooks{AfterAdmission: h.hooks.onAdmission},
+		Issuers:      map[string]owner.IssuerConfig{"v1fence-issuer": {Key: h.issuer.Public().(ed25519.PublicKey), Namespace: []string{"v1fence-issuer"}}},
+		Hooks:        owner.Hooks{AfterAdmission: h.hooks.onAdmission, Resolving: h.hooks.onResolving},
 	})
 	if err != nil {
 		h.t.Fatal(err)
@@ -308,7 +353,7 @@ func (h *host) reopen() {
 func (h *host) secondOwner(id string) *host {
 	h.t.Helper()
 	b := &host{t: h.t, ctx: h.ctx, e: h.e, recorder: h.recorder, floor: h.floor, keys: h.keys, issuer: h.issuer,
-		opts:  hostOptions{owner: id, fence: h.opts.fence, floorTimeout: h.opts.floorTimeout},
+		opts:  hostOptions{owner: id, fence: h.opts.fence, floorTimeout: h.opts.floorTimeout, pgProxy: h.opts.pgProxy, provider: h.opts.provider},
 		hooks: &interceptor{}, probe: h.probe, raw: h.raw, store: h.store, lease: h.lease, base: h.base, seeded: true}
 	b.bind()
 	h.t.Cleanup(func() {
@@ -353,4 +398,13 @@ func (h *host) journalCheckpoint() (uint64, json.RawMessage) {
 		h.t.Fatal(err)
 	}
 	return cp.Generation, json.RawMessage(cp.Payload)
+}
+
+// ownerTracer is the owner's tracer: the recorder, then the optional
+// TEST-ONLY hostOptions.tracer.
+func (h *host) ownerTracer() publication.Tracer {
+	if h.opts.tracer == nil {
+		return h.recorder
+	}
+	return publication.Tee{h.recorder, h.opts.tracer}
 }

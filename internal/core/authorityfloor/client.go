@@ -194,7 +194,8 @@ func (c *Client) appendStop(ctx context.Context, request AppendRequest) (AppendR
 }
 
 // CloseTerm seals the open term and verifies the signed seal binds the
-// exact requested final sequence, chain, root and entry count.
+// exact requested final sequence, chain, root and entry count. The request
+// lists no entries, so it stays far below MaxRequestBytes at any floor size.
 func (c *Client) CloseTerm(ctx context.Context, request CloseRequest) (TermReceipt, error) {
 	started := time.Now()
 	receipt, err := c.closeTerm(ctx, request)
@@ -212,7 +213,7 @@ func (c *Client) closeTerm(ctx context.Context, request CloseRequest) (TermRecei
 	}
 	if receipt.Status != StatusClosed || receipt.Installation != request.Installation || receipt.Owner != request.Owner ||
 		receipt.Operation != request.OperationID || receipt.Term != request.Term || receipt.Sequence != request.Sequence ||
-		receipt.Chain != request.Chain || receipt.Root != request.Root || receipt.Entries != len(request.Entries) {
+		receipt.Chain != request.Chain || receipt.Root != request.Root || receipt.Entries != request.Entries {
 		return TermReceipt{}, mismatched("close receipt")
 	}
 	return receipt, nil

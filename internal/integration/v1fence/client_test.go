@@ -55,6 +55,9 @@ type wireCall struct {
 	Started    time.Time       `json:"started"`
 	Finished   time.Time       `json:"finished"`
 	Reply      rpcReply        `json:"-"`
+	// raw is the exact request bytes sent, kept for a classified resend
+	// (setupCall); it is never written to evidence (Request is redacted).
+	raw []byte
 }
 
 func digest(data []byte) string {
@@ -157,7 +160,7 @@ func (c *conn) postE(token, label, method, path string, body []byte) (wireCall, 
 	if token != "" {
 		req.Header.Set("Authorization", "Bearer "+token)
 	}
-	call := wireCall{Method: method, Credential: label, Request: redactSecrets(body), Started: time.Now().UTC()}
+	call := wireCall{Method: method, Credential: label, Request: redactSecrets(body), Started: time.Now().UTC(), raw: append([]byte(nil), body...)}
 	res, err := c.client.Do(req)
 	if err != nil {
 		return wireCall{}, err

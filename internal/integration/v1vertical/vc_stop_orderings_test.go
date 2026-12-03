@@ -306,11 +306,12 @@ func vcRunStopOrderingsProtected(t *testing.T, c *v1host.Cell, rec *v1host.Recor
 			// The request answered before its writer opened a transaction:
 			// only a transient unavailability is retried, under the same key
 			// and proof, after a zero-write check.
-			if !vcTransient(early) || attempt == 5 {
+			if !v1host.ClassifyTransient(early).Retryable || attempt == v1host.DefaultTransientAttempts {
 				t.Fatalf("%s: gate.attest answered HTTP %d %q before its write transaction opened; want it held at its write", step, early.HTTPStatus, early.ErrorCode)
 			}
 			v1host.RequireZeroWrite(t, step, beforeA, s.digest(t, step, "transient-after"))
-			s.c.Note("transient-unavailable", map[string]any{"step": step, "attempt": attempt, "code": early.ErrorCode, "httpStatus": early.HTTPStatus})
+			s.c.Note("held-request-transient-refusal", map[string]any{"step": step, "attempt": attempt, "code": early.ErrorCode, "httpStatus": early.HTTPStatus,
+				"elapsed": early.Elapsed.String(), "classification": "v1host.ClassifyTransient: retryable", "client": "the cell's own connection client (no host resend policy)"})
 			time.Sleep(time.Duration(attempt) * 50 * time.Millisecond)
 		}
 		statsA = fx.App().Fence().Stats()
@@ -483,11 +484,12 @@ func vcRunStopOrderingsProtected(t *testing.T, c *v1host.Cell, rec *v1host.Recor
 				pause.open()
 				early = vcStopAwaitExchange(t, done, step)
 			}
-			if !vcTransient(early) || attempt == 5 {
+			if !v1host.ClassifyTransient(early).Retryable || attempt == v1host.DefaultTransientAttempts {
 				t.Fatalf("%s: CI's gate.attest answered HTTP %d %q without a committed receipt", step, early.HTTPStatus, early.ErrorCode)
 			}
 			v1host.RequireZeroWrite(t, step, before, s.digest(t, step, "transient-after"))
-			s.c.Note("transient-unavailable", map[string]any{"step": step, "attempt": attempt, "code": early.ErrorCode, "httpStatus": early.HTTPStatus})
+			s.c.Note("held-request-transient-refusal", map[string]any{"step": step, "attempt": attempt, "code": early.ErrorCode, "httpStatus": early.HTTPStatus,
+				"elapsed": early.Elapsed.String(), "classification": "v1host.ClassifyTransient: retryable", "client": "the cell's own connection client (no host resend policy)"})
 			time.Sleep(time.Duration(attempt) * 50 * time.Millisecond)
 		}
 		req := infoB.Stream
@@ -686,23 +688,34 @@ func vcRunStopOrderingsProtected(t *testing.T, c *v1host.Cell, rec *v1host.Recor
 				label string
 				st    vcStopped
 				was   *vcStopConn
+				cred  *v1host.Credential
 				send  func(conn *vcStopConn, step string) v1host.Exchange
 			}{
-				{"fresh-reviewer", stA, connA, func(conn *vcStopConn, step string) v1host.Exchange {
+				{"fresh-reviewer", stA, connA, reviewer, func(conn *vcStopConn, step string) v1host.Exchange {
 					return conn.client.Resend(s.ctx, c, step, reviewer, xA)
 				}},
-				{"fresh-ci", stB, connB, func(conn *vcStopConn, step string) v1host.Exchange {
+				{"fresh-ci", stB, connB, ci, func(conn *vcStopConn, step string) v1host.Exchange {
 					return conn.client.Resend(s.ctx, c, step, ci, xB)
 				}},
-				{"fresh-reviewer2", stC, nil, func(conn *vcStopConn, step string) v1host.Exchange {
+				{"fresh-reviewer2", stC, nil, reviewer2, func(conn *vcStopConn, step string) v1host.Exchange {
 					return conn.client.Call(s.ctx, c, step, reviewer2, "event.subscribe", map[string]any{"filter": map[string]any{}}, v1host.Meta{})
 				}},
-				{"fresh-reviewer2-staged", stD, nil, func(conn *vcStopConn, step string) v1host.Exchange {
+				{"fresh-reviewer2-staged", stD, nil, reviewer2b, func(conn *vcStopConn, step string) v1host.Exchange {
 					return conn.client.Call(s.ctx, c, step, reviewer2b, "event.subscribe", map[string]any{"filter": map[string]any{}}, v1host.Meta{})
 				}},
 			} {
-				conn := vcStopNewConn(t, c, rec, fx.Host.URL(), r.label)
-				x := vcRetry(t, s, r.label, func(step string) v1host.Exchange { return r.send(conn, step) })
+				// Each attempt is the first request on a new connection. A
+				// transient time-limit refusal is resent, as its exact
+				// request bytes with the same credential, on another new
+				// connection (vcClassified).
+				var conn *vcStopConn
+				x := vcClassified(t, s, r.label, "a new connection per attempt", func(step string, prev *v1host.Exchange) v1host.Exchange {
+					conn = vcStopNewConn(t, c, rec, fx.Host.URL(), step)
+					if prev == nil {
+						return r.send(conn, step)
+					}
+					return conn.client.Resend(s.ctx, c, step, r.cred, *prev)
+				})
 				vcRefused(t, s, r.label, x, http.StatusUnauthorized, "unauthenticated", vcAnyDetail, vcAnyDetail)
 				trip := conn.last(t, r.label)
 				if trip.Reused || trip.Status != http.StatusUnauthorized || trip.Header.Get("WWW-Authenticate") != "Bearer" {
@@ -833,7 +846,14 @@ func vcRunStopOrderingsProtected(t *testing.T, c *v1host.Cell, rec *v1host.Recor
 				case 1:
 					send = func(step string) v1host.Exchange { return conn.client.Resend(s.ctx, c, step, ci, xB) }
 				}
-				vcRefused(t, s, label, vcRetry(t, s, label, send), http.StatusUnauthorized, "unauthenticated", vcAnyDetail, vcAnyDetail)
+				cred := st.cred
+				switch i {
+				case 0:
+					cred = reviewer
+				case 1:
+					cred = ci
+				}
+				vcRefused(t, s, label, vcSendClassified(t, s, label, conn.client, cred, send), http.StatusUnauthorized, "unauthenticated", vcAnyDetail, vcAnyDetail)
 			}
 		})
 		events := fx.trace.Since(mark)
@@ -890,7 +910,7 @@ func vcRunStopOrderingsProtected(t *testing.T, c *v1host.Cell, rec *v1host.Recor
 			t.Fatal("the reissued CI credential has the stopped key")
 		}
 		before = s.digest(t, "reopen-replay-ci-pass", "before")
-		replay := vcRetry(t, s, "reopen-replay-ci-pass", func(step string) v1host.Exchange { return s.resend(step, ci2, xB) })
+		replay := vcSend(t, s, "reopen-replay-ci-pass", func(step string) v1host.Exchange { return s.resend(step, ci2, xB) })
 		v1host.RequireReplay(t, "reopen-replay-ci-pass", xB, replay, before, s.digest(t, "reopen-replay-ci-pass", "after"))
 	})
 
@@ -1282,7 +1302,7 @@ func vcStopSelf(t *testing.T, s session, fx *vcFullHost, rec *v1host.Recorder, c
 	st := vcStopped{Label: label, Role: role, Key: key, IdempotencyKey: vcAttestKey(s, label), cred: cred, secret: secret}
 	term := fx.App().Fence().Status().Term
 	mark := fx.trace.Mark()
-	x := vcRetry(t, s, label, func(step string) v1host.Exchange {
+	x := vcSend(t, s, label, func(step string) v1host.Exchange {
 		return conn.client.Call(s.ctx, s.c, step, cred, owner.StopMethod, map[string]any{"statusSecret": secret}, v1host.Meta{IdempotencyKey: st.IdempotencyKey})
 	})
 	v1host.RequireOK(t, x)
@@ -1632,9 +1652,15 @@ func vcStopCreated(t *testing.T, label string, commit commitResult) string {
 func vcStopGatePending(t *testing.T, s session, label string, client *v1host.Client, cred *v1host.Credential, gate string) {
 	t.Helper()
 	s.zeroAround(t, label, func() {
-		x := vcRetry(t, s, label, func(step string) v1host.Exchange {
+		get := func(step string) v1host.Exchange {
 			return client.Call(s.ctx, s.c, step, cred, "bead.get", map[string]any{"id": map[string]any{"id": gate}}, s.project())
-		})
+		}
+		var x v1host.Exchange
+		if client == s.h.Client() {
+			x = vcSend(t, s, label, get) // the host client applies the v1host rules itself
+		} else {
+			x = vcSendClassified(t, s, label, client, cred, get)
+		}
 		v1host.RequireOK(t, x)
 		var got beadGetResult
 		decodeResult(t, x, &got)

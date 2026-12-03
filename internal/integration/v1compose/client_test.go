@@ -70,38 +70,152 @@ func (h *host) call(step, who, method string, params map[string]any) reply {
 	return h.callToken(step, who, id.token, method, params)
 }
 
-// callToken sends one JSON-RPC request with an explicit bearer. A retryable
-// authn_unavailable (HTTP 503) never reaches a handler; it is recorded,
-// required to change no durable state, and retried a bounded number of
-// times.
+// Retry bounds of callToken, per call and per kind of transient refusal.
+const (
+	// maxAdmissionRetries bounds the retries of a transport-admission
+	// authn_unavailable (before dispatch).
+	maxAdmissionRetries = 3
+	// maxAuthorizationRetries bounds the retries of a full-host
+	// authz_unavailable.
+	maxAuthorizationRetries = 5
+)
+
+// callToken sends one JSON-RPC request with an explicit bearer and handles
+// two kinds of transient refusal that a loaded host produces. Every retry
+// and every handed-back transient is written to the readback, counted in the
+// cell's summary.json (evidence.transient) and logged with t.Logf, so a pass
+// that needed a retry never looks like a clean one in the test log.
 //
-// On the full-host cells a retryable authz_unavailable (HTTP 200) is handled
-// the same way. The authorization chain runs every evaluation under its
-// budget (internal/core/authz Chain.budget: 50 ms by default, 100 ms
-// ceiling), and a loaded host can exceed it (diagnostic: "authz_unavailable:
-// context deadline exceeded"). The refusal is recorded, must change nothing
-// durable, and is retried with backoff up to five times. Every other outcome
-// is returned unchanged for exact assertion.
+// A retryable authn_unavailable (HTTP 503) is classified from the fence
+// trace, never assumed:
+//   - before dispatch: the attempt's request traced no owner dispatch and no
+//     release refusal for this bearer's stop key. It is the transport's own
+//     admission, which never reaches a handler: it must change nothing
+//     durable, is counted (admissionRetries, which C6 relies on) and is sent
+//     again, at most maxAdmissionRetries times per call;
+//   - after dispatch: the owner's re-admission of the bearer before release
+//     (owner.releaseFrame) found the provider unavailable after the handler
+//     ran. It is returned to the caller unchanged and never retried, so a
+//     cell sees the changed scenario (a one-shot fault already consumed, or
+//     a commit that may have published) instead of a silent second attempt.
+//     A changed digest is logged as what it is: a retryable refusal after a
+//     publication, which Storage K2 does not allow (fence defect P-1, see
+//     fence_defect_p1_test.go).
+//
+// On the full-host cells a retryable authz_unavailable (HTTP 200) is retried
+// as well. The authorization chain runs every evaluation under its budget
+// (internal/core/authz Chain.budget: 50 ms by default, 100 ms ceiling), and a
+// loaded host can exceed it (diagnostic: "authz_unavailable: context deadline
+// exceeded"); the refusal comes from the authorizer before any handler. It
+// must change nothing durable and is retried with backoff, at most
+// maxAuthorizationRetries times per call. Each kind has its own bound: two
+// authorization retries no longer use up the admission retries (the cause of
+// fenceadapt-cells-09's FH1/postgres RED at q5-claim). Every other outcome is
+// returned unchanged for exact assertion.
 func (h *host) callToken(step, who, token, method string, params map[string]any) reply {
 	h.t.Helper()
+	admission, authorization := 0, 0
 	for attempt := 1; ; attempt++ {
 		before := h.digest()
+		mark := h.record.Mark()
 		r := h.callOnce(step, who, token, method, params, before)
 		switch {
 		case r.Error == nil || !r.Error.Data.Retryable:
 			return r
-		case r.Status == http.StatusServiceUnavailable && r.Error.Data.Code == "authn_unavailable" && attempt < 4:
+		case r.Status == http.StatusServiceUnavailable && r.Error.Data.Code == "authn_unavailable":
+			if traced := h.attemptEvents(mark, token, method); len(traced) != 0 {
+				changed := h.digest() != before
+				detail := map[string]any{"attempt": attempt, "method": method, "events": traced, "durableStateChanged": changed}
+				h.ev.readback(step, "authn_unavailable after dispatch (the owner's re-admission of the bearer before release); returned to the caller, not retried", detail)
+				h.ev.transient("authn-after-dispatch", step, detail)
+				note := ""
+				if changed {
+					note = "; durable state changed: a retryable refusal after a publication (fence defect P-1)"
+				}
+				h.t.Logf("%s: attempt %d: HTTP 503 authn_unavailable after dispatch (owner release re-admission, %d traced events); returned to the cell, not retried%s", step, attempt, len(traced), note)
+				return r
+			}
+			if admission == maxAdmissionRetries {
+				h.t.Logf("%s: attempt %d: HTTP 503 authn_unavailable before dispatch; the %d admission retries are used up", step, attempt, maxAdmissionRetries)
+				return r
+			}
 			h.conserve(step+"/transient-admission", before)
-			h.ev.readback(step, "transient admission unavailable (retryable 503, no handler reached); retried", map[string]any{"attempt": attempt})
+			admission++
+			h.admissionRetries++
+			detail := map[string]any{"attempt": attempt, "method": method}
+			h.ev.readback(step, "transient admission unavailable before dispatch (retryable 503; no owner dispatch or release refusal traced for the attempt; nothing durable changed); retried", detail)
+			h.ev.transient("authn-before-dispatch", step, detail)
+			h.t.Logf("%s: attempt %d: HTTP 503 authn_unavailable before dispatch (transport admission); nothing durable changed; retry %d of %d", step, attempt, admission, maxAdmissionRetries)
 			time.Sleep(25 * time.Millisecond)
-		case h.opts.profile != "" && r.Status == http.StatusOK && r.Error.Data.Code == "authz_unavailable" && attempt < 6:
+		case h.opts.profile != "" && r.Status == http.StatusOK && r.Error.Data.Code == "authz_unavailable":
+			if authorization == maxAuthorizationRetries {
+				h.t.Logf("%s: attempt %d: authz_unavailable; the %d authorization retries are used up", step, attempt, maxAuthorizationRetries)
+				return r
+			}
 			h.conserve(step+"/transient-authorization", before)
-			h.ev.readback(step, "transient authorization unavailable (retryable; the authorization budget elapsed on a loaded host); retried", map[string]any{"attempt": attempt, "method": method})
-			time.Sleep(time.Duration(attempt) * 50 * time.Millisecond)
+			authorization++
+			detail := map[string]any{"attempt": attempt, "method": method}
+			h.ev.readback(step, "transient authorization unavailable (retryable; the authorization budget elapsed on a loaded host); retried", detail)
+			h.ev.transient("authz", step, detail)
+			h.t.Logf("%s: attempt %d: authz_unavailable (authorization budget); nothing durable changed; retry %d of %d", step, attempt, authorization, maxAuthorizationRetries)
+			time.Sleep(time.Duration(authorization) * 50 * time.Millisecond)
 		default:
 			return r
 		}
 	}
+}
+
+// attemptEvents returns the owner events, recorded after mark, that show a
+// request for method with token's stop key reached dispatch: its rpc
+// dispatch event and the release refusal (credential_refused) of that same
+// request stream, if any. Empty means the attempt never reached dispatch.
+// The owner records both events before it writes the response, so they are
+// complete when the reply arrives.
+func (h *host) attemptEvents(mark uint64, token, method string) []publication.Event {
+	h.t.Helper()
+	if token == "" {
+		return nil
+	}
+	key := publication.CredentialKey(token)
+	dispatched := map[string]bool{}
+	var out []publication.Event
+	for _, event := range h.record.Since(mark) {
+		if event.Source != owner.SourceOwner || event.Route != owner.RouteRPC || !onlyKey(event.Keys, key) {
+			continue
+		}
+		switch {
+		case event.Kind == owner.EventDispatch && event.Method == method:
+			dispatched[event.Stream] = true
+			out = append(out, event)
+		case event.Kind == owner.EventCredentialRefused && dispatched[event.Stream]:
+			out = append(out, event)
+		}
+	}
+	return out
+}
+
+// controlID returns the raw JSON-RPC id of an owner control response (a
+// typed refusal the owner wrote instead of a dispatch result). It is recorded
+// in the evidence, not pinned to one value: the owner answers id null today
+// even after dispatch, when the request's id is known, which JSON-RPC 2.0
+// does not allow (noted by the fence review's round-2 f6 lens). The id must be
+// either null or exactly the request's own id; anything else is refused.
+func (h *host) controlID(step string, r reply) string {
+	h.t.Helper()
+	var request, response struct {
+		ID json.RawMessage `json:"id"`
+	}
+	if err := json.Unmarshal(r.Request, &request); err != nil || len(request.ID) == 0 {
+		h.t.Fatalf("%s: request id: %v (%s)", step, err, r.Request)
+	}
+	if err := json.Unmarshal(r.Response, &response); err != nil {
+		h.t.Fatalf("%s: response envelope: %v (%s)", step, err, r.Response)
+	}
+	id := string(bytes.TrimSpace(response.ID))
+	if id != "null" && id != string(bytes.TrimSpace(request.ID)) {
+		h.t.Fatalf("%s: control response id %q is neither null nor the request's id %s: %s", step, id, request.ID, r.Response)
+	}
+	return id
 }
 
 // callOnce sends one JSON-RPC request. The bearer is sent only in the

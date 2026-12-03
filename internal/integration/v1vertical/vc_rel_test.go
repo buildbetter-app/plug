@@ -200,7 +200,7 @@ func vcRunRelQ4Q5Q6(t *testing.T, c *v1host.Cell, rec *v1host.Recorder, e v1host
 			mark := fx.trace.Mark()
 			var count v1host.ReadyCount
 			var qerr error
-			x := vcRetry(t, s, "q6-count", func(step string) v1host.Exchange {
+			x := vcSend(t, s, "q6-count", func(step string) v1host.Exchange {
 				var x v1host.Exchange
 				count, x, qerr = v1host.Q6Count(s.ctx, s.h.Client(), s.c, step, reviewer, s.project())
 				return x
@@ -232,7 +232,7 @@ func vcRunRelQ4Q5Q6(t *testing.T, c *v1host.Cell, rec *v1host.Recorder, e v1host
 			mark := fx.trace.Mark()
 			var summary v1host.ViewSummary
 			var qerr error
-			x := vcRetry(t, s, "q6-view", func(step string) v1host.Exchange {
+			x := vcSend(t, s, "q6-view", func(step string) v1host.Exchange {
 				var x v1host.Exchange
 				summary, x, qerr = v1host.Q6ViewSummary(s.ctx, s.h.Client(), s.c, step, reviewer, s.project(), v1host.ViewFilter{Types: []string{"issue", "brief"}})
 				return x
@@ -303,7 +303,7 @@ func vcRunRelQ4Q5Q6(t *testing.T, c *v1host.Cell, rec *v1host.Recorder, e v1host
 			original v1host.Exchange
 		}{{"replay-claim", claimX}, {"replay-null", nullX}} {
 			before := s.digest(t, r.label, "before")
-			x := vcRetry(t, s, r.label, func(step string) v1host.Exchange { return s.resend(step, agent, r.original) })
+			x := vcSend(t, s, r.label, func(step string) v1host.Exchange { return s.resend(step, agent, r.original) })
 			v1host.RequireReplay(t, r.label, r.original, x, before, s.digest(t, r.label, "after"))
 		}
 		replayW = vcRelAttestReplay(t, fx, s, rec, c, attestX)
@@ -346,11 +346,11 @@ func vcRunRelQ4Q5Q6(t *testing.T, c *v1host.Cell, rec *v1host.Recorder, e v1host
 
 // vcMethods sends rpc.methods with role's credential as a zero write
 // (session.methods, with a transient unavailability retried through
-// vcRetry) and returns the listed methods.
+// the host client's classified resend) and returns the listed methods.
 func vcMethods(t *testing.T, s session, label, role string) []string {
 	t.Helper()
 	before := s.digest(t, label, "before")
-	x := vcRetry(t, s, label, func(step string) v1host.Exchange {
+	x := vcSend(t, s, label, func(step string) v1host.Exchange {
 		return s.call(step, s.h.Credential(role), "rpc.methods", map[string]any{}, v1host.Meta{})
 	})
 	v1host.RequireZeroWrite(t, label, before, s.digest(t, label, "after"))
@@ -373,7 +373,7 @@ func vcWrite(t *testing.T, s session, label string, cred *v1host.Credential, met
 	t.Helper()
 	before := s.digest(t, label, "before")
 	meta := s.keyed(label)
-	x := vcRetry(t, s, label, func(step string) v1host.Exchange { return s.call(step, cred, method, params, meta) })
+	x := vcSend(t, s, label, func(step string) v1host.Exchange { return s.call(step, cred, method, params, meta) })
 	v1host.RequireOK(t, x)
 	after := s.digest(t, label, "after")
 	v1host.RequireWrite(t, label, before, after, want)
@@ -390,7 +390,7 @@ func vcQ4Page(t *testing.T, s session, label string, cred *v1host.Credential, li
 	t.Helper()
 	var page v1host.ReadyPage
 	var qerr error
-	x := vcRetry(t, s, label, func(step string) v1host.Exchange {
+	x := vcSend(t, s, label, func(step string) v1host.Exchange {
 		var x v1host.Exchange
 		page, x, qerr = v1host.Q4Page(s.ctx, s.h.Client(), s.c, step, cred, s.project(), limit, cursor)
 		return x
@@ -406,7 +406,7 @@ func vcQ4Page(t *testing.T, s session, label string, cred *v1host.Credential, li
 // A refusal is returned for exact assertion.
 func vcClaim(t *testing.T, s session, label string, cred *v1host.Credential, resource string, claim *v1host.Claim) v1host.Exchange {
 	t.Helper()
-	return vcRetry(t, s, label, func(step string) v1host.Exchange {
+	return vcSend(t, s, label, func(step string) v1host.Exchange {
 		got, x, err := v1host.Q5ClaimNext(s.ctx, s.h.Client(), s.c, step, cred, s.project(), []string{resource})
 		if err == nil {
 			*claim = got

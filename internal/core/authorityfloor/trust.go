@@ -95,14 +95,8 @@ func (v Verifier) State(state State, lineage string) error {
 	if state.Current.Installation != state.Installation {
 		return ErrSignature
 	}
-	previous := Genesis(state.Installation, lineage)
-	for _, entry := range state.Entries {
-		if entry.Previous != previous || ChainDigest(state.Installation, entry) != entry.Chain {
-			return ErrSignature
-		}
-		previous = entry.Chain
-	}
-	if state.Current.Chain != previous || state.Current.Root != FloorRoot(state.Installation, state.Entries) || state.Current.Entries != len(state.Entries) {
+	chain, ok := JournalChain(state.Installation, lineage, state.Entries)
+	if !ok || state.Current.Chain != chain || state.Current.Root != FloorRoot(state.Installation, state.Entries) || state.Current.Entries != len(state.Entries) {
 		return ErrSignature
 	}
 	return nil

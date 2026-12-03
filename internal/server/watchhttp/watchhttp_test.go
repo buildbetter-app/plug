@@ -384,3 +384,50 @@ func TestWatchSubscribeUsesAdmittedScopeWithoutRawSelector(t *testing.T) {
 		t.Fatalf("scoped subscription = %+v", response)
 	}
 }
+
+// TestOpenOnAnEndedSessionLifetimeIsTyped: an open whose trusted session
+// lifetime has already ended answers through the dispatcher with the
+// lifetime's typed cause, or with a retryable busy for an untyped cause or a
+// plain cancellation, never with the untyped internal_error of the bare
+// context error.
+func TestOpenOnAnEndedSessionLifetimeIsTyped(t *testing.T) {
+	f := newTransportFixture(t)
+	for _, tc := range []struct {
+		name      string
+		cause     error
+		code      string
+		retryable bool
+	}{
+		{name: "typed cause", cause: fmt.Errorf("session ended: %w", &model.Error{Message: "credential expired", Data: model.ErrorData{Code: "token_expired"}}), code: "token_expired"},
+		{name: "untyped cause", cause: errors.New("session ended"), code: "busy", retryable: true},
+		{name: "plain cancellation", code: "busy", retryable: true},
+	} {
+		lifetime, end := context.WithCancelCause(f.ctx)
+		end(tc.cause)
+		ctx := rpc.WithPrincipal(WithSession(context.Background(), "ended-session", lifetime), f.principal)
+		for _, request := range []string{
+			`{"jsonrpc":"2.0","id":1,"method":"event.subscribe","params":{"filter":{},"_meta":{"project":"local"}}}`,
+			`{"jsonrpc":"2.0","id":2,"method":"bead.watch","params":{"id":{"id":"http-bead"},"_meta":{"project":"local"}}}`,
+		} {
+			response := f.server.Dispatch(ctx, []byte(request))
+			var envelope struct {
+				Result json.RawMessage `json:"result"`
+				Error  *struct {
+					Data struct {
+						Code      string `json:"code"`
+						Retryable bool   `json:"retryable"`
+					} `json:"data"`
+				} `json:"error"`
+			}
+			if err := json.Unmarshal(response, &envelope); err != nil {
+				t.Fatalf("%s: response=%s err=%v", tc.name, response, err)
+			}
+			if envelope.Error == nil || len(envelope.Result) != 0 || envelope.Error.Data.Code != tc.code || envelope.Error.Data.Retryable != tc.retryable {
+				t.Fatalf("%s: open on an ended session lifetime answered %s; want %s (retryable %v)", tc.name, response, tc.code, tc.retryable)
+			}
+		}
+		if count := f.manager.WatchCount("ended-session"); count != 0 {
+			t.Fatalf("%s: %d watches opened on an ended session lifetime", tc.name, count)
+		}
+	}
+}
