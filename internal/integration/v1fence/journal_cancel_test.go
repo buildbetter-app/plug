@@ -156,9 +156,27 @@ func latchEvents(recorder *publication.Recorder, mark uint64) []publication.Even
 	return out
 }
 
-func stopCommitted(mark uint64) func(publication.Event) bool {
-	return func(event publication.Event) bool {
-		return event.Seq > mark && event.Source == publication.SourceFence && event.Kind == publication.EventCommitted && event.Method == owner.StopMethod
+// stopOutcome waits for the end of the stop's journal publication after
+// mark (its fence commit ticket ends committed, aborted or indeterminate,
+// or the fence refuses it) and returns that event and every event so far.
+func stopOutcome(t *testing.T, recorder *publication.Recorder, mark uint64) (publication.Event, []publication.Event) {
+	t.Helper()
+	deadline := time.Now().Add(30 * time.Second)
+	for {
+		events := recorder.Events()
+		for _, event := range events {
+			if event.Seq <= mark || event.Source != publication.SourceFence || event.Method != owner.StopMethod {
+				continue
+			}
+			switch event.Kind {
+			case publication.EventCommitted, publication.EventAborted, publication.EventIndeterminate, publication.EventCommitRefused:
+				return event, events
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the stop's journal publication did not end")
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
 }
 
@@ -235,7 +253,10 @@ func TestJournalCancel(t *testing.T) {
 		if err != nil && errors.As(err, &netErr) && netErr.Timeout() {
 			t.Fatal("the server kept the gone client's connection open")
 		}
-		events := waitTrace(t, recorder, stopCommitted(mark))
+		outcome, events := stopOutcome(t, recorder, mark)
+		if outcome.Kind != publication.EventCommitted {
+			t.Fatalf("the stop's journal publication ended %s (%s) after its caller left; want committed", outcome.Kind, outcome.Error)
+		}
 
 		// No latch and no unknown outcome.
 		if status := h.owner.Fence().Status(); status.Latched {
