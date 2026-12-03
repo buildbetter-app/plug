@@ -54,6 +54,12 @@ const (
 	f6LatchedHint = "owner admission is latched pending reconciliation"
 	// f6TooLargeHint is the hint of the owner's typed too-large refusal.
 	f6TooLargeHint = "the result exceeds the ordinary release frame size"
+	// f6MaxAttempts bounds the authz_unavailable retries of one call.
+	f6MaxAttempts = 8
+	// f6RetryNote states the cell's only retry rule in the evidence.
+	f6RetryNote = "a call answered with the retryable authz_unavailable (-32005) is repeated with the identical request (a write keeps its idempotency key), at most 8 times; " +
+		"the fixed authorization chain answers it when its 50 ms budget (internal/core/authz/chain.go) runs out on a loaded host. " +
+		"Every retry is listed in authz-retries.json, and every attempt of a measured read keeps its own validated release window. No typed refusal under test is retried."
 )
 
 // f6Outcome is one admission outcome definition stated in the evidence.
@@ -167,6 +173,7 @@ type f6Cell struct {
 	paused     map[string]any
 	indeterm   map[string]any
 	windows    []egressRecord
+	retries    []f6AuthzRetry
 }
 
 func newF6Cell(t *testing.T, e engine) *f6Cell {
@@ -203,6 +210,7 @@ func newF6Cell(t *testing.T, e engine) *f6Cell {
 	c.ev.attachValue("paused-preparation", func() any { return c.paused })
 	c.ev.attachValue("indeterminate", func() any { return c.indeterm })
 	c.ev.attachValue("egress-locks", func() any { return c.windows })
+	c.ev.attachValue("authz-retries", func() any { return map[string]any{"rule": f6RetryNote, "retries": c.retries} })
 	cfg := c.h.owner.Fence().Config()
 	c.ev.write("outcomes", map[string]any{
 		"definitions": f6Outcomes,
@@ -213,6 +221,7 @@ func newF6Cell(t *testing.T, e engine) *f6Cell {
 			"maxSlots": cfg.MaxSlots, "maxFrameBytes": cfg.MaxFrameBytes, "maxPayloadBytes": cfg.MaxPayloadBytes, "maxPerConnection": cfg.MaxPerConnection,
 			"floorTimeout": f6FloorTimeout.String(), "slack": f6Slack.String(), "localDenyBudget": f6LocalDenyBudget.String(),
 		},
+		"retries":            f6RetryNote,
 		"instrumentControls": "the positive and negative controls of the lock probe, the transaction-ID boundary, the begin events, the pgProxy faults and the simulated commit are TestInstrumentControls (cell F6-instrument-controls)",
 	})
 	c.ev.note("instrument controls: TestInstrumentControls (F6-instrument-controls)")
@@ -390,20 +399,18 @@ type commitPlan struct {
 
 func (p *commitPlan) open() { p.once.Do(func() { close(p.release) }) }
 
-// wait returns the paused callback, or fails as soon as the writer answers
-// without pausing.
-func (p *commitPlan) wait(t *testing.T, what string, writer <-chan asyncCall) commitCall {
+// waitOrAnswer returns the paused callback, or the writer's answer as soon
+// as it answers without pausing.
+func (p *commitPlan) waitOrAnswer(t *testing.T, what string, writer <-chan asyncCall) (commitCall, *asyncCall) {
 	t.Helper()
 	select {
 	case call := <-p.reached:
-		return call
+		return call, nil
 	case got := <-writer:
-		_, calls := p.record()
-		t.Fatalf("%s: the writer answered without pausing (callbacks %+v): %s %v", what, calls, describe(got.call), got.err)
-		return commitCall{}
+		return commitCall{}, &got
 	case <-time.After(20 * time.Second):
 		t.Fatalf("%s: the writer's pre-COMMIT callback was not paused", what)
-		return commitCall{}
+		return commitCall{}, nil
 	}
 }
 
@@ -672,6 +679,7 @@ func sqliteWriterHeld(t *testing.T, path string) (bool, string) {
 // staged point and read after write_end.
 type egressRecord struct {
 	Case             string                `json:"case"`
+	Attempt          int                   `json:"attempt"`
 	Route            string                `json:"route"`
 	Frame            publication.FrameInfo `json:"frame"`
 	Status           int                   `json:"status"`
@@ -698,11 +706,12 @@ type egressRecord struct {
 // egressWindow marks the TEST-ONLY instruments at the staged point of the
 // first frame that matches.
 type egressWindow struct {
-	c     *f6Cell
-	name  string
-	match func(publication.FrameInfo) bool
-	start string
-	end   string
+	c       *f6Cell
+	name    string
+	attempt int
+	match   func(publication.FrameInfo) bool
+	start   string
+	end     string
 
 	mu     sync.Mutex
 	fired  bool
@@ -718,7 +727,7 @@ func (c *f6Cell) marker(name string) string {
 }
 
 func (c *f6Cell) window(name string, match func(publication.FrameInfo) bool) *egressWindow {
-	return &egressWindow{c: c, name: name, match: match, start: c.marker(name + "-staged"), end: c.marker(name + "-end")}
+	return &egressWindow{c: c, name: name, attempt: 1, match: match, start: c.marker(name + "-staged"), end: c.marker(name + "-end")}
 }
 
 func (w *egressWindow) hook(_ context.Context, info publication.FrameInfo) {
@@ -760,7 +769,7 @@ func (w *egressWindow) finish(socketDigest, connection string, status int) egres
 		t.Fatalf("%s: TEST-ONLY egress instrument at the staged point: %v", w.name, err)
 	}
 	events := waitTrace(t, w.c.recorder, writeEnd(info))
-	rec := egressRecord{Case: w.name, Route: info.Route, Frame: info, Status: status, SocketSHA256: socketDigest, ClientConnection: connection, EngineAtStaged: before}
+	rec := egressRecord{Case: w.name, Attempt: w.attempt, Route: info.Route, Frame: info, Status: status, SocketSHA256: socketDigest, ClientConnection: connection, EngineAtStaged: before}
 	switch w.c.e.name {
 	case "sqlite":
 		w.c.locks.mark(w.end)
@@ -819,13 +828,121 @@ func (w *egressWindow) finish(socketDigest, connection string, status int) egres
 }
 
 // measureRPC releases one /rpc/v1 response for key with its egress window.
+// An authz_unavailable answer is itself a released frame: its window is
+// validated and kept, and the call is repeated with a fresh window.
 func (c *f6Cell) measureRPC(name string, key publication.Key, do func() wireCall) (egressRecord, wireCall) {
 	c.t.Helper()
-	w := c.window(name, func(info publication.FrameInfo) bool { return info.Route == owner.RouteRPC && hasKey(info.Keys, key) })
-	c.h.hooks.set(w.hook, nil, nil)
-	call := do()
-	c.h.hooks.clear()
-	return w.finish(call.BodySHA256, call.Connection, call.Status), call
+	for attempt := 1; ; attempt++ {
+		w := c.window(name, func(info publication.FrameInfo) bool { return info.Route == owner.RouteRPC && hasKey(info.Keys, key) })
+		w.attempt = attempt
+		c.h.hooks.set(w.hook, nil, nil)
+		call := do()
+		c.h.hooks.clear()
+		rec := w.finish(call.BodySHA256, call.Connection, call.Status)
+		if !authzUnavailable(call) || attempt == f6MaxAttempts {
+			return rec, call
+		}
+		c.noteRetry(name, attempt, call)
+	}
+}
+
+// f6AuthzRetry is one retried answer (see f6RetryNote).
+type f6AuthzRetry struct {
+	Call    string    `json:"call"`
+	Attempt int       `json:"attempt"`
+	Answer  string    `json:"answer"`
+	At      time.Time `json:"at"`
+}
+
+// authzUnavailable reports the retryable authz_unavailable answer of the
+// fixed authorization chain (see f6RetryNote).
+func authzUnavailable(call wireCall) bool {
+	return call.Status == http.StatusOK && call.Reply.Error != nil && call.Reply.code() == "authz_unavailable" && call.Reply.Error.Data.Retryable
+}
+
+func (c *f6Cell) noteRetry(label string, attempt int, call wireCall) {
+	c.retries = append(c.retries, f6AuthzRetry{Call: label, Attempt: attempt, Answer: call.Body, At: time.Now().UTC()})
+}
+
+// retry repeats do while it answers authzUnavailable, at most f6MaxAttempts
+// times, and returns the last answer and the number of attempts.
+func (c *f6Cell) retry(label string, do func() wireCall) (wireCall, int) {
+	for attempt := 1; ; attempt++ {
+		call := do()
+		if !authzUnavailable(call) || attempt == f6MaxAttempts {
+			return call, attempt
+		}
+		c.noteRetry(label, attempt, call)
+		time.Sleep(time.Duration(attempt) * 20 * time.Millisecond)
+	}
+}
+
+// create makes one bead as the creator: createBead (stop_test.go) with
+// authz_unavailable retries under the same idempotency key.
+func (c *f6Cell) create(conn *conn, label, title string) wireCall {
+	c.t.Helper()
+	c.h.renew()
+	call, _ := c.retry("bead.create "+label, func() wireCall {
+		return conn.call(c.creator, "creator", "bead.create", map[string]any{"type": "issue", "fields": map[string]any{"title": title}},
+			map[string]any{"project": project, "idempotencyKey": idem("creator:" + title), "return": "full"})
+	})
+	if call.Status != http.StatusOK || call.Reply.Error != nil {
+		c.t.Fatalf("create %s: %s", label, describe(call))
+	}
+	return call
+}
+
+// subscribe opens an event.subscribe watch for token: subscribeFrom
+// (stop_test.go) with authz_unavailable retries.
+func (c *f6Cell) subscribe(conn *conn, token, label, from string) subscription {
+	c.t.Helper()
+	c.h.renew()
+	params := map[string]any{"filter": map[string]any{}}
+	if from != "" {
+		params["from"] = from
+	}
+	call, _ := c.retry("event.subscribe "+label, func() wireCall { return conn.call(token, label, "event.subscribe", params, nil) })
+	return decodeResult[subscription](c.t, call)
+}
+
+// openWatch is openWatch (stop_test.go) with the subscriptions made through
+// subscribe: a terminal watch.reset is answered by resubscribing from its
+// snapshot cursor, and the stream is returned after its first non-reset
+// frame.
+func (c *f6Cell) openWatch(conn *conn, token, label string) (subscription, *watchStream) {
+	t := c.t
+	t.Helper()
+	from := ""
+	for attempt := 0; attempt < 4; attempt++ {
+		sub := c.subscribe(conn, token, label, from)
+		stream := conn.stream(token, sub.ID)
+		if stream.Status != http.StatusOK {
+			t.Fatalf("watch stream for %s: HTTP %d", label, stream.Status)
+		}
+		first, ok := stream.next(10 * time.Second)
+		if !ok || first.Err != nil {
+			t.Fatalf("watch snapshot for %s: ok=%v %+v", label, ok, first)
+		}
+		var reset watchReset
+		if err := json.Unmarshal(first.Bytes, &reset); err != nil {
+			t.Fatalf("watch snapshot for %s: %v", label, err)
+		}
+		cursor := ""
+		for _, event := range reset.Events {
+			if event.Type == "watch.reset" {
+				cursor = event.Details.SnapshotCursor
+			}
+		}
+		if cursor == "" {
+			return sub, stream
+		}
+		if next, ok := stream.next(10 * time.Second); !ok || next.Err == nil {
+			t.Fatalf("watch for %s continued after a terminal reset: ok=%v %+v", label, ok, next)
+		}
+		from = cursor
+	}
+	t.Fatalf("watch for %s kept resetting", label)
+	return subscription{}, nil
 }
 
 // ---- Trace helpers ----
@@ -1024,8 +1141,8 @@ func (c *f6Cell) offeredAccepted() {
 	t, h := c.t, c.h
 	t.Helper()
 	conn := h.conn(c.calls)
-	createBead(t, h, conn, c.creator, "creator", "f6 seed one")
-	createBead(t, h, conn, c.creator, "creator", "f6 seed two")
+	c.create(conn, "seed one", "f6 seed one")
+	c.create(conn, "seed two", "f6 seed two")
 
 	// A read page.
 	h.renew()
@@ -1042,12 +1159,12 @@ func (c *f6Cell) offeredAccepted() {
 	// A watch frame.
 	h.renew()
 	wc := h.conn(c.calls)
-	sub, stream, _ := openWatch(t, h, wc, c.reader, "reader")
+	sub, stream := c.openWatch(wc, c.reader, "reader")
 	w := c.window("A-watch-frame", func(info publication.FrameInfo) bool {
 		return info.Route == owner.RouteWatch && hasKey(info.Keys, c.readerKey)
 	})
 	h.hooks.set(w.hook, nil, nil)
-	createBead(t, h, conn, c.creator, "creator", "f6 watched")
+	c.create(conn, "watched", "f6 watched")
 	frame, ok := stream.next(10 * time.Second)
 	h.hooks.clear()
 	if !ok || frame.Err != nil || frame.Partial {
@@ -1366,12 +1483,12 @@ func (c *f6Cell) cancelledWatch(base string, counter *byteCounter) map[string]an
 	token := h.issue(f6User("cancel-watch"))
 	key := publication.CredentialKey(token)
 	wc := newConn(t, base, c.calls)
-	sub, stream, _ := openWatch(t, h, wc, token, "f6-cancel-watch")
+	sub, stream := c.openWatch(wc, token, "f6-cancel-watch")
 	pause := newFramePause(t, func(info publication.FrameInfo) bool { return info.Route == owner.RouteWatch && hasKey(info.Keys, key) })
 	h.hooks.set(pause.hook, nil, nil)
 	defer h.hooks.clear()
 	mark := c.recorder.Mark()
-	createBead(t, h, h.conn(c.calls), c.creator, "creator", "f6 cancelled watch")
+	c.create(h.conn(c.calls), "cancelled watch", "f6 cancelled watch")
 	paused := pause.wait(t, name)
 	if paused.info.Stream != sub.ID {
 		t.Fatalf("%s: the paused frame belongs to stream %s, want %s", name, paused.info.Stream, sub.ID)
@@ -1420,7 +1537,7 @@ func (c *f6Cell) deadlines() {
 		if i%10 == 0 {
 			h.renew()
 		}
-		call := conn.call(token, "f6-k2", "bead.ready", params, meta)
+		call, _ := c.retry("E accepted read", func() wireCall { return conn.call(token, "f6-k2", "bead.ready", params, meta) })
 		if call.Status != http.StatusOK || call.Reply.Error != nil {
 			t.Fatalf("E: accepted read %d: %s", i, describe(call))
 		}
@@ -1445,9 +1562,11 @@ func (c *f6Cell) deadlines() {
 				}
 			}
 		}
-		if ended == f6AdmissionSamples || time.Now().After(deadline) {
-			if len(streams) != f6AdmissionSamples || ended != f6AdmissionSamples {
-				t.Fatalf("E: %d admitted and %d written frames, want %d accepted reads", len(streams), ended, f6AdmissionSamples)
+		// Every frame of the credential counts, including the released
+		// answers of retried reads: each was admitted and written.
+		if (len(streams) >= f6AdmissionSamples && ended == len(streams)) || time.Now().After(deadline) {
+			if len(streams) < f6AdmissionSamples || ended != len(streams) {
+				t.Fatalf("E: %d admitted and %d written frames, want at least %d accepted frames", len(streams), ended, f6AdmissionSamples)
 			}
 			break
 		}
@@ -1535,7 +1654,9 @@ func (c *f6Cell) stopBudgetSelf() map[string]any {
 		t.Errorf("E: the refused stop changed the journal generation %d -> %d", generation, after)
 	}
 	h.renew()
-	still := conn.call(token, "f6-stop-budget", "bead.ready", map[string]any{"limit": 5}, map[string]any{"project": project})
+	still, _ := c.retry("E key still authenticates", func() wireCall {
+		return conn.call(token, "f6-stop-budget", "bead.ready", map[string]any{"limit": 5}, map[string]any{"project": project})
+	})
 	if still.Status != http.StatusOK || still.Reply.Error != nil {
 		t.Errorf("E: the key no longer authenticates after the refused stop: %s", describe(still))
 	}
@@ -1600,7 +1721,9 @@ func (c *f6Cell) stopBudgetIssuer() map[string]any {
 		t.Errorf("E: the refused issuer stop changed the journal generation %d -> %d", generation, after)
 	}
 	h.renew()
-	still := h.conn(c.calls).call(token, "f6-issuer-budget", "bead.ready", map[string]any{"limit": 5}, map[string]any{"project": project})
+	still, _ := c.retry("E issuer-targeted key still authenticates", func() wireCall {
+		return h.conn(c.calls).call(token, "f6-issuer-budget", "bead.ready", map[string]any{"limit": 5}, map[string]any{"project": project})
+	})
 	if still.Status != http.StatusOK || still.Reply.Error != nil {
 		t.Errorf("E: the issuer-targeted key no longer authenticates after the refused stop: %s", describe(still))
 	}
@@ -1623,7 +1746,7 @@ func (c *f6Cell) denyVersusFloor() {
 	token := h.issue(f6User("floor"))
 	key := publication.CredentialKey(token)
 	statusSecret := secret("f6-floor")
-	sub := subscribeAll(t, h, h.conn(c.calls), token, "f6-floor")
+	sub := c.subscribe(h.conn(c.calls), token, "f6-floor", "")
 	generation, _ := h.journalCheckpoint()
 	h.renew()
 	c.floor.pause(t)
@@ -1794,7 +1917,7 @@ func (c *f6Cell) pausedPreparation() {
 	t, h := c.t, c.h
 	t.Helper()
 	conn := h.conn(c.calls)
-	target := createdBead(t, createBead(t, h, conn, c.creator, "creator", "f6 g target v0"))
+	target := createdBead(t, c.create(conn, "g target", "f6 g target v0"))
 	// event.list from an empty cursor stops at the ontology changeset
 	// (revision 1) with a continuation cursor; every later list of the
 	// target continues from it.
@@ -1816,19 +1939,34 @@ func (c *f6Cell) pausedPreparation() {
 // the titles of their images and the page's continuation cursor.
 func (c *f6Cell) targetEvents(conn *conn, target, after string) (wireCall, int, []string, string) {
 	c.t.Helper()
+	call, _ := c.retry("event.list "+target, func() wireCall { return c.listTarget(conn, target, after) })
+	count, titles, cursor, ok := targetPage(call)
+	if !ok {
+		c.t.Fatalf("event.list for %s: %s", target, describe(call))
+	}
+	return call, count, titles, cursor
+}
+
+// listTarget is one event.list call for the target bead's resource.
+func (c *f6Cell) listTarget(conn *conn, target, after string) wireCall {
 	params := map[string]any{"filter": map[string]any{"resources": []string{"bead/" + target}}, "limit": 100}
 	if after != "" {
 		params["after"] = after
 	}
-	call := conn.call(c.reader, "reader", owner.EventListMethod, params, nil)
+	return conn.call(c.reader, "reader", owner.EventListMethod, params, nil)
+}
+
+// targetPage decodes an event.list page: its event count, the titles of the
+// events' images and its continuation cursor.
+func targetPage(call wireCall) (int, []string, string, bool) {
 	var page struct {
 		Events []json.RawMessage `json:"events"`
 		Cursor string            `json:"cursor"`
 	}
 	if call.Status != http.StatusOK || call.Reply.Error != nil || json.Unmarshal(call.Reply.Result, &page) != nil {
-		c.t.Fatalf("event.list for %s: %s", target, describe(call))
+		return 0, nil, "", false
 	}
-	return call, len(page.Events), f6Titles(call.Reply.Result), page.Cursor
+	return len(page.Events), f6Titles(call.Reply.Result), page.Cursor, true
 }
 
 func (c *f6Cell) pausedCase(i int, level, target, after string) map[string]any {
@@ -1841,20 +1979,39 @@ func (c *f6Cell) pausedCase(i int, level, target, after string) map[string]any {
 	if eventsBefore != i+1 {
 		t.Errorf("%s: event.list shows %d events of the target before the update, want %d", label, eventsBefore, i+1)
 	}
-	plan := c.gate.arm(t, &commitPlan{key: c.creatorKey, method: "bead.update", pauseAt: level})
-	h.renew()
-	var startMarker string
-	var xidStart uint64
-	switch c.e.name {
-	case "sqlite":
-		startMarker = c.marker(label + "-writer-start")
-		c.locks.mark(startMarker)
-	case "postgres":
-		xidStart = h.probe.xidMark(t)
+	var (
+		plan        *commitPlan
+		update      <-chan asyncCall
+		pausedCall  commitCall
+		startMarker string
+		xidStart    uint64
+	)
+	for attempt := 1; ; attempt++ {
+		plan = c.gate.arm(t, &commitPlan{key: c.creatorKey, method: "bead.update", pauseAt: level})
+		h.renew()
+		switch c.e.name {
+		case "sqlite":
+			startMarker = c.marker(label + "-writer-start")
+			c.locks.mark(startMarker)
+		case "postgres":
+			xidStart = h.probe.xidMark(t)
+		}
+		update = h.conn(c.calls).goCall(c.creator, "creator", "bead.update", map[string]any{"id": map[string]any{"id": target}, "fields": map[string]any{"title": newTitle}},
+			map[string]any{"project": project, "idempotencyKey": idem("f6-" + label), "return": "full"})
+		call, answered := plan.waitOrAnswer(t, label, update)
+		if answered == nil {
+			pausedCall = call
+			break
+		}
+		// A writer refused before any commit callback (authz_unavailable)
+		// is retried with the same idempotency key on a fresh plan.
+		_, calls := plan.record()
+		if answered.err == nil && authzUnavailable(answered.call) && len(calls) == 0 && attempt < f6MaxAttempts {
+			c.noteRetry(label+" writer", attempt, answered.call)
+			continue
+		}
+		t.Fatalf("%s: the writer answered without pausing (callbacks %+v): %s %v", label, calls, describe(answered.call), answered.err)
 	}
-	update := h.conn(c.calls).goCall(c.creator, "creator", "bead.update", map[string]any{"id": map[string]any{"id": target}, "fields": map[string]any{"title": newTitle}},
-		map[string]any{"project": project, "idempotencyKey": idem("f6-" + label), "return": "full"})
-	pausedCall := plan.wait(t, label, update)
 	if pausedCall.Level != level {
 		t.Fatalf("%s: paused at %s (%s), want the %s-level call", label, pausedCall.Level, pausedCall.Caller, level)
 	}
@@ -1901,13 +2058,8 @@ func (c *f6Cell) pausedCase(i int, level, target, after string) map[string]any {
 	ready, readyCall := c.measureRPC(label+"-bead.ready", c.readerKey, func() wireCall {
 		return rc.call(c.reader, "reader", "bead.ready", params, meta)
 	})
-	var listCount int
-	var listTitles []string
-	list, listCall := c.measureRPC(label+"-event.list", c.readerKey, func() wireCall {
-		call, count, titles, _ := c.targetEvents(rc, target, after)
-		listCount, listTitles = count, titles
-		return call
-	})
+	list, listCall := c.measureRPC(label+"-event.list", c.readerKey, func() wireCall { return c.listTarget(rc, target, after) })
+	listCount, listTitles, _, _ := targetPage(listCall)
 	for name, call := range map[string]wireCall{"bead.get": getCall, "bead.ready": readyCall, owner.EventListMethod: listCall} {
 		titles := f6Titles(call.Reply.Result)
 		if call.Status != http.StatusOK || call.Reply.Error != nil || !f6Contains(titles, oldTitle) || f6Contains(titles, newTitle) {
@@ -1930,7 +2082,9 @@ func (c *f6Cell) pausedCase(i int, level, target, after string) map[string]any {
 	}
 	h.renew()
 	rereader := h.conn(c.calls)
-	reread := rereader.call(c.reader, "reader", "bead.get", map[string]any{"id": map[string]any{"id": target}}, nil)
+	reread, _ := c.retry(label+" re-read", func() wireCall {
+		return rereader.call(c.reader, "reader", "bead.get", map[string]any{"id": map[string]any{"id": target}}, nil)
+	})
 	if titles := f6Titles(reread.Reply.Result); !f6Contains(titles, newTitle) {
 		t.Errorf("%s: the re-read after the commit shows %v, want %q", label, titles, newTitle)
 	}
@@ -1987,7 +2141,7 @@ func (c *f6Cell) indeterminate() {
 	latchToken := h.issue(f6User("latch"))
 	latchKey := publication.CredentialKey(latchToken)
 	other := h.issue(f6User("latch-other"))
-	sub := subscribeAll(t, h, h.conn(c.calls), latchToken, "f6-latch")
+	sub := c.subscribe(h.conn(c.calls), latchToken, "f6-latch", "")
 
 	// A frame staged before the latch, held at Staged.
 	pause := newFramePause(t, func(info publication.FrameInfo) bool {
@@ -2003,16 +2157,34 @@ func (c *f6Cell) indeterminate() {
 	var fault *simulatedCommitFault
 	var plan *commitPlan
 	baseline := 0
-	switch c.e.name {
-	case "sqlite":
+	if c.e.name == "sqlite" {
 		fault = h.store.armSimulatedIndeterminateCommit(t, matchKeyMethod(faultKey, "bead.create"))
-	case "postgres":
+	} else {
 		baseline = len(c.proxy.faultLog())
-		plan = c.gate.arm(t, &commitPlan{key: faultKey, method: "bead.create", atDriver: c.proxy.armCommitCut})
 	}
-	h.renew()
-	mark := c.recorder.Mark()
-	faulted := beadCreate(h.conn(c.calls), token, "f6-indeterminate", "f6 indeterminate", key)
+	var mark uint64
+	var faulted wireCall
+	for attempt := 1; ; attempt++ {
+		if c.e.name == "postgres" {
+			plan = c.gate.arm(t, &commitPlan{key: faultKey, method: "bead.create", atDriver: c.proxy.armCommitCut})
+		}
+		h.renew()
+		mark = c.recorder.Mark()
+		faulted = beadCreate(h.conn(c.calls), token, "f6-indeterminate", "f6 indeterminate", key)
+		// A create refused before any commit (authz_unavailable) is retried
+		// with the same idempotency key while the fault is still unspent.
+		unspent := false
+		if c.e.name == "sqlite" {
+			unspent = fault.boundRequest() == "" && len(fault.fired()) == 0
+		} else {
+			_, calls := plan.record()
+			unspent = len(calls) == 0
+		}
+		if !authzUnavailable(faulted) || !unspent || attempt == f6MaxAttempts {
+			break
+		}
+		c.noteRetry("H faulted create", attempt, faulted)
+	}
 	unknownOutcome(t, faulted, key)
 	if faulted.Header.Get("X-Content-Type-Options") != "" || strings.Contains(faulted.Body, `"results"`) {
 		t.Errorf("H: part of the buffered response reached the socket: %s", describe(faulted))
@@ -2097,15 +2269,19 @@ func (c *f6Cell) indeterminate() {
 	// Recovery reopens admission; the retry with the same key commits once.
 	recoverLatch(t, h, c.recorder)
 	h.renew()
-	read := h.conn(c.calls).call(latchToken, "f6-latch", "bead.ready", params, meta)
+	read, _ := c.retry("H read after recovery", func() wireCall { return h.conn(c.calls).call(latchToken, "f6-latch", "bead.ready", params, meta) })
 	if read.Status != http.StatusOK || read.Reply.Error != nil {
 		t.Errorf("H: a read after recovery: %s", describe(read))
 	}
 	h.renew()
 	retryMark := c.recorder.Mark()
-	retry := beadCreate(h.conn(c.calls), token, "f6-indeterminate", "f6 indeterminate", key)
+	retry, attempts := c.retry("H retry after recovery", func() wireCall {
+		return beadCreate(h.conn(c.calls), token, "f6-indeterminate", "f6 indeterminate", key)
+	})
 	bead := createdBead(t, retry)
-	if retry.Reply.Meta.Replayed {
+	// Only a retry that was itself retried may replay its own first commit;
+	// the direct readback below proves exactly one commit either way.
+	if retry.Reply.Meta.Replayed && attempts == 1 {
 		t.Errorf("H: the retry replayed a receipt: %s", describe(retry))
 	}
 	afterRetry := directReadback(t, direct, by, "bead.create", key)
@@ -2138,14 +2314,17 @@ func (c *f6Cell) tooLarge() {
 	conn := h.conn(c.calls)
 	big := strings.Repeat("v1fence f6 too large payload ", 360)
 	for i := 0; i < 8; i++ {
-		createBead(t, h, conn, c.creator, "creator", fmt.Sprintf("%s %02d", big, i))
+		c.create(conn, fmt.Sprintf("too large %02d", i), fmt.Sprintf("%s %02d", big, i))
 	}
 	token := h.issue(f6User("too-large"))
 	key := publication.CredentialKey(token)
 	h.renew()
-	mark := c.recorder.Mark()
+	var mark uint64
 	params, meta := readyParams()
-	refused := h.conn(c.calls).call(token, "f6-too-large", "bead.ready", params, meta)
+	refused, _ := c.retry("B too large", func() wireCall {
+		mark = c.recorder.Mark()
+		return h.conn(c.calls).call(token, "f6-too-large", "bead.ready", params, meta)
+	})
 	f6TypedRefusal(t, "B: too large", refused, http.StatusServiceUnavailable, -32057, "unsupported", f6TooLargeHint, false)
 	stream := c.ownStream(mark, key)
 	refusal := c.waitEvent(mark, "B: too large", fenceKind(publication.EventStageRefused, stream))
