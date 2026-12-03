@@ -59,10 +59,12 @@ func TestStopCommitsWhenItsCallerLeavesDuringTheCommit(t *testing.T) {
 	// COMMIT.
 	time.Sleep(100 * time.Millisecond)
 	pause.unhold()
-	// The caller is gone, so the stop's reply fails after its commit (its
-	// floor reconcile reads with the caller's context).
-	if err := awaitErr(t, done, "the stop"); !errors.Is(err, context.Canceled) {
-		t.Fatalf("stop of a caller that left = %v; want its cancellation after the commit", err)
+	// The caller is gone, but its stop committed: the answer comes from the
+	// committed entry and the floor confirmation runs on the owner's own
+	// lifetime context, so the caller's cancellation never turns a
+	// committed stop into an error.
+	if err := awaitErr(t, done, "the stop"); err != nil {
+		t.Fatalf("stop of a caller that left = %v; want the committed stop's answer", err)
 	}
 	if status := h.owner.Fence().Status(); status.Latched || !h.owner.Fence().Serving() {
 		t.Fatalf("fence after the caller left = %+v; want serving, not latched", status)
@@ -70,9 +72,11 @@ func TestStopCommitsWhenItsCallerLeavesDuringTheCommit(t *testing.T) {
 	if record, denied := h.owner.Fence().Denied(key); !denied || record.Sequence != 1 {
 		t.Fatalf("deny after the caller left = %+v %v", record, denied)
 	}
+	// The confirmation may already have been recorded by the owner's sender
+	// or may still be pending; the stop itself must be durable.
 	state, _ := h.journal()
-	if stop, ok := stopIn(state, key); !ok || stop.Confirmation != nil {
-		t.Fatalf("journal stop after the caller left = %+v %v; want durable and pending", stop, ok)
+	if stop, ok := stopIn(state, key); !ok {
+		t.Fatalf("journal stop after the caller left = %+v %v; want durable", stop, ok)
 	}
 	if reply := h.call(token, "bead.ready", map[string]any{"limit": 5}); reply.status != http.StatusUnauthorized {
 		t.Fatalf("the stopped key after the caller left: HTTP %d %s", reply.status, reply.raw)
