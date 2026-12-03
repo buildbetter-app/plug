@@ -212,7 +212,7 @@ func newLifetimeFixture(t *testing.T, opts lifetimeOptions) (*watchFixture, *exp
 }
 
 // ownerEvents returns the owner events of kind recorded after mark.
-func ownerEvents(events []publication.Event, mark uint64, kind string) []publication.Event {
+func ownerEventsIn(events []publication.Event, mark uint64, kind string) []publication.Event {
 	return eventsAfter(events, mark, func(event publication.Event) bool {
 		return event.Source == SourceOwner && event.Kind == kind
 	})
@@ -221,7 +221,7 @@ func ownerEvents(events []publication.Event, mark uint64, kind string) []publica
 // sessionEnds returns the session ends of key recorded after mark.
 func sessionEnds(events []publication.Event, mark uint64, key publication.Key) []publication.Event {
 	var out []publication.Event
-	for _, event := range ownerEvents(events, mark, EventSessionEnd) {
+	for _, event := range ownerEventsIn(events, mark, EventSessionEnd) {
 		if len(event.Keys) == 1 && event.Keys[0] == key {
 			out = append(out, event)
 		}
@@ -396,7 +396,7 @@ func TestRevokedCredentialEndsItsSession(t *testing.T) {
 	waitFor(t, "the revoked credential's watches to close", func() bool { return f.watch.WatchCount(key) == 0 })
 
 	events := f.recorder.Since(mark)
-	refused := ownerEvents(events, 0, EventCredentialRefused)
+	refused := ownerEventsIn(events, 0, EventCredentialRefused)
 	if len(refused) != 1 || refused[0].Stream != opened.SubscriptionID || refused[0].Route != RouteWatch || refused[0].Error != "unauthenticated" {
 		t.Fatalf("credential refusals %+v; want one unauthenticated refusal of the stream's next frame", refused)
 	}
@@ -435,7 +435,7 @@ func TestUnreportedExpiryIsRefusedAtTheNextFrame(t *testing.T) {
 	aborted(t, stream)
 	waitFor(t, "the expired credential's watches to close", func() bool { return f.watch.WatchCount(key) == 0 })
 	events := f.recorder.Since(mark)
-	if refused := ownerEvents(events, 0, EventCredentialRefused); len(refused) != 1 || refused[0].Error != "token_expired" || refused[0].Stream != opened.SubscriptionID {
+	if refused := ownerEventsIn(events, 0, EventCredentialRefused); len(refused) != 1 || refused[0].Error != "token_expired" || refused[0].Stream != opened.SubscriptionID {
 		t.Fatalf("credential refusals %+v; want one token_expired refusal of the next frame", refused)
 	}
 	if ends := sessionEnds(events, 0, key); len(ends) != 1 || ends[0].Error != "token_expired" {
@@ -770,7 +770,7 @@ func TestReadmissionRetriesAnUnavailableProvider(t *testing.T) {
 	if reply.status != http.StatusOK || reply.Error != nil || len(reply.Result) == 0 || flaky.count() != 4 {
 		t.Fatalf("event.list after two unavailable re-admissions: HTTP %d %s after %d provider calls; want the result after 4", reply.status, reply.raw, flaky.count())
 	}
-	if refused := ownerEvents(f.recorder.Events(), mark, EventCredentialRefused); len(refused) != 0 {
+	if refused := ownerEventsIn(f.recorder.Events(), mark, EventCredentialRefused); len(refused) != 0 {
 		t.Fatalf("a recovered re-admission was refused: %+v", refused)
 	}
 
@@ -784,7 +784,7 @@ func TestReadmissionRetriesAnUnavailableProvider(t *testing.T) {
 		t.Fatalf("event.list with an unavailable provider: HTTP %d %s after %d provider calls; want authn_unavailable after %d", reply.status, reply.raw, flaky.count(), 1+readmitAttempts)
 	}
 	events := f.recorder.Events()
-	if refused := ownerEvents(events, mark, EventCredentialRefused); len(refused) != 1 || refused[0].Error != "authn_unavailable" {
+	if refused := ownerEventsIn(events, mark, EventCredentialRefused); len(refused) != 1 || refused[0].Error != "authn_unavailable" {
 		t.Fatalf("credential refusals %+v", refused)
 	}
 	if ends := sessionEnds(events, mark, key); len(ends) != 0 {

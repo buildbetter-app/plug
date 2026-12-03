@@ -17,25 +17,25 @@ import (
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
 )
 
-// commitHold holds the fence's exclusive side with a control ticket, as a
+// exclusiveHold holds the fence's exclusive side with a control ticket, as a
 // slow owner-journal publication does, and releases it at the first staged
 // RPC frame of one credential: by then that request's pre-COMMIT check has
 // already run out of its publication budget, and the release lets the
 // refusal itself be admitted and written.
-type commitHold struct {
+type exclusiveHold struct {
 	ticket   *publication.CommitTicket
 	once     sync.Once
 	staged   chan publication.FrameInfo
 	released time.Time
 }
 
-func holdExclusive(t *testing.T, h *host, token string) *commitHold {
+func holdExclusive(t *testing.T, h *host, token string) *exclusiveHold {
 	t.Helper()
 	ticket, err := h.owner.Fence().BeginCommit(context.Background(), publication.CommitIntent{Control: true, Method: "test.hold-exclusive"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	hold := &commitHold{ticket: ticket, staged: make(chan publication.FrameInfo, 1)}
+	hold := &exclusiveHold{ticket: ticket, staged: make(chan publication.FrameInfo, 1)}
 	match := keyed(token, owner.RouteRPC)
 	h.hooks.set(func(_ context.Context, info publication.FrameInfo) {
 		if !match(info) {
@@ -51,7 +51,7 @@ func holdExclusive(t *testing.T, h *host, token string) *commitHold {
 	return hold
 }
 
-func (hold *commitHold) frame(t *testing.T) publication.FrameInfo {
+func (hold *exclusiveHold) frame(t *testing.T) publication.FrameInfo {
 	t.Helper()
 	select {
 	case info := <-hold.staged:

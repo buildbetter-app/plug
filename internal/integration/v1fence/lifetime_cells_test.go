@@ -102,9 +102,9 @@ func newRingHost(t *testing.T, e engine, floor *registryProcess, recorder *publi
 		Verifier:     h.floor.verifier(),
 		Binding:      owner.Binding{Installation: installation, Owner: h.opts.owner},
 		Fence:        fence,
-		Tracer:       h.recorder,
+		Tracer:       h.ownerTracer(),
 		FloorTimeout: h.opts.floorTimeout,
-		Issuers:      map[string]ed25519.PublicKey{"v1fence-issuer": h.issuer.Public().(ed25519.PublicKey)},
+		Issuers:      map[string]owner.IssuerConfig{"v1fence-issuer": {Key: h.issuer.Public().(ed25519.PublicKey), Namespace: []string{"v1fence-issuer"}}},
 		Hooks:        owner.Hooks{AfterAdmission: h.hooks.onAdmission},
 	})
 	if err != nil {
@@ -410,7 +410,7 @@ func rpcCrossingExpiry(t *testing.T, h *host, ring *credentialRing, recorder *pu
 	expires := time.Now().Add(4 * time.Second).Truncate(time.Millisecond).UTC()
 	reader := ring.issue(t, model.PrincipalRef{Kind: "user", ID: "user:v1fence-p1-crossing"}, expires).Token
 	key := publication.CredentialKey(reader)
-	gate := newPauseGate(keyed(reader, owner.RouteRPC))
+	gate := newPauseGate(t, keyed(reader, owner.RouteRPC))
 	h.hooks.set(gate.hook, nil, nil)
 	defer h.hooks.clear()
 	mark := recorder.Mark()
@@ -418,12 +418,12 @@ func rpcCrossingExpiry(t *testing.T, h *host, ring *credentialRing, recorder *pu
 	got := h.conn(calls).goCall(reader, "p1-crossing", "bead.ready", map[string]any{"limit": 50}, map[string]any{"project": project})
 	info := gate.wait(t)
 	if !info.Deadline.Equal(expires) {
-		close(gate.release)
+		gate.open()
 		t.Fatalf("crossing: the staged response's deadline %v is not the credential's expiry %v", info.Deadline, expires)
 	}
 	time.Sleep(time.Until(expires.Add(200 * time.Millisecond)))
 	releasedAt := time.Now().UTC()
-	close(gate.release)
+	gate.open()
 	call := await(t, got)
 	refusedCall(t, call, http.StatusUnauthorized, "token_expired")
 	if strings.Contains(call.Body, `"items"`) || call.BodySHA256 == info.Digest || call.Header.Get("X-Content-Type-Options") != "" || call.Header.Get("WWW-Authenticate") != "Bearer" {
