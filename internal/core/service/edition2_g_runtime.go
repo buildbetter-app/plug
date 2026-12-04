@@ -170,8 +170,14 @@ func (o *Ontology) normalizeFormatGChange(ctx context.Context, proposal port.Pro
 			return nil, err
 		}
 	} else {
-		// Apply null_normalization: "empty_list" on updated nullable fields.
-		for name, val := range e.GNormalizeUpdateFields(doc.Type, before.Fields) {
+		// Apply null_normalization: "empty_list" only to fields explicitly
+		// present in the update patch. An unrelated update must preserve a
+		// persisted explicit null in another nullable field.
+		var requestedFields map[string]any
+		if change.Op.Patch != nil {
+			requestedFields = change.Op.Patch.Fields
+		}
+		for name, val := range e.GNormalizeUpdateFields(doc.Type, requestedFields) {
 			after.Fields[name] = val
 		}
 		opMethod := operationMethod(proposal, change)
