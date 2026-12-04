@@ -527,7 +527,7 @@ func (s *Store) MaterializeFormatGSwitch(
 			return err
 		}
 		defer stmtDelRec.Close()
-		stmtObj, err := c.PrepareContext(ctx, `INSERT OR IGNORE INTO objects(key,kind) VALUES(?,?)`)
+		stmtObj, err := c.PrepareContext(ctx, `INSERT INTO objects(key,kind) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET kind=excluded.kind`)
 		if err != nil {
 			return err
 		}

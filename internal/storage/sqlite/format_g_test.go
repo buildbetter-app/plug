@@ -324,3 +324,92 @@ func TestCopyPhysicalToFormatGPreservesHistoryAndIsolatesLockDir(t *testing.T) {
 		t.Fatalf("unexpected copied checkpoint: %+v err=%v", cp, err)
 	}
 }
+
+func TestMaterializeFormatGSwitchUpdatesExistingObjectKind(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	srcPath := filepath.Join(dir, "src.db")
+	dstPath := filepath.Join(dir, "dst.db")
+
+	src, err := (Driver{}).Open(ctx, driver.Config{DSN: srcPath})
+	if err != nil {
+		t.Fatal(err)
+	}
+	meta, err := src.Meta(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lease, err := src.Lease(ctx, "seed", driver.LeaseTTL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ref := model.RefByID("kind-change", model.Natural64(0))
+	tx, err := src.Write(ctx, lease)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.Lock(ctx, []driver.LockRequest{{Key: driver.LockKey{Kind: driver.LockRecord, Ref: &ref}, Mode: driver.LockUpdate}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.Head(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Put(ctx, driver.Record{Ref: ref, Kind: "legacy-kind", Body: []byte(`{"value":1}`)}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.Commit(ctx, driver.ChangesetHeader{
+		Branch: model.Natural64(0), Incarnation: meta.Incarnation, Kind: model.ChangesetWrite,
+		Time: time.Now().UTC(), Principal: model.PrincipalRef{Kind: "system", ID: "seed"},
+		Changes:  []model.ChangeRecord{{Ref: ref, Op: model.OpCreate, FromRevision: model.Natural64(0)}},
+		LockKeys: []driver.LockKey{{Kind: driver.LockRecord, Ref: &ref}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := lease.Release(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := src.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := CopyPhysicalToFormatG(ctx, srcPath, dstPath); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := (Driver{}).Open(ctx, driver.Config{DSN: dstPath, Options: map[string]any{gedition.OptionFormatEdition: gedition.EditionG}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dst := raw.(*Store)
+	defer dst.Close()
+	cs, err := dst.MaterializeFormatGSwitch(ctx, model.Natural64(1), []FormatGSwitchRecord{{
+		Record: driver.Record{Ref: ref, Kind: "generalized-kind", Body: []byte(`{"value":2}`)},
+	}}, model.Changeset{Kind: model.ChangesetMigration, Principal: model.PrincipalRef{Kind: "system", ID: "switch"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cs.Revision.String() != "2" {
+		t.Fatalf("materialized revision = %s, want 2", cs.Revision)
+	}
+
+	m, err := dst.Meta(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, err := dst.Read(ctx, driver.View{Incarnation: m.Incarnation, At: &m.Head})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	got, err := r.Get(ctx, []model.Ref{ref})
+	if err != nil || len(got) != 1 || got[0].Kind != "generalized-kind" {
+		t.Fatalf("Get after kind rewrite = %+v, err=%v", got, err)
+	}
+	newKind, err := r.Query(ctx, driver.Query{Filter: map[string]any{"kind": "generalized-kind"}, Limit: 10})
+	if err != nil || len(newKind.Items) != 1 || newKind.Items[0].Kind != "generalized-kind" {
+		t.Fatalf("new kind query = %+v, err=%v", newKind, err)
+	}
+	oldKind, err := r.Query(ctx, driver.Query{Filter: map[string]any{"kind": "legacy-kind"}, Limit: 10})
+	if err != nil || len(oldKind.Items) != 0 {
+		t.Fatalf("old kind query retained rewritten row = %+v, err=%v", oldKind, err)
+	}
+}
