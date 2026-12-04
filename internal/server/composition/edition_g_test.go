@@ -285,6 +285,42 @@ func TestOpenFormatGWithoutICapabilityGatingAndMetadata(t *testing.T) {
 	}
 }
 
+func TestOpenFormatGGenesisRequiresReceipt(t *testing.T) {
+	ctx := context.Background()
+	store := seedFormatGStore(t, ontology.BeadsPresetDocument(), "beads", nil)
+	t.Cleanup(func() { _ = store.Close() })
+	lease, err := store.Lease(ctx, "delete-genesis-receipt", driver.LeaseTTL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conformance.Seed(ctx, store, lease, driver.ChangesetHeader{
+		Kind:      model.ChangesetMigration,
+		Principal: model.PrincipalRef{Kind: "system", ID: "delete-genesis-receipt"},
+	}, []conformance.FixtureChange{{
+		Ref: gedition.GenesisReceiptRef(), Kind: gedition.MarkerRecordKind, Op: model.OpDelete,
+	}}); err != nil {
+		_ = lease.Release(ctx)
+		t.Fatal(err)
+	}
+	if err := lease.Release(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	rt, err := Open(ctx, Config{
+		Driver:         "memory",
+		OntologyPreset: "beads",
+		StoreFactory: func(context.Context, string, driver.Config) (driver.Store, error) {
+			return store, nil
+		},
+	})
+	if rt != nil {
+		_ = rt.Close(context.Background())
+	}
+	if err == nil || !strings.Contains(err.Error(), "genesis marker is missing its genesis receipt") {
+		t.Fatalf("Format-G startup accepted a genesis marker without its receipt: %v", err)
+	}
+}
+
 func TestOpenFormatGPreservesAuthenticatedPredecessorPolicy(t *testing.T) {
 	ctx := context.Background()
 	store := seedFormatGStore(t, ontology.BeadsPresetDocument(), "beads", nil)

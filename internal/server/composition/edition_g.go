@@ -148,20 +148,21 @@ func verifyStoreEdition(ctx context.Context, store driver.Store, meta driver.Met
 			if rErr != nil {
 				return verifiedEdition{}, fmt.Errorf("composition: invalid Format-G genesis receipt: %w", rErr)
 			}
-			if rFound {
-				if r.StoreID != gMarker.StoreID || r.Incarnation != gMarker.Incarnation {
-					return verifiedEdition{}, errors.New("composition: Format-G genesis receipt identity does not match marker")
-				}
-				markerDigest, err := gMarker.Digest()
-				if err != nil || r.FormatGMarkerDigest != markerDigest {
-					return verifiedEdition{}, errors.New("composition: Format-G genesis receipt marker digest mismatch")
-				}
-				computed, err := r.ComputeGenesisDigest()
-				if err != nil || computed != r.GenesisDigest {
-					return verifiedEdition{}, errors.New("composition: Format-G genesis receipt digest mismatch")
-				}
-				receipt = r
+			if !rFound {
+				return verifiedEdition{}, errors.New("composition: Format-G genesis marker is missing its genesis receipt")
 			}
+			if r.StoreID != gMarker.StoreID || r.Incarnation != gMarker.Incarnation {
+				return verifiedEdition{}, errors.New("composition: Format-G genesis receipt identity does not match marker")
+			}
+			markerDigest, err := gMarker.Digest()
+			if err != nil || r.FormatGMarkerDigest != markerDigest {
+				return verifiedEdition{}, errors.New("composition: Format-G genesis receipt marker digest mismatch")
+			}
+			computed, err := r.ComputeGenesisDigest()
+			if err != nil || computed != r.GenesisDigest {
+				return verifiedEdition{}, errors.New("composition: Format-G genesis receipt digest mismatch")
+			}
+			receipt = r
 		}
 		if config.OntologyPreset != "" {
 			if err := verifyPresetMatchesStore(config.OntologyPreset, gMarker, receipt); err != nil {
