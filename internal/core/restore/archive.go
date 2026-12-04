@@ -2008,9 +2008,19 @@ func (m *Manager) apply(ctx context.Context, archive *dumpformat.Archive, princi
 			return model.Changeset{}, restoreAdmissionError(err)
 		}
 	}
+	var reboundFormatGMarkerDigest string
+	if archive.Native() && replay == nil {
+		reboundFormatGMarkerDigest, err = computeReboundFormatGMarkerDigest(ctx, records, streamed, prepared.Incarnation)
+		if err != nil {
+			return model.Changeset{}, &model.Error{Data: model.ErrorData{Code: "restore_violation", Hint: err.Error()}}
+		}
+	}
 	publish := func(record driver.Record) error {
 		if archive.Native() && replay == nil {
 			if err := rebindNativeRestoreEvidence(&record, prepared.Incarnation, reboundEnvelopeDigest); err != nil {
+				return &model.Error{Data: model.ErrorData{Code: "restore_violation", Hint: err.Error()}}
+			}
+			if err := rebindFormatGRecord(&record, prepared.Incarnation, reboundFormatGMarkerDigest); err != nil {
 				return &model.Error{Data: model.ErrorData{Code: "restore_violation", Hint: err.Error()}}
 			}
 		}

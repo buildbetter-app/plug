@@ -1,0 +1,56 @@
+load("@rules_go//go:def.bzl", "go_test")
+
+go_test(
+    name = "gformat_test",
+    size = "large",
+    timeout = "long",
+    srcs = [
+        "acceptance_b_test.go",
+        "acceptance_f_test.go",
+        "engine_test.go",
+    ],
+    data = [
+        "//:engdocs/design/plug/spec/minimal-document.json",
+        "//internal/core/dumpformat:testdata/producer-0f44-reprocody.tar",
+    ],
+    tags = [
+        "exclusive",
+        "local",
+        "requires-network",
+    ],
+    deps = [
+        "//internal/api/wire",
+        "//internal/cli",
+        "//internal/core/authz",
+        "//internal/core/dumpformat",
+        "//internal/core/gedition",
+        "//internal/core/gswitch",
+        "//internal/core/model",
+        "//internal/core/ontology",
+        "//internal/core/ontology/edition2",
+        "//internal/core/pipeline",
+        "//internal/core/restore",
+        "//internal/core/scopecoverage",
+        "//internal/core/scopemigration",
+        "//internal/core/scopeprojection",
+        "//internal/core/service",
+        "//internal/plugins/authnapikey",
+        "//internal/plugins/authzfixed",
+        "//internal/server/authzrpc",
+        "//internal/server/composition",
+        "//internal/server/transport/httpjson",
+        "//internal/storage/conformance",
+        "//internal/storage/driver",
+        "//internal/storage/postgres",
+        "//internal/storage/sqlite",
+        "//plugins/workflow",
+        "@com_github_jackc_pgx_v5//stdlib",
+        "@org_modernc_sqlite//:sqlite",
+    ],
+)
+
+filegroup(
+    name = "lexicon_files",
+    srcs = glob(["**"]),
+    visibility = ["//visibility:public"],
+)

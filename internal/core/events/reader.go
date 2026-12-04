@@ -277,7 +277,7 @@ func (r *Reader) Read(ctx context.Context, req ReadRequest) (Page, error) {
 			} else {
 				durable, err = materializer.Materialize(ctx, set, i)
 			}
-			if notice && errors.Is(err, ErrNoticeUnavailable) || set.Events == nil && set.Kind == model.ChangesetMigration && errors.Is(err, ErrInternalChange) {
+			if notice && errors.Is(err, ErrNoticeUnavailable) || set.Events == nil && (set.Kind == model.ChangesetMigration || set.Kind == model.ChangesetRestore) && errors.Is(err, ErrInternalChange) {
 				group.End, page.Position = position, position
 				continue
 			}

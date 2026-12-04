@@ -13,6 +13,7 @@ import (
 	"strings"
 
 	core "github.com/buildbetter-app/plugs/internal/core/events"
+	"github.com/buildbetter-app/plugs/internal/core/gedition"
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/core/pipeline"
 	"github.com/buildbetter-app/plugs/internal/core/recordimage"
@@ -358,8 +359,9 @@ func (m HistoryMaterializer) materializeChange(ctx context.Context, set model.Ch
 		return event, core.ErrCursorInvalid
 	}
 	change := set.Changes[index]
+	formatGMigration := isFormatGMigration(set)
 	for _, path := range change.ChangedPaths {
-		if !validJSONPointer(path) && !(isCutover(set) && path == "*") {
+		if !validJSONPointer(path) && !((isCutover(set) || formatGMigration) && path == "*") {
 			return event, fmt.Errorf("committed changed path is not a JSON Pointer: %w", driver.ErrUnsupported)
 		}
 	}
@@ -390,6 +392,13 @@ func (m HistoryMaterializer) materializeChange(ctx context.Context, set model.Ch
 	images.before, images.after = before, after
 	if isCutover(set) {
 		return m.cutoverChange(ctx, set, change, before, after)
+	}
+	if formatGMigration {
+		return formatGMigrationChange(set, change, before, after)
+	}
+	if set.Kind == model.ChangesetRestore && set.Events == nil && change.Op == model.OpCreate && before == nil &&
+		after != nil && after.Kind == gedition.MarkerRecordKind && change.Ref.IsID() && change.Ref.Branch.IsZero() && isFormatGControlRecordID(change.Ref.ID) {
+		return model.DurableEvent{}, core.ErrInternalChange
 	}
 	if kind == "edge" {
 		if err := m.requireScopeEpoch(ctx, set); err != nil {
@@ -449,6 +458,69 @@ func validJSONPointer(path string) bool {
 		}
 	}
 	return true
+}
+
+func isFormatGControlRecordID(id string) bool {
+	switch {
+	case id == gedition.MarkerID, id == gedition.ManifestID, id == gedition.GenesisReceiptID:
+		return true
+	case strings.HasPrefix(id, gedition.SectionIDPrefix) && len(id) > len(gedition.SectionIDPrefix):
+		return true
+	case strings.HasPrefix(id, gedition.ReplayAliasIDPrefix) && len(id) > len(gedition.ReplayAliasIDPrefix):
+		return true
+	default:
+		return false
+	}
+}
+
+func isFormatGMigration(set model.Changeset) bool {
+	if set.Kind != model.ChangesetMigration || set.Events != nil || len(set.Changes) == 0 {
+		return false
+	}
+	hasMarker := false
+	for _, ch := range set.Changes {
+		if !ch.Ref.IsID() || !ch.Ref.Branch.IsZero() {
+			return false
+		}
+		if ch.Ref.ID == gedition.MarkerID {
+			hasMarker = true
+			continue
+		}
+		if isFormatGControlRecordID(ch.Ref.ID) {
+			continue
+		}
+		if ch.Ref.ID == "ontology" || strings.HasPrefix(ch.Ref.ID, "ontology/") {
+			continue
+		}
+		return false
+	}
+	return hasMarker
+}
+
+func formatGMigrationChange(set model.Changeset, change model.ChangeRecord, before, after *driver.Record) (model.DurableEvent, error) {
+	if after == nil || after.Revision != set.Revision || change.Op != model.OpCreate || before != nil {
+		return model.DurableEvent{}, fmt.Errorf("invalid Format-G migration change image")
+	}
+	if after.Kind == gedition.MarkerRecordKind && isFormatGControlRecordID(change.Ref.ID) {
+		return model.DurableEvent{}, core.ErrInternalChange
+	}
+	if after.Kind == "ontology" && (change.Ref.ID == "ontology" || strings.HasPrefix(change.Ref.ID, "ontology/")) {
+		afterBody, err := body(after)
+		if err != nil {
+			return model.DurableEvent{}, err
+		}
+		return model.DurableEvent{
+			Type:      model.EventOntologyApplied,
+			Resource:  "ontology/" + after.Ref.ID,
+			Changed:   []string{""},
+			After:     afterBody,
+			Principal: set.Principal,
+			Chain:     append([]string{}, set.Chain...),
+			SetBy:     map[string]string{},
+			Cause:     model.EventCause{Root: set.Incarnation + ":" + set.Revision.String(), Chain: []string{}},
+		}, nil
+	}
+	return model.DurableEvent{}, fmt.Errorf("invalid Format-G migration record kind %q", after.Kind)
 }
 
 func (m HistoryMaterializer) image(ctx context.Context, incarnation string, ref model.Ref, revision model.Revision) (*driver.Record, error) {

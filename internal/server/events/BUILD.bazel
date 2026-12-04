@@ -5,7 +5,7 @@ go_library(
     srcs = glob(["*.go"], exclude = ["*_test.go"]),
     importpath = "github.com/buildbetter-app/plugs/internal/server/events",
     visibility = ["//:__subpackages__"],
-    deps = ["//internal/core/events", "//internal/core/model", "//internal/core/recordimage", "//internal/core/pipeline", "//internal/core/scopemigration", "//internal/storage/driver"],
+    deps = ["//internal/core/events", "//internal/core/gedition", "//internal/core/model", "//internal/core/recordimage", "//internal/core/pipeline", "//internal/core/scopemigration", "//internal/storage/driver"],
 )
 
 go_test(

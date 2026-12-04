@@ -141,6 +141,32 @@ func lowerEffectiveDocument(doc Document, provenance Edition1Provenance, snapsho
 		Workflows:            make(map[string]edition2.LegacyWorkflow, len(doc.Workflows)),
 		Types:                make(map[string]edition2.LegacyType, len(doc.Types)),
 	}
+	if len(doc.GateKinds) > 0 {
+		compat.GateKinds = make(map[string]edition2.LegacyGateKind, len(doc.GateKinds))
+		for _, gk := range keys(doc.GateKinds) {
+			g := doc.GateKinds[gk]
+			var params map[string]any
+			if len(g.Params) > 0 {
+				rawParams, pErr := json.Marshal(g.Params)
+				if pErr != nil {
+					return nil, nil, pErr
+				}
+				dec := json.NewDecoder(bytes.NewReader(rawParams))
+				dec.UseNumber()
+				if pErr := dec.Decode(&params); pErr != nil {
+					return nil, nil, pErr
+				}
+			}
+			compat.GateKinds[gk] = edition2.LegacyGateKind{
+				Resolver:  g.Resolver,
+				Count:     g.Count,
+				Timeout:   g.Timeout,
+				OnTimeout: g.OnTimeout,
+				Params:    params,
+				Archived:  g.Archived,
+			}
+		}
+	}
 
 	out := map[string]any{
 		"format": edition2.Format,
@@ -716,6 +742,19 @@ func ReconstructEdition1Document(cat *edition2.Catalog) (Document, error) {
 				NodeType: st.NodeType,
 				Active:   ScopeActivity{StatusCategories: sc},
 				Archived: st.Archived,
+			}
+		}
+	}
+	if len(compat.GateKinds) > 0 {
+		out.GateKinds = make(map[string]GateKind, len(compat.GateKinds))
+		for gk, g := range compat.GateKinds {
+			out.GateKinds[gk] = GateKind{
+				Resolver:  g.Resolver,
+				Count:     g.Count,
+				Timeout:   g.Timeout,
+				OnTimeout: g.OnTimeout,
+				Params:    g.Params,
+				Archived:  g.Archived,
 			}
 		}
 	}

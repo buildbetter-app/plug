@@ -136,7 +136,7 @@ func (s *Service) Plan(ctx context.Context, by model.PrincipalRef, req PlanReque
 	if artifact.Expect == nil {
 		artifact.Expect = []model.Precondition{}
 	}
-	if s.cfg.Coverage != nil && ontology.RequiresInventory(current.document, candidate, current.compiled, compiled) {
+	if len(edition2Body) == 0 && s.cfg.Coverage != nil && ontology.RequiresInventory(current.document, candidate, current.compiled, compiled) {
 		if current.rebuild || !equalJSON(current.document, candidate) || artifact.Migration.Affected != 0 {
 			head, err := artifact.BaseRevision.Uint64()
 			if err != nil || head == math.MaxUint64 {

@@ -381,21 +381,17 @@ func CopyPhysicalToFormatG(ctx context.Context, sourcePath, targetPath string) (
 			`INSERT INTO allocator_states(prefix, data) VALUES(?,?)`, 2); err != nil {
 			return fmt.Errorf("copy allocator_states: %w", err)
 		}
-		// Copy optional index/projection tables in FK-safe order.
+		// Copy optional derived projection tables in FK-safe order.
+		// Omit pre-G hierarchy_* and graph_link_* source-index tables: the Format-G
+		// switch commits a new revision at head+1 under Edition-2 semantics, so
+		// copying pre-G coverage markers would leave certified_through gapped behind
+		// head; composition.Open cleanly rebuilds fresh Edition-2 source indexes on open.
 		optionalTables := []struct {
 			name string
 			sel  string
 			ins  string
 			cols int
 		}{
-			{"hierarchy_index_coverage", `SELECT incarnation, branch, format, built_from, certified_through, state FROM hierarchy_index_coverage`, `INSERT INTO hierarchy_index_coverage(incarnation, branch, format, built_from, certified_through, state) VALUES(?,?,?,?,?,?)`, 6},
-			{"hierarchy_source_current", `SELECT incarnation, branch, child_key, parent_key, ref, kind, revision, body FROM hierarchy_source_current`, `INSERT INTO hierarchy_source_current(incarnation, branch, child_key, parent_key, ref, kind, revision, body) VALUES(?,?,?,?,?,?,?,?)`, 8},
-			{"hierarchy_source_history", `SELECT incarnation, branch, child_key, parent_key, start_revision, end_revision, ref, kind, revision, body FROM hierarchy_source_history`, `INSERT INTO hierarchy_source_history(incarnation, branch, child_key, parent_key, start_revision, end_revision, ref, kind, revision, body) VALUES(?,?,?,?,?,?,?,?,?,?)`, 10},
-			{"graph_link_index_coverage", `SELECT incarnation, branch, format, built_from, certified_through, state FROM graph_link_index_coverage`, `INSERT INTO graph_link_index_coverage(incarnation, branch, format, built_from, certified_through, state) VALUES(?,?,?,?,?,?)`, 6},
-			{"graph_link_source_current", `SELECT incarnation, branch, source_key, ref, kind, revision, body FROM graph_link_source_current`, `INSERT INTO graph_link_source_current(incarnation, branch, source_key, ref, kind, revision, body) VALUES(?,?,?,?,?,?,?)`, 7},
-			{"graph_link_current", `SELECT incarnation, branch, source_key, link_kind, target_key FROM graph_link_current`, `INSERT INTO graph_link_current(incarnation, branch, source_key, link_kind, target_key) VALUES(?,?,?,?,?)`, 5},
-			{"graph_link_source_history", `SELECT incarnation, branch, source_key, start_revision, end_revision, ref, kind, revision, body FROM graph_link_source_history`, `INSERT INTO graph_link_source_history(incarnation, branch, source_key, start_revision, end_revision, ref, kind, revision, body) VALUES(?,?,?,?,?,?,?,?,?)`, 9},
-			{"graph_link_history", `SELECT incarnation, branch, source_key, start_revision, link_kind, target_key FROM graph_link_history`, `INSERT INTO graph_link_history(incarnation, branch, source_key, start_revision, link_kind, target_key) VALUES(?,?,?,?,?,?)`, 6},
 			{"edge_property_epochs", `SELECT incarnation, generation, through_revision, relation_through, ontology_digest, definitions_digest, publication_digest, catalog, providers FROM edge_property_epochs`, `INSERT INTO edge_property_epochs(incarnation, generation, through_revision, relation_through, ontology_digest, definitions_digest, publication_digest, catalog, providers) VALUES(?,?,?,?,?,?,?,?,?)`, 9},
 			{"edge_property_endpoints", `SELECT incarnation, generation, anchor_key, admission FROM edge_property_endpoints`, `INSERT INTO edge_property_endpoints(incarnation, generation, anchor_key, admission) VALUES(?,?,?,?)`, 4},
 			{"edge_property_facts", `SELECT incarnation, generation, namespace, anchor_key, start_revision, end_revision, bucket_hash, bucket, source_id, target_id FROM edge_property_facts`, `INSERT INTO edge_property_facts(incarnation, generation, namespace, anchor_key, start_revision, end_revision, bucket_hash, bucket, source_id, target_id) VALUES(?,?,?,?,?,?,?,?,?,?)`, 10},
@@ -451,6 +447,11 @@ func copySQLiteTable(ctx context.Context, src *sql.Tx, dst *sql.Conn, selSQL, in
 	for rows.Next() {
 		if err := rows.Scan(ptrs...); err != nil {
 			return err
+		}
+		for i, v := range vals {
+			if b, ok := v.([]byte); ok && b == nil {
+				vals[i] = []byte{}
+			}
 		}
 		if _, err := dst.ExecContext(ctx, insSQL, vals...); err != nil {
 			return err
@@ -618,6 +619,19 @@ func (s *Store) MaterializeFormatGSwitch(
 			return err
 		}
 		if _, err := c.ExecContext(ctx, `INSERT INTO changesets(rev,data) VALUES(?,?)`, nextRevText, csJSON); err != nil {
+			return err
+		}
+		headText := revKey(headNum)
+		if _, err := c.ExecContext(ctx, `UPDATE edge_property_epochs SET through_revision=? WHERE incarnation=? AND through_revision=?`, nextRevText, m.Incarnation, headText); err != nil {
+			return err
+		}
+		if _, err := c.ExecContext(ctx, `UPDATE edge_property_epochs SET relation_through=? WHERE incarnation=? AND relation_through=?`, nextRevText, m.Incarnation, headText); err != nil {
+			return err
+		}
+		if _, err := c.ExecContext(ctx, `UPDATE scope_ready_epochs SET closure_through=? WHERE incarnation=? AND closure_through=?`, nextRevText, m.Incarnation, headText); err != nil {
+			return err
+		}
+		if _, err := c.ExecContext(ctx, `UPDATE scope_ready_epochs SET rank_through=? WHERE incarnation=? AND rank_through=?`, nextRevText, m.Incarnation, headText); err != nil {
 			return err
 		}
 		if _, err := c.ExecContext(ctx, `UPDATE meta SET head=? WHERE singleton=1`, nextRevText); err != nil {

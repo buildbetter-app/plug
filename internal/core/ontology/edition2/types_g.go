@@ -330,6 +330,17 @@ type LegacyType struct {
 	ReadyOrder    []SortField `json:"ready_order,omitempty"`
 }
 
+// LegacyGateKind preserves an edition-1 gate kind definition for lowered
+// Format-G stores with legacy_gate_indicators enabled.
+type LegacyGateKind struct {
+	Resolver  string         `json:"resolver"`
+	Count     string         `json:"count,omitempty"`
+	Timeout   string         `json:"timeout,omitempty"`
+	OnTimeout string         `json:"on_timeout,omitempty"`
+	Params    map[string]any `json:"params,omitempty"`
+	Archived  bool           `json:"archived,omitempty"`
+}
+
 // Compatibility is compiler-injected compatibility metadata for lowered
 // predecessor editions (U0, U1, D, N, P). Public authors cannot supply it.
 type Compatibility struct {
@@ -338,6 +349,7 @@ type Compatibility struct {
 	SourceDigest            string                      `json:"source_digest,omitempty"`
 	SourceSnapshotDigest    string                      `json:"source_snapshot_digest,omitempty"`
 	LegacyGateIndicators    bool                        `json:"legacy_gate_indicators,omitempty"`
+	GateKinds               map[string]LegacyGateKind   `json:"gate_kinds,omitempty"`
 	Statuses                map[string]StatusProvenance `json:"statuses,omitempty"`
 	Workflows               map[string]LegacyWorkflow   `json:"workflows,omitempty"`
 	Types                   map[string]LegacyType       `json:"types,omitempty"`

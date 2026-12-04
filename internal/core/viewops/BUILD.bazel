@@ -14,8 +14,10 @@ go_library(
     ],
     deps = [
         "//internal/core/events",
+        "//internal/core/gedition",
         "//internal/core/model",
         "//internal/core/ontology",
+        "//internal/core/ontology/edition2",
         "//internal/core/pipeline",
         "//internal/core/scopemigration",
         "//internal/core/service",

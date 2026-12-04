@@ -255,6 +255,7 @@ func CompileSealedEnvelopeG(raw []byte) (*Envelope, error) {
 	if json.Unmarshal(raw, &probe) == nil && probe.SealedFormat == sealedEnvelopeFormat {
 		var payload sealedEnvelopePayload
 		dec := json.NewDecoder(bytes.NewReader(raw))
+		dec.UseNumber()
 		dec.DisallowUnknownFields()
 		if err := dec.Decode(&payload); err != nil {
 			return nil, planError(CodeSyntax, "", "invalid sealed Format-G envelope: %v", err)
