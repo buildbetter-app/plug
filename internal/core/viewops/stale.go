@@ -6,7 +6,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/buildbetter-app/plugs/internal/core/gedition"
 	"github.com/buildbetter-app/plugs/internal/core/ontology"
+	"github.com/buildbetter-app/plugs/internal/core/ontology/edition2"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
 )
 
@@ -51,12 +53,14 @@ func (s *Service) staleCutoff(filter *StaleFilter, cursor *Cursor) (*time.Time, 
 // ontology, lease expiry, body fields or a reconstructed final-image time.
 func (s *Service) staleCandidates(ctx context.Context, reader driver.Reader, contracts viewContracts, candidates []stored, filter StaleFilter, cutoff time.Time) ([]stored, error) {
 	byProject := map[string]ontology.Effective{}
+	var formatGChecked bool
+	var formatGSnap *ontology.Snapshot
 	selected := make([]stored, 0, len(candidates))
 	for _, row := range candidates {
 		effective, ok := byProject[row.doc.Project]
 		if !ok {
 			var err error
-			effective, err = s.staleOntology(contracts, row.doc.Project)
+			effective, err = s.staleOntology(ctx, reader, contracts, row.doc.Project, &formatGChecked, &formatGSnap)
 			if err != nil {
 				return nil, mapped(err)
 			}
@@ -104,18 +108,40 @@ func (s *Service) staleCandidates(ctx context.Context, reader driver.Reader, con
 	return selected, nil
 }
 
-func (s *Service) staleOntology(contracts viewContracts, project string) (ontology.Effective, error) {
+func (s *Service) staleOntology(ctx context.Context, reader driver.Reader, contracts viewContracts, project string, formatGChecked *bool, formatGSnap **ontology.Snapshot) (ontology.Effective, error) {
 	if s.cfg.StaleOntologySource != nil {
 		return contracts.Require(s.cfg.StaleOntologySource, project)
 	}
 	if s.cfg.OntologySource != nil {
 		return contracts.schema(project)
 	}
-	effective, ok := s.cfg.StaleDefaultOntology.ImmutableDefault()
-	if !ok {
-		return ontology.Effective{}, failure("invalid_params", "stale selection requires a pinned ontology source after ontology refresh")
+	if effective, ok := s.cfg.StaleDefaultOntology.ImmutableDefault(); ok {
+		return effective, nil
 	}
-	return effective, nil
+	// Format-G stores pin their effective Edition-2 envelope inside the durable
+	// Format-G marker read from this exact same pinned snapshot reader.
+	if !*formatGChecked {
+		*formatGChecked = true
+		marker, found, err := gedition.ReadMarkerGOnly(ctx, reader)
+		if err != nil {
+			return ontology.Effective{}, failure("invalid_params", "invalid Format-G marker for stale selection")
+		}
+		if found {
+			env, err := edition2.CompileSealedEnvelopeG(marker.EnvelopeJSON)
+			if err != nil {
+				return ontology.Effective{}, failure("invalid_params", "invalid Format-G ontology envelope for stale selection")
+			}
+			snap, problems := ontology.CompileEdition2G(env)
+			if len(problems) != 0 {
+				return ontology.Effective{}, failure("invalid_params", "Format-G ontology envelope failed compilation for stale selection")
+			}
+			*formatGSnap = &snap
+		}
+	}
+	if *formatGSnap != nil {
+		return (*formatGSnap).Effective(project).ForRuntime(), nil
+	}
+	return ontology.Effective{}, failure("invalid_params", "stale selection requires a pinned ontology source after ontology refresh")
 }
 
 func latestPersistedUpdate(ctx context.Context, reader driver.Reader, record driver.Record) (time.Time, error) {

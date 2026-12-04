@@ -3674,6 +3674,7 @@ tools/lexicon/sources.d/g1.txt
 tools/lexicon/sources.d/g2.txt
 tools/lexicon/sources.d/g3.txt
 tools/lexicon/sources.d/g4.txt
+tools/lexicon/sources.d/g5.txt
 tools/lexicon/sources.d/ontologyv0pg-b14pg.txt
 tools/lexicon/sources.d/ontologyv0pg-fixtures.txt
 tools/lexicon/sources.d/ontologyv0pg-queryplans.txt

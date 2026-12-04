@@ -2319,6 +2319,8 @@ func cloneCompatibility(src *Compatibility) *Compatibility {
 		return nil
 	}
 	var dst Compatibility
-	_ = json.Unmarshal(raw, &dst)
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	_ = dec.Decode(&dst)
 	return &dst
 }

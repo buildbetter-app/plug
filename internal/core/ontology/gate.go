@@ -60,13 +60,38 @@ type GateDecision struct {
 // Gate returns a detached active gate definition. A caller cannot mutate a
 // compiled snapshot through Params.
 func (e Effective) Gate(kind string) (GateKind, bool) {
-	if e.Edition2Mode() && !e.LegacyGateIndicatorsEnabled() {
+	if e.Edition2Mode() {
+		if !e.LegacyGateIndicatorsEnabled() {
+			return GateKind{}, false
+		}
+		if definition, ok := e.document.GateKinds[kind]; ok {
+			if definition.Archived {
+				return GateKind{}, false
+			}
+			return cloneGateKind(definition)
+		}
+		if e.edition2G != nil && e.edition2G.Compatibility != nil {
+			if legacy, ok := e.edition2G.Compatibility.GateKinds[kind]; ok && !legacy.Archived {
+				return cloneGateKind(GateKind{
+					Resolver:  legacy.Resolver,
+					Count:     legacy.Count,
+					Timeout:   legacy.Timeout,
+					OnTimeout: legacy.OnTimeout,
+					Params:    legacy.Params,
+					Archived:  legacy.Archived,
+				})
+			}
+		}
 		return GateKind{}, false
 	}
 	definition, ok := e.document.GateKinds[kind]
 	if !ok || definition.Archived {
 		return GateKind{}, false
 	}
+	return cloneGateKind(definition)
+}
+
+func cloneGateKind(definition GateKind) (GateKind, bool) {
 	data, err := json.Marshal(definition)
 	if err != nil {
 		return GateKind{}, false

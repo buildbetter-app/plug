@@ -13,6 +13,85 @@ import (
 // migration. Keep its discovery bytes stable for established clients.
 func UnmarkedCatalog() (*Catalog, error) { return cachedUnmarkedCatalog() }
 
+// FormatGCatalog returns the Format-G catalog, extending DefaultCatalog with
+// Format-G-only request parameters such as node.transition.targetStatus while
+// keeping DefaultCatalog and UnmarkedCatalog unchanged for pre-G ledgers.
+func FormatGCatalog() (*Catalog, error) { return cachedFormatGCatalog() }
+
+var cachedFormatGCatalog = sync.OnceValues(func() (*Catalog, error) {
+	c, err := DefaultCatalog()
+	if err != nil {
+		return nil, err
+	}
+	return addFormatGExtensions(c), nil
+})
+
+// FormatGNodeCatalog returns the R-marked node catalog with Format-G
+// parameters (such as node.transition.targetStatus) and Format-G ontology
+// result fields enabled.
+func FormatGNodeCatalog() (*Catalog, error) { return cachedFormatGNodeCatalog() }
+
+var cachedFormatGNodeCatalog = sync.OnceValues(func() (*Catalog, error) {
+	c, err := newNodeCatalog(catalogJSON)
+	if err != nil {
+		return nil, err
+	}
+	return addFormatGExtensions(c), nil
+})
+
+func addFormatGExtensions(c *Catalog) *Catalog {
+	if m, ok := c.methods["node.transition"]; ok {
+		hasTarget := false
+		for _, p := range m.Params {
+			if p.Name == "targetStatus" {
+				hasTarget = true
+				break
+			}
+		}
+		if !hasTarget {
+			target := Param{
+				Name:   "targetStatus",
+				Schema: schemaBytes(schemaObject{"type": "string", "minLength": json.Number("1")}),
+			}
+			params := make([]Param, 0, len(m.Params)+1)
+			inserted := false
+			for _, p := range m.Params {
+				params = append(params, p)
+				if p.Name == "action" {
+					params = append(params, target)
+					inserted = true
+				}
+			}
+			if !inserted {
+				params = append(params, target)
+			}
+			m.Params = params
+			c.methods["node.transition"] = m
+		}
+	}
+	if components, ok := c.root["components"].(schemaObject); ok {
+		if schemas, ok := components["schemas"].(schemaObject); ok {
+			if ontRes, ok := schemas["OntologyResult"].(schemaObject); ok {
+				if props, ok := ontRes["properties"].(schemaObject); ok {
+					text := schemaObject{"type": "string", "minLength": json.Number("1")}
+					props["target"] = schemaObject{
+						"oneOf": []any{
+							requiredObject(schemaObject{"kind": schemaObject{"const": "base"}}, "kind"),
+							requiredObject(schemaObject{
+								"kind":  schemaObject{"const": "scope"},
+								"scope": requiredObject(schemaObject{"type": text, "id": text}, "type", "id"),
+							}, "kind", "scope"),
+						},
+					}
+					props["envelopeJson"] = schemaObject{"type": "object", "additionalProperties": true}
+					c.components = schemaBytes(components)
+				}
+			}
+		}
+	}
+	return c
+}
+
 var cachedUnmarkedCatalog = sync.OnceValues(func() (*Catalog, error) {
 	c, err := DefaultCatalog()
 	if err != nil {

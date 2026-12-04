@@ -124,7 +124,13 @@ func newServer(ctx context.Context, registry *Registry, config Config, bindForLe
 		s.graphSlots = make(chan struct{}, config.GraphWriteCapacity)
 	}
 	if nodes := s.registry.nodeReferences; nodes != nil && nodes.NodeReferenceAccessConfigured() {
-		catalog, err := wire.NodeCatalog()
+		var catalog *wire.Catalog
+		var err error
+		if s.registry.formatG {
+			catalog, err = wire.FormatGNodeCatalog()
+		} else {
+			catalog, err = wire.NodeCatalog()
+		}
 		if err != nil {
 			return nil, err
 		}

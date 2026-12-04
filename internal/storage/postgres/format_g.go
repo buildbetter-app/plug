@@ -129,6 +129,25 @@ func probeMetaExists(ctx context.Context, db *sql.DB, schema string) (bool, erro
 	return false, err
 }
 
+// HasLegacySchema reports whether the PostgreSQL database identified by dsn
+// already contains a legacy plug_postgres metadata table. It is read-only and
+// never creates any schema or table.
+func HasLegacySchema(ctx context.Context, dsn string) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	if strings.TrimSpace(dsn) == "" {
+		return false, fmt.Errorf("%w: postgres requires a DSN", driver.ErrUnsupported)
+	}
+	db, err := sql.Open("pgx", dsn)
+	if err != nil {
+		return false, err
+	}
+	defer db.Close()
+	db.SetMaxOpenConns(1)
+	return probeMetaExists(ctx, db, defaultPostgresSchema)
+}
+
 func (s *Store) isFormatGInitialized(ctx context.Context) (bool, error) {
 	var metaOK, leaseOK bool
 	err1 := s.db.QueryRowContext(ctx, `SELECT true FROM plug_postgres.meta WHERE singleton`).Scan(&metaOK)
@@ -661,20 +680,16 @@ func CopyPhysicalToFormatG(ctx context.Context, sourceDSN, targetAdminDSN string
 		return nil, fmt.Errorf("postgres physical copy allocator_states: %w", err)
 	}
 
+	// Omit pre-G hierarchy_* and graph_link_* source-index tables: the Format-G
+	// switch commits a new revision at head+1 under Edition-2 semantics, so
+	// copying pre-G coverage markers would leave certified_through gapped behind
+	// head; composition.Open cleanly rebuilds fresh Edition-2 source indexes on open.
 	indexTables := []struct {
 		name string
 		sel  string
 		ins  string
 		cols int
 	}{
-		{"hierarchy_index_coverage", `SELECT incarnation, branch::text, format, built_from::text, certified_through::text, state FROM plug_postgres.hierarchy_index_coverage`, `INSERT INTO plug_postgres.hierarchy_index_coverage(incarnation, branch, format, built_from, certified_through, state) VALUES ($1,$2::numeric,$3,$4::numeric,$5::numeric,$6)`, 6},
-		{"hierarchy_source_current", `SELECT incarnation, branch::text, child_key, parent_key, ref, kind, revision::text, body FROM plug_postgres.hierarchy_source_current`, `INSERT INTO plug_postgres.hierarchy_source_current(incarnation, branch, child_key, parent_key, ref, kind, revision, body) VALUES ($1,$2::numeric,$3,$4,$5,$6,$7::numeric,$8)`, 8},
-		{"hierarchy_source_history", `SELECT incarnation, branch::text, child_key, parent_key, start_revision::text, end_revision::text, ref, kind, revision::text, body FROM plug_postgres.hierarchy_source_history`, `INSERT INTO plug_postgres.hierarchy_source_history(incarnation, branch, child_key, parent_key, start_revision, end_revision, ref, kind, revision, body) VALUES ($1,$2::numeric,$3,$4,$5::numeric,$6::numeric,$7,$8,$9::numeric,$10)`, 10},
-		{"graph_link_index_coverage", `SELECT incarnation, branch::text, format, built_from::text, certified_through::text, state FROM plug_postgres.graph_link_index_coverage`, `INSERT INTO plug_postgres.graph_link_index_coverage(incarnation, branch, format, built_from, certified_through, state) VALUES ($1,$2::numeric,$3,$4::numeric,$5::numeric,$6)`, 6},
-		{"graph_link_source_current", `SELECT incarnation, branch::text, source_key, ref, kind, revision::text, body FROM plug_postgres.graph_link_source_current`, `INSERT INTO plug_postgres.graph_link_source_current(incarnation, branch, source_key, ref, kind, revision, body) VALUES ($1,$2::numeric,$3,$4,$5,$6::numeric,$7)`, 7},
-		{"graph_link_current", `SELECT incarnation, branch::text, source_key, link_kind, target_key FROM plug_postgres.graph_link_current`, `INSERT INTO plug_postgres.graph_link_current(incarnation, branch, source_key, link_kind, target_key) VALUES ($1,$2::numeric,$3,$4,$5)`, 5},
-		{"graph_link_source_history", `SELECT incarnation, branch::text, source_key, start_revision::text, end_revision::text, ref, kind, revision::text, body FROM plug_postgres.graph_link_source_history`, `INSERT INTO plug_postgres.graph_link_source_history(incarnation, branch, source_key, start_revision, end_revision, ref, kind, revision, body) VALUES ($1,$2::numeric,$3,$4::numeric,$5::numeric,$6,$7,$8::numeric,$9)`, 9},
-		{"graph_link_history", `SELECT incarnation, branch::text, source_key, start_revision::text, link_kind, target_key FROM plug_postgres.graph_link_history`, `INSERT INTO plug_postgres.graph_link_history(incarnation, branch, source_key, start_revision, link_kind, target_key) VALUES ($1,$2::numeric,$3,$4::numeric,$5,$6)`, 6},
 		{"edge_property_epochs", `SELECT incarnation, generation::text, through_revision::text, relation_through::text, ontology_digest, definitions_digest, publication_digest, catalog, providers FROM plug_postgres.edge_property_epochs`, `INSERT INTO plug_postgres.edge_property_epochs(incarnation, generation, through_revision, relation_through, ontology_digest, definitions_digest, publication_digest, catalog, providers) VALUES ($1,$2::numeric,$3::numeric,$4::numeric,$5,$6,$7,$8,$9)`, 9},
 		{"edge_property_endpoints", `SELECT incarnation, generation::text, anchor_key, admission FROM plug_postgres.edge_property_endpoints`, `INSERT INTO plug_postgres.edge_property_endpoints(incarnation, generation, anchor_key, admission) VALUES ($1,$2::numeric,$3,$4)`, 4},
 		{"edge_property_facts", `SELECT incarnation, generation::text, namespace, anchor_key, start_revision::text, end_revision::text, bucket_hash, bucket, source_id, target_id FROM plug_postgres.edge_property_facts`, `INSERT INTO plug_postgres.edge_property_facts(incarnation, generation, namespace, anchor_key, start_revision, end_revision, bucket_hash, bucket, source_id, target_id) VALUES ($1,$2::numeric,$3,$4,$5::numeric,$6::numeric,$7,$8,$9,$10)`, 10},
@@ -902,6 +917,18 @@ func (s *Store) MaterializeFormatGSwitch(
 		return model.Changeset{}, err
 	}
 	if _, err := tx.ExecContext(ctx, `INSERT INTO plug_postgres.changesets(revision,value) VALUES ($1::numeric,$2)`, nextRev.String(), csBytes); err != nil {
+		return model.Changeset{}, err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE plug_postgres.edge_property_epochs SET through_revision=$1::numeric WHERE incarnation=$2 AND through_revision=$3::numeric`, nextRev.String(), m.Incarnation, m.Head.String()); err != nil {
+		return model.Changeset{}, err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE plug_postgres.edge_property_epochs SET relation_through=$1::numeric WHERE incarnation=$2 AND relation_through=$3::numeric`, nextRev.String(), m.Incarnation, m.Head.String()); err != nil {
+		return model.Changeset{}, err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE plug_postgres.scope_ready_epochs SET closure_through=$1::numeric WHERE incarnation=$2 AND closure_through=$3::numeric`, nextRev.String(), m.Incarnation, m.Head.String()); err != nil {
+		return model.Changeset{}, err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE plug_postgres.scope_ready_epochs SET rank_through=$1::numeric WHERE incarnation=$2 AND rank_through=$3::numeric`, nextRev.String(), m.Incarnation, m.Head.String()); err != nil {
 		return model.Changeset{}, err
 	}
 	if _, err := tx.ExecContext(ctx, `UPDATE plug_postgres.meta SET head=$1::numeric WHERE singleton`, nextRev.String()); err != nil {

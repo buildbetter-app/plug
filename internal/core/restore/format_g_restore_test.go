@@ -14,15 +14,85 @@ import (
 	"testing"
 	"time"
 
-	"github.com/buildbetter-app/plugs/internal/cli"
 	"github.com/buildbetter-app/plugs/internal/core/dumpformat"
 	"github.com/buildbetter-app/plugs/internal/core/gedition"
 	"github.com/buildbetter-app/plugs/internal/core/gswitch"
 	"github.com/buildbetter-app/plugs/internal/core/model"
+	"github.com/buildbetter-app/plugs/internal/core/restore"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
 	"github.com/buildbetter-app/plugs/internal/storage/memory"
 	"github.com/buildbetter-app/plugs/internal/storage/sqlite"
 )
+
+func dumpStoreDirect(t *testing.T, ctx context.Context, store driver.Store) ([]byte, *dumpformat.Archive) {
+	t.Helper()
+	lease, err := store.Lease(ctx, "format-g-dump", driver.LeaseTTL)
+	if err != nil {
+		t.Fatalf("lease for dump: %v", err)
+	}
+	defer lease.Release(ctx)
+	mgr := restore.NewManager(store, lease, trustedPresenceVerifier())
+	pres := restore.Presence{"mode": "presence_check", "challenge": "restore-test", "proof": "restore-test"}
+	var buf bytes.Buffer
+	cursor := ""
+	for {
+		page, err := mgr.DumpPage(ctx, "head", cursor, 512, pres)
+		if err != nil {
+			t.Fatalf("DumpPage: %v", err)
+		}
+		buf.Write(page.Data)
+		if page.Done {
+			break
+		}
+		cursor = fmt.Sprintf("%s:%d", page.DumpID, *page.NextPage)
+	}
+	raw := buf.Bytes()
+	archive, err := dumpformat.Read(bytes.NewReader(raw))
+	if err != nil {
+		t.Fatalf("dumpformat.Read: %v", err)
+	}
+	return raw, archive
+}
+
+func restoreStoreDirect(t *testing.T, ctx context.Context, store driver.Store, archiveBytes []byte, archive *dumpformat.Archive) error {
+	t.Helper()
+	lease, err := store.Lease(ctx, "format-g-restore", driver.LeaseTTL)
+	if err != nil {
+		t.Fatalf("lease for restore: %v", err)
+	}
+	defer lease.Release(ctx)
+	mgr := restore.NewManager(store, lease, trustedPresenceVerifier())
+	pres := restore.Presence{"mode": "presence_check", "challenge": "restore-test", "proof": "restore-test"}
+	manifestBytes, ok := archive.Member("manifest.json")
+	if !ok {
+		t.Fatal("archive missing manifest.json")
+	}
+	var manifest map[string]any
+	if err := json.Unmarshal(manifestBytes, &manifest); err != nil {
+		t.Fatal(err)
+	}
+	canonical, err := json.Marshal(archive.Manifest())
+	if err != nil {
+		t.Fatal(err)
+	}
+	status, err := mgr.Begin(ctx, manifest, "head", pres)
+	if err != nil {
+		return err
+	}
+	for offset, page := 0, uint64(0); offset < len(archiveBytes); offset, page = offset+512, page+1 {
+		end := offset + 512
+		if end > len(archiveBytes) {
+			end = len(archiveBytes)
+		}
+		chunk := archiveBytes[offset:end]
+		status, err = mgr.Chunk(ctx, status.RestoreID, page, chunk, sha(chunk), pres)
+		if err != nil {
+			return err
+		}
+	}
+	_, err = mgr.Finish(ctx, status.RestoreID, sha(canonical), model.PrincipalRef{Kind: "anonymous", ID: "anonymous"}, model.WriteMeta{Method: "admin.restore.finish", IdempotencyKey: "cccccccccccccccccccccccccccccccc"}, pres)
+	return err
+}
 
 func tamperArchiveSectionBytes(t *testing.T, archiveBytes []byte, mutateLine func(line []byte) []byte) []byte {
 	t.Helper()
@@ -37,6 +107,8 @@ func tamperArchiveSectionBytes(t *testing.T, archiveBytes []byte, mutateLine fun
 	var entries []tarEntry
 	var recordsHash string
 	var recordsSize int64
+	var recordsCount int
+	foundRecords := false
 
 	for {
 		hdr, err := tr.Next()
@@ -50,7 +122,8 @@ func tamperArchiveSectionBytes(t *testing.T, archiveBytes []byte, mutateLine fun
 		if err != nil {
 			t.Fatalf("read tar entry %s: %v", hdr.Name, err)
 		}
-		if hdr.Name == "records.ndjson" {
+		if hdr.Name == "records/native.ndjson" {
+			foundRecords = true
 			lines := bytes.Split(data, []byte("\n"))
 			mutated := false
 			for i, line := range lines {
@@ -64,7 +137,13 @@ func tamperArchiveSectionBytes(t *testing.T, archiveBytes []byte, mutateLine fun
 				}
 			}
 			if !mutated {
-				t.Fatal("failed to locate Format-G section line in records.ndjson")
+				t.Fatal("failed to locate Format-G section line in records/native.ndjson")
+			}
+			recordsCount = 0
+			for _, line := range lines {
+				if len(bytes.TrimSpace(line)) != 0 {
+					recordsCount++
+				}
 			}
 			data = bytes.Join(lines, []byte("\n"))
 			sum := sha256.Sum256(data)
@@ -73,23 +152,20 @@ func tamperArchiveSectionBytes(t *testing.T, archiveBytes []byte, mutateLine fun
 		}
 		entries = append(entries, tarEntry{hdr: *hdr, data: data})
 	}
+	if !foundRecords {
+		t.Fatal("failed to locate records/native.ndjson in dump archive")
+	}
 
-	// Update manifest.json checksum for records.ndjson so tar-level checksum passes
+	// Update manifest.json checksum for records/native.ndjson so tar-level checksum passes
 	// and we specifically prove the Format-G section cryptographic verification rejects it!
 	for i := range entries {
 		if entries[i].hdr.Name == "manifest.json" {
-			var mf map[string]any
+			var mf dumpformat.Manifest
 			if err := json.Unmarshal(entries[i].data, &mf); err != nil {
 				t.Fatalf("decode manifest.json: %v", err)
 			}
-			if files, ok := mf["files"].([]any); ok {
-				for _, f := range files {
-					if fm, ok := f.(map[string]any); ok && fm["path"] == "records.ndjson" {
-						fm["sha256"] = recordsHash
-						fm["bytes"] = recordsSize
-					}
-				}
-			}
+			mf.Files["records/native.ndjson"] = dumpformat.File{SHA256: recordsHash, Size: recordsSize}
+			mf.RecordCount = recordsCount
 			updated, err := json.Marshal(mf)
 			if err != nil {
 				t.Fatal(err)
@@ -142,19 +218,8 @@ func TestFormatGGenesisDumpAndRestoreRoundTrip(t *testing.T) {
 		t.Fatalf("Genesis: %v", err)
 	}
 
-	sourceLocal, err := cli.OpenLocal(ctx, cli.LocalConfig{
-		Project: "fixture", Agent: "dumper", Storage: cli.StorageConfig{Driver: "provided"},
-		PresenceVerifier: trustedPresenceVerifier(),
-		Factory: func(context.Context, cli.StorageConfig) (driver.Store, func() error, error) {
-			return srcStore, srcStore.Close, nil
-		},
-	})
-	if err != nil {
-		_ = srcStore.Close()
-		t.Fatalf("OpenLocal genesis source: %v", err)
-	}
-	archiveBytes, archive := captureDump(t, ctx, sourceLocal.Client)
-	_ = sourceLocal.Close()
+	archiveBytes, archive := dumpStoreDirect(t, ctx, srcStore)
+	_ = srcStore.Close()
 
 	// Restore onto a brand-new Format-G SQLite target!
 	dstStore, err := (sqlite.Driver{}).Open(ctx, driver.Config{
@@ -164,19 +229,11 @@ func TestFormatGGenesisDumpAndRestoreRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open genesis restore target: %v", err)
 	}
-	targetLocal, err := cli.OpenLocal(ctx, cli.LocalConfig{
-		Project: "fixture", Agent: "restorer", Storage: cli.StorageConfig{Driver: "provided"},
-		PresenceVerifier: trustedPresenceVerifier(),
-		Factory: func(context.Context, cli.StorageConfig) (driver.Store, func() error, error) {
-			return dstStore, dstStore.Close, nil
-		},
-	})
-	if err != nil {
+	if err := restoreStoreDirect(t, ctx, dstStore, archiveBytes, archive); err != nil {
 		_ = dstStore.Close()
-		t.Fatalf("OpenLocal genesis target: %v", err)
+		t.Fatalf("restore genesis target: %v", err)
 	}
-	restoreArchive(t, ctx, targetLocal.Client, archiveBytes, archive)
-	_ = targetLocal.Close()
+	_ = dstStore.Close()
 
 	// Cold reopen restored Format-G genesis DB and verify marker + genesis receipt!
 	reopened, err := (sqlite.Driver{}).Open(ctx, driver.Config{DSN: dstPath})
@@ -184,12 +241,16 @@ func TestFormatGGenesisDumpAndRestoreRoundTrip(t *testing.T) {
 		t.Fatalf("cold reopen restored genesis DB: %v", err)
 	}
 	defer reopened.Close()
+	metaR, err := reopened.Meta(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
 	rep, err := gswitch.VerifySwitchTarget(ctx, reopened)
 	if err != nil {
 		t.Fatalf("VerifySwitchTarget restored genesis DB: %v", err)
 	}
-	if !rep.Marker.Genesis || rep.Marker.EnvelopeDigest != genMarker.EnvelopeDigest || rep.Genesis.GenesisDigest != genReceipt.GenesisDigest {
-		t.Fatalf("restored genesis verification mismatch: got %+v", rep)
+	if !rep.Marker.Genesis || rep.Marker.EnvelopeDigest != genMarker.EnvelopeDigest || rep.Marker.Incarnation != metaR.Incarnation || rep.Genesis.Incarnation != metaR.Incarnation || rep.Genesis.OntologyDigest != genReceipt.OntologyDigest {
+		t.Fatalf("restored genesis verification mismatch: got %+v meta=%+v", rep, metaR)
 	}
 }
 
@@ -288,19 +349,8 @@ func TestFormatGSwitchedStoreDumpRestoreAndTamperRejection(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	swLocal, err := cli.OpenLocal(ctx, cli.LocalConfig{
-		Project: "fixture", Agent: "dumper", Storage: cli.StorageConfig{Driver: "provided"},
-		PresenceVerifier: trustedPresenceVerifier(),
-		Factory: func(context.Context, cli.StorageConfig) (driver.Store, func() error, error) {
-			return swStore, swStore.Close, nil
-		},
-	})
-	if err != nil {
-		_ = swStore.Close()
-		t.Fatal(err)
-	}
-	archiveBytes, archive := captureDump(t, ctx, swLocal.Client)
-	_ = swLocal.Close()
+	archiveBytes, archive := dumpStoreDirect(t, ctx, swStore)
+	_ = swStore.Close()
 
 	// 3. Restore onto brand-new Format-G SQLite target via admin.restore!
 	dstStore, err := (sqlite.Driver{}).Open(ctx, driver.Config{
@@ -310,19 +360,11 @@ func TestFormatGSwitchedStoreDumpRestoreAndTamperRejection(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	dstLocal, err := cli.OpenLocal(ctx, cli.LocalConfig{
-		Project: "fixture", Agent: "restorer", Storage: cli.StorageConfig{Driver: "provided"},
-		PresenceVerifier: trustedPresenceVerifier(),
-		Factory: func(context.Context, cli.StorageConfig) (driver.Store, func() error, error) {
-			return dstStore, dstStore.Close, nil
-		},
-	})
-	if err != nil {
+	if err := restoreStoreDirect(t, ctx, dstStore, archiveBytes, archive); err != nil {
 		_ = dstStore.Close()
-		t.Fatal(err)
+		t.Fatalf("restore switched target: %v", err)
 	}
-	restoreArchive(t, ctx, dstLocal.Client, archiveBytes, archive)
-	_ = dstLocal.Close()
+	_ = dstStore.Close()
 
 	// Cold reopen restored switched Format-G DB -> verify Marker, Manifest, Sections, and DualKeyReplayAlias survived intact!
 	reopened, err := (sqlite.Driver{}).Open(ctx, driver.Config{DSN: restoredPath})
@@ -339,9 +381,9 @@ func TestFormatGSwitchedStoreDumpRestoreAndTamperRejection(t *testing.T) {
 		t.Fatal(err)
 	}
 	markerR, hasMarker, err := gedition.ReadMarkerGOnly(ctx, r)
-	if err != nil || !hasMarker || markerR.EnvelopeDigest != swRes.Marker.EnvelopeDigest {
+	if err != nil || !hasMarker || markerR.EnvelopeDigest != swRes.Marker.EnvelopeDigest || markerR.Incarnation != metaR.Incarnation {
 		_ = r.Close()
-		t.Fatalf("restored marker mismatch: found=%v err=%v", hasMarker, err)
+		t.Fatalf("restored marker mismatch: found=%v err=%v marker=%+v meta=%+v", hasMarker, err, markerR, metaR)
 	}
 	manifestR, _, _, err := gswitch.ReadMaterializedSections(ctx, r)
 	if err != nil || manifestR.SwitchID != swRes.SwitchID {
@@ -376,44 +418,17 @@ func TestFormatGSwitchedStoreDumpRestoreAndTamperRejection(t *testing.T) {
 		}
 		return out
 	})
-	tamperedArchive, err := dumpformat.Validate(bytes.NewReader(tamperedBytes))
+	_, err = dumpformat.Validate(bytes.NewReader(tamperedBytes))
 	if err == nil {
 		// Even if tar-level Validate were somehow bypassed, admin.restore MUST reject!
-		badStore := memory.New()
-		badLocal, err := cli.OpenLocal(ctx, cli.LocalConfig{
-			Project: "fixture", Agent: "restorer", Storage: cli.StorageConfig{Driver: "provided"},
-			PresenceVerifier: trustedPresenceVerifier(),
-			Factory: func(context.Context, cli.StorageConfig) (driver.Store, func() error, error) {
-				return badStore, badStore.Close, nil
-			},
-		})
-		if err != nil {
-			t.Fatal(err)
+		badArchive, rErr := dumpformat.Read(bytes.NewReader(tamperedBytes))
+		if rErr != nil {
+			t.Fatalf("expected clean rejection at Validate or Read: %v", rErr)
 		}
-		defer badLocal.Close()
-		// Drive begin/upload/finish and expect error on finish!
-		sum := sha256.Sum256(tamperedBytes)
-		beginResp, bErr := badLocal.Client.Call(ctx, "admin.restore.begin", map[string]any{
-			"manifest":      tamperedArchive,
-			"humanPresence": presence,
-		}, "dddddddddddddddddddddddddddddddd")
-		if bErr == nil {
-			var started struct {
-				RestoreID string `json:"restoreId"`
-			}
-			_ = json.Unmarshal(beginResp.JSON, &started)
-			_, _ = badLocal.Client.Call(ctx, "admin.restore.chunk", map[string]any{
-				"restoreId": started.RestoreID,
-				"offset":    0,
-				"data":      tamperedBytes,
-			}, "")
-			if _, fErr := badLocal.Client.Call(ctx, "admin.restore.finish", map[string]any{
-				"restoreId":     started.RestoreID,
-				"sha256":        hex.EncodeToString(sum[:]),
-				"humanPresence": presence,
-			}, "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"); fErr == nil {
-				t.Fatal("expected admin.restore.finish to reject tampered Format-G section archive")
-			}
+		badStore := memory.New()
+		defer badStore.Close()
+		if fErr := restoreStoreDirect(t, ctx, badStore, tamperedBytes, badArchive); fErr == nil {
+			t.Fatal("expected admin.restore.finish to reject tampered Format-G section archive")
 		}
 		m, _ := badStore.Meta(ctx)
 		if !m.Head.IsZero() {

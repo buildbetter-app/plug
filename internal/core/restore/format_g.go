@@ -1,11 +1,13 @@
 package restore
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"slices"
 
 	"github.com/buildbetter-app/plugs/internal/core/dumpformat"
+	"github.com/buildbetter-app/plugs/internal/core/gedition"
 	"github.com/buildbetter-app/plugs/internal/core/ontology"
 	"github.com/buildbetter-app/plugs/internal/core/ontology/edition2"
 	"github.com/buildbetter-app/plugs/internal/core/pipeline"
@@ -110,6 +112,86 @@ func validateNativeRestoreRecordsFormatG(records []driver.Record) error {
 	}
 	if len(nonBead) > 0 {
 		return service.ValidateNativeRestoreRecords(nonBead)
+	}
+	return nil
+}
+
+// computeReboundFormatGMarkerDigest computes the Format-G edition marker digest
+// after rebinding its Incarnation to the newly restored incarnation, so any
+// accompanying GenesisReceipt can update its FormatGMarkerDigest consistently
+// regardless of record ordering.
+func computeReboundFormatGMarkerDigest(ctx context.Context, records []driver.Record, streamed *dumpformat.NativeHeadStream, incarnation string) (string, error) {
+	var markerDigest string
+	inspect := func(record driver.Record) error {
+		if record.Kind != gedition.MarkerRecordKind || !record.Ref.IsID() || !record.Ref.Branch.IsZero() || record.Ref.ID != gedition.MarkerID {
+			return nil
+		}
+		m, err := gedition.DecodeMarkerGOnly(record.Body)
+		if err != nil {
+			return err
+		}
+		m.Incarnation = incarnation
+		d, err := m.Digest()
+		if err != nil {
+			return err
+		}
+		markerDigest = d
+		return nil
+	}
+	if streamed != nil {
+		if err := visitNativeStreamRecords(ctx, streamed, dumpformat.MaxNativeHeadArchiveBytes, func(record driver.Record, _ uint64) error {
+			return inspect(record)
+		}); err != nil {
+			return "", err
+		}
+		return markerDigest, nil
+	}
+	for _, rec := range records {
+		if err := inspect(rec); err != nil {
+			return "", err
+		}
+	}
+	return markerDigest, nil
+}
+
+// rebindFormatGRecord rebinds the Format-G edition marker (and genesis receipt
+// when present) to the newly restored incarnation while keeping immutable
+// historical switch manifests, section chunks, and dual-key replay aliases intact.
+func rebindFormatGRecord(record *driver.Record, incarnation, reboundMarkerDigest string) error {
+	if record == nil || record.Kind != gedition.MarkerRecordKind || !record.Ref.IsID() || !record.Ref.Branch.IsZero() {
+		return nil
+	}
+	switch record.Ref.ID {
+	case gedition.MarkerID:
+		m, err := gedition.DecodeMarkerGOnly(record.Body)
+		if err != nil {
+			return err
+		}
+		m.Incarnation = incarnation
+		body, err := gedition.EncodeMarker(*m)
+		if err != nil {
+			return err
+		}
+		record.Body = body
+	case gedition.GenesisReceiptID:
+		gr, err := gedition.DecodeGenesisReceipt(record.Body)
+		if err != nil {
+			return err
+		}
+		gr.Incarnation = incarnation
+		if reboundMarkerDigest != "" {
+			gr.FormatGMarkerDigest = reboundMarkerDigest
+		}
+		digest, err := gr.ComputeGenesisDigest()
+		if err != nil {
+			return err
+		}
+		gr.GenesisDigest = digest
+		body, err := gedition.EncodeGenesisReceipt(*gr)
+		if err != nil {
+			return err
+		}
+		record.Body = body
 	}
 	return nil
 }

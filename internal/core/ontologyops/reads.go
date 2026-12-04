@@ -28,7 +28,11 @@ func (s *Service) Describe(ctx context.Context, by model.PrincipalRef, project, 
 	if err != nil {
 		return Result{}, err
 	}
-	result := Result{Revision: src.guard.Revision, Problems: src.problems, Drifted: len(src.problems) != 0}
+	problems := src.problems
+	if problems == nil {
+		problems = []Problem{}
+	}
+	result := Result{Revision: src.guard.Revision, Problems: problems, Drifted: len(src.problems) != 0}
 	if len(src.problems) != 0 {
 		return result, nil
 	}
@@ -112,7 +116,11 @@ func (s *Service) Check(ctx context.Context, by model.PrincipalRef, project stri
 }
 
 func (s *Service) integrity(ctx context.Context, by model.PrincipalRef, r driver.Reader, src source, project string) (CheckResult, error) {
-	result := CheckResult{Problems: src.problems}
+	problems := src.problems
+	if problems == nil {
+		problems = []Problem{}
+	}
+	result := CheckResult{Problems: problems}
 	var problemRefs []model.ResourceRef
 	var problemOverlay string // used only for a single member and a scalar authorizer
 	if len(src.problems) == 0 {

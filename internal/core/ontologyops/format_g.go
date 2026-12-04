@@ -400,7 +400,11 @@ func (s *Service) DescribeTarget(ctx context.Context, by model.PrincipalRef, tar
 		return Result{}, err
 	}
 	targetCopy := *target
-	result := Result{Revision: src.guard.Revision, Target: &targetCopy, Problems: src.problems, Drifted: len(src.problems) != 0}
+	problems := src.problems
+	if problems == nil {
+		problems = []Problem{}
+	}
+	result := Result{Revision: src.guard.Revision, Target: &targetCopy, Problems: problems, Drifted: len(src.problems) != 0}
 	if len(src.problems) != 0 {
 		return result, nil
 	}

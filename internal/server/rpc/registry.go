@@ -54,6 +54,7 @@ type Registry struct {
 	independent    []NodeCatalogSource
 	nodeReferences NodeReferenceService
 	bindings       map[string]binding
+	formatG        bool
 }
 
 func NewRegistry() (*Registry, error) {
@@ -65,14 +66,15 @@ func NewRegistry() (*Registry, error) {
 }
 
 // NewFormatGRegistry creates a registry backed by the Format-G catalog
-// (exposing Format-G parameters such as ontology.* management targets while
-// keeping pre-G unmarked ledgers on UnmarkedCatalog).
+// (exposing Format-G parameters such as ontology.* management targets and
+// node.transition.targetStatus while keeping pre-G unmarked ledgers on
+// UnmarkedCatalog).
 func NewFormatGRegistry() (*Registry, error) {
-	c, err := wire.DefaultCatalog()
+	c, err := wire.FormatGCatalog()
 	if err != nil {
 		return nil, err
 	}
-	return &Registry{catalog: c, bindings: map[string]binding{}}, nil
+	return &Registry{catalog: c, bindings: map[string]binding{}, formatG: true}, nil
 }
 
 // Register binds an actual handler to its authoritative descriptor. An unbound
@@ -145,6 +147,7 @@ func (r *Registry) snapshot() *Registry {
 		catalog: r.catalog, bindings: map[string]binding{},
 		nodeEpoch: r.nodeEpoch, nodeReferences: r.nodeReferences,
 		independent: slices.Clone(r.independent),
+		formatG:     r.formatG,
 	}
 	for n, b := range r.bindings {
 		copy.bindings[n] = b

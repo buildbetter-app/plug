@@ -239,6 +239,24 @@ func loadSourceOntologySnapshot(ctx context.Context, r driver.Reader) (ontology.
 		return ontology.Snapshot{}, false, err
 	}
 	if len(rows) == 0 {
+		page, qErr := r.Query(ctx, driver.Query{Filter: map[string]any{"kind": "ontology"}, Limit: 2})
+		if qErr != nil {
+			return ontology.Snapshot{}, false, qErr
+		}
+		var candidates []driver.Record
+		for _, item := range page.Items {
+			if item.Ref.IsID() && item.Ref.Branch.IsZero() {
+				candidates = append(candidates, item)
+			}
+		}
+		if len(candidates) > 1 {
+			return ontology.Snapshot{}, false, fmt.Errorf("multiple protected ontology sources without a selected source identity")
+		}
+		if len(candidates) == 1 {
+			rows = candidates
+		}
+	}
+	if len(rows) == 0 {
 		snap, problems := ontology.Compile(ontology.DefaultDocument(), nil, nil)
 		if len(problems) != 0 {
 			return ontology.Snapshot{}, false, fmt.Errorf("default ontology compile: %s", problems[0].Message)

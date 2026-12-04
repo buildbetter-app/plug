@@ -97,6 +97,15 @@ func DefaultInitDriverOpener(ctx context.Context, driverName string, cfg driver.
 		if strings.TrimSpace(cfg.DSN) == "" {
 			return nil, nil, errors.New("init: postgres storage requires a DSN")
 		}
+		if cfg.Options != nil && cfg.Options[gedition.OptionFormatEdition] == gedition.EditionG {
+			hasLegacy, err := postgres.HasLegacySchema(ctx, cfg.DSN)
+			if err != nil {
+				return nil, nil, fmt.Errorf("init: inspect postgres legacy schema: %w", err)
+			}
+			if hasLegacy {
+				return nil, nil, errors.New("init: target PostgreSQL database already contains a legacy plug_postgres store; genesis requires an empty target")
+			}
+		}
 		store, err := (postgres.Driver{}).Open(ctx, cfg)
 		if err != nil {
 			return nil, nil, err
@@ -139,6 +148,20 @@ func Init(ctx context.Context, cfg InitConfig) (*gedition.GenesisReceipt, error)
 	}
 	defer func() { _ = closeStore() }()
 
+	// Inspect the target store read-only BEFORE acquiring a writer lease so
+	// idempotent repeats and populated-target refusals perform zero writes.
+	meta, err := store.Meta(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("init: read store metadata: %w", err)
+	}
+	existing, err := inspectInitTarget(ctx, store, meta, cfg, env)
+	if err != nil {
+		return nil, err
+	}
+	if existing != nil {
+		return existing, nil
+	}
+
 	var randBytes [16]byte
 	if _, err := rand.Read(randBytes[:]); err != nil {
 		return nil, fmt.Errorf("init: generate lease holder: %w", err)
@@ -158,12 +181,11 @@ func Init(ctx context.Context, cfg InitConfig) (*gedition.GenesisReceipt, error)
 		cancel()
 	}()
 
-	meta, err := store.Meta(ctx)
+	meta, err = store.Meta(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("init: read store metadata: %w", err)
 	}
-
-	existing, err := inspectInitTarget(ctx, store, meta, cfg, env)
+	existing, err = inspectInitTarget(ctx, store, meta, cfg, env)
 	if err != nil {
 		return nil, err
 	}

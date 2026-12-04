@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/buildbetter-app/plugs/internal/core/dumpformat"
+	"github.com/buildbetter-app/plugs/internal/core/gedition"
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/core/pipeline"
 	"github.com/buildbetter-app/plugs/internal/core/recordimage"
@@ -666,15 +667,30 @@ func (r *markedReplay) rebind(meta driver.Meta) error {
 			entry.Chain = chain
 		}
 	}
+	reboundMarkerDigest, err := computeReboundFormatGMarkerDigest(context.Background(), r.plan.Records, nil, meta.Incarnation)
+	if err != nil {
+		return err
+	}
 	for i := range r.plan.Rows {
 		if r.plan.Rows[i].Record.Ref.ID == scopemigration.MarkerID {
 			r.plan.Rows[i].Record.Body = body
 			r.plan.Versions[i].Body = body
 		}
+		if r.plan.Rows[i].Record.Kind == gedition.MarkerRecordKind && (r.plan.Rows[i].Record.Ref.ID == gedition.MarkerID || r.plan.Rows[i].Record.Ref.ID == gedition.GenesisReceiptID) {
+			if err := rebindFormatGRecord(&r.plan.Rows[i].Record, meta.Incarnation, reboundMarkerDigest); err != nil {
+				return err
+			}
+			r.plan.Versions[i].Body = r.plan.Rows[i].Record.Body
+		}
 	}
 	for i := range r.plan.Records {
 		if r.plan.Records[i].Ref.ID == scopemigration.MarkerID {
 			r.plan.Records[i].Body = body
+		}
+		if r.plan.Records[i].Kind == gedition.MarkerRecordKind && (r.plan.Records[i].Ref.ID == gedition.MarkerID || r.plan.Records[i].Ref.ID == gedition.GenesisReceiptID) {
+			if err := rebindFormatGRecord(&r.plan.Records[i], meta.Incarnation, reboundMarkerDigest); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
