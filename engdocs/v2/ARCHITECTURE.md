@@ -1,334 +1,333 @@
 # Plug v2 — Rust Architecture Specification
 
 > **Status:** Draft Specification (`v2/rust-architecture`)  
-> **Scope:** Clean-room Rust rewrite of Plug, developed on a dedicated branch while the existing Go production server (`:7788`, `:7790`, `plug-ledger-pg17`) continues running undisturbed.
+> **Scope:** Clean-room Rust rewrite of Plug on branch `v2/rust-architecture`. The existing Go production server (`:7788`, `:7790`, `plug-ledger-pg17`) continues running undisturbed. Milestones and implementation are intentionally held off until this architecture specification is locked in.
 
 ---
 
 ## 1. Vision & Core Pillars
 
-Plug v2 is a **domain-agnostic, programmable graph ontology engine** built for humans and AI agents. It enforces hard, introspectable runtime rails—schemas, state machines, edge invariants, authorization rules, obligations, and hooks—inside the server's write path instead of relying on prompt conventions.
+Plug v2 is a **typed, schema-enforced, ACID operational graph kernel** (`plug-kernel`) paired with a **composable standard plugin library** (`plug-std`). Instead of building a custom analytical graph database storage engine or hardcoding domain workflows into the core, Plug delegates ACID storage to **PostgreSQL and SQLite** and enforces runtime rails—schemas, structural edge invariants, authorization, and plugin rules—inside the server's write path.
 
 Five non-negotiable pillars define the architecture:
 
-1. **Unopinionated Graph Ontology Framework:** Two core primitives (`Node` + `Edge`) with zero hardcoded domain concepts. Software engineering, ops orchestration, wedding planning, CRM, or compliance workflows all run on the exact same kernel.
-2. **Plugin-Based Extensibility:** **Authentication**, **Authorization**, **Storage**, and **Event Hooks** are all first-class plugin surfaces behind narrow, stable interfaces designed for rapid third-party integration.
-3. **First-Class `Principal` and `Scope` Node Categories:** Scopes and principals are symmetric, first-class node categories in the graph—subject to schemas, state machines, edges, and queries just like domain entities.
-4. **Multi-Ontology Hosting:** A single Plug deployment hosts multiple isolated **Spaces** (each with its own independent ontology, revision stream, and plugins) as well as **Scope Overlays** within a Space.
-5. **First-Class Templates:** Parameterized subgraph blueprints expand deterministically into a single atomic transaction (`ChangeSet`), passing full schema, guard, edge, and authorization validation all-or-nothing.
+1. **Ultra-Low-Heuristic Graph Kernel (`plug-kernel`):** Bare `Node` + `Edge` primitives with **zero hardcoded domain concepts**—no baked-in state machines, work leases, obligations, attachments, UI surfaces, CRDTs, edge names, or even fixed principal/scope categories in the kernel.
+2. **Flat Trait Composition & `GraphPlugin` Extensibility:** Node types are built by composing flat, collision-checked **Traits** (never class inheritance). `GraphPlugin`s define reusable traits, preset ontology fragments, custom commands (lowered to atomic `ChangeSet`s), in-transaction validators/mutators, and action introspection.
+3. **Five Clean Plugin Surfaces:** **Storage**, **Authentication**, **Authorization**, **Graph**, and **Hooks** sit behind narrow traits across three integration tiers (Native Rust, Out-of-process HTTP/stdio/Unix socket, and Sandboxed WASM via `wasmtime`) so teams can integrate custom plugins quickly.
+4. **Multi-Ontology Hosting:** A single deployment hosts hard-isolated **Spaces** in `plug-kernel` (with `Endpoint::External` for safe external or cross-Space links), plus monotonic **Scope Overlays** inside a Space via `std.scopes`.
+5. **Sensible Defaults Out of the Box (`plug-std`):** The default `plug` binary compiles in `plug-std`—opt-in, swappable `GraphPlugin`s for `std.scopes` (projects-as-nodes), `std.principals`, `std.state_machine`, `std.templates`, `std.artifacts`, `std.threads`, `std.work_lease`, `std.obligations`, `std.cel`, `std.authentication.*`, and optional `std.surfaces` / `std.crdt`.
 
 ---
 
-## 2. System Architecture
+## 2. Three-Layer System Architecture
 
 ```text
   Agents / CLI / Git Worktrees (Stateless)         Web Browsers (Optional `--features web`)
-  POST /v1/rpc | POST /mcp | stdio | .sock         /v1/ws (Delta, Crdt, Presence)
+  POST /v1/rpc | POST /mcp | stdio | .sock         /v1/ws (Delta, Optional CRDT / Surfaces)
                       │                                              │
                       ▼                                              ▼
 ┌────────────────────────────────────────────────────────────────────────────────────────┐
 │                                `plug` (Rust Workspace)                                 │
 │                                                                                        │
-│  1. plug-net          Axum HTTP JSON-RPC + OpenRPC, Ontology-Reflective MCP,           │
-│                       clap CLI, Git-worktree local auto-daemon (.sock)                 │
-│                       #[cfg(feature = "web")] -> /v1/ws + sandboxed UI surfaces        │
+│  Layer 3: plug-net & Domain Packs                                                      │
+│  • Axum HTTP JSON-RPC + OpenRPC 1.3, Ontology/Plugin-Reflective MCP, clap CLI          │
+│  • Git-worktree local auto-daemon (.sock), optional `--features web`                   │
+│  • Domain packs (e.g. software-factory, crm, wedding) = ontology JSON + plugin config  │
 │                                              │                                         │
 │                                  1 unified Command enum                                │
 │                                              ▼                                         │
-│  2. plug-engine       • Multi-Space router (isolated per-space commit sequencers)      │
-│                       • Lock-free snapshot reads & bounded graph queries               │
-│                       • Template expander -> atomic ChangeSet                          │
-│                       • rail.plan (speculative overlay + non-lockout proof)            │
-│                       • rail.apply (human-ratified atomic ontology cutover)            │
-│                       • Generalized obligations (_obligation / _requires / _attests)   │
+│  Layer 2: plug-std (Compiled-In, Opt-In & Swappable Default Plugins)                   │
+│  • std.scopes        std.principals     std.state_machine   std.templates              │
+│  • std.artifacts     std.threads        std.work_lease      std.obligations            │
+│  • std.cel           std.authentication.*                   std.surfaces / std.crdt    │
 │                                              │                                         │
-│  3. plug-rules        • JSON Schema Draft 2020-12 (node fields & edge properties)      │
-│                       • CEL engine (transition guards, before_commit mutators, authz)  │
+│                       5 Stable Plugin Surfaces (plug-plugin-api)                       │
+│  ┌───────────────┬──────────────────┬──────────────────┬──────────────┬─────────────┐  │
+│  │ StorageDriver │ Authentication   │ Authorization    │ GraphPlugin  │ HookPlugin  │  │
+│  │               │ Plugin           │ Plugin           │              │             │  │
+│  └───────┬───────┴────────┬─────────┴────────┬─────────┴──────┬───────┴──────┬──────┘  │
+│          │                └──────────────────┼────────────────┴──────────────┘         │
+│          │                  Tier 1: Native Rust | Tier 2: HTTP/stdio/sock | Tier 3: WASM│
+│          ▼                                   ▼                                         │
+│  Layer 1: plug-kernel (Embeddable Typed, Schema-Enforced, ACID Graph Primitive)        │
+│  • Multi-Space router + single-writer Commit Sequencer (G1–G5)                         │
+│  • Bare Node & Edge + 5 primitive ops (Create/Patch/Delete Node, Link/Unlink Edge)     │
+│  • Flat Trait Composer + JSON Schema Draft 2020-12 + structural edge invariants        │
+│  • Generic composite/unique node_indexes + transactional plugin_state (KV/TTL) + blobs │
+│  • Safe schema evolution: rail.plan (lock-free OverlayReader) & atomic rail.apply       │
 │                                              │                                         │
-│  4. plug-plugin-api   Stable 4-surface extension traits + 3-tier plugin runtime:       │
-│                       ┌──────────────┬──────────────┬───────────────┬──────────────┐   │
-│                       │ AuthnPlugin  │ AuthzPlugin  │ StorageDriver │  HookPlugin  │   │
-│                       └──────┬───────┴──────┬───────┴───────┬───────┴──────┬───────┘   │
-│                              │              │               │              │           │
-│                              ▼              ▼               ▼              ▼           │
-│                       Built-in Rust | Out-of-process HTTP/stdio/sock | WASM (wasmtime) │
-│                                                             │                          │
-│  5. Storage Drivers   ┌─────────────────┬───────────────────┴──┬───────────────────┐   │
-│     (M1 Ships First)  │   PostgreSQL    │        SQLite        │  InMemory (tests) │   │
-│                       └─────────────────┴──────────────────────┴───────────────────┘   │
-│                       (Future plugins: SlateDB/S3, Turso/libSQL, MySQL, etc.)          │
+│                                              ▼                                         │
+│  Layer 0: Storage Drivers (Ship First)                                                 │
+│  ┌─────────────────────────┬─────────────────────────┬──────────────────────────────┐  │
+│  │       PostgreSQL        │         SQLite          │      InMemory (tests)        │  │
+│  └─────────────────────────┴─────────────────────────┴──────────────────────────────┘  │
 └────────────────────────────────────────────────────────────────────────────────────────┘
 ```
 
-### Cargo Workspace Layout & Fast Dev DX
+### Planned Cargo Workspace Layout (Embeddable Core)
 
-Splitting the codebase into a small, acyclic Cargo workspace gives third-party Rust plugin authors a tiny zero-I/O API crate (`plug-plugin-api`) without pulling in Axum or SQL drivers, while allowing Cargo to compile crates in parallel:
+`plug-kernel` plus a storage driver (`plug-store-sqlite` or `plug-store-postgres`) can be embedded directly as a standalone typed, ACID graph library with zero HTTP/MCP dependencies:
 
 ```text
 plug/
 ├── Cargo.toml                  # Workspace root
 ├── .cargo/config.toml          # Optional fast dev DX: cranelift codegen + lld/mold linker
 ├── crates/
-│   ├── plug-model/             # Pure zero-I/O types: Node, Edge, OntologyDocument, Template, Command, ApiError
-│   ├── plug-plugin-api/        # Traits & wire contracts: StorageDriver, AuthnPlugin, AuthzPlugin, HookPlugin
-│   ├── plug-rules/             # jsonschema + CEL compiler/evaluator + template expander
+│   ├── plug-model/             # Zero-I/O types: Node, Edge, TraitDef, OntologyDocument, Command, ApiError
+│   ├── plug-plugin-api/        # 5 extension traits & wire contracts (Storage, Authentication, Authorization, Graph, Hook)
 │   ├── plug-store-sqlite/      # SQLite StorageDriver (WAL, local single-file & auto-daemon)
-│   ├── plug-store-postgres/    # PostgreSQL StorageDriver (production multi-client, advisory fencing)
-│   ├── plug-engine/            # Multi-space router, Commit Sequencer, rail.plan/apply, obligations, outbox
-│   ├── plug-plugins/           # Built-in plugins (OIDC, API keys, WebAuthn, CEL authz, HTTP/stdio/WASM loaders)
-│   ├── plug-net/               # Axum HTTP/OpenRPC, MCP, local .sock daemon, optional `--features web`
+│   ├── plug-store-postgres/    # PostgreSQL StorageDriver (production multi-client, MVCC + advisory fencing)
+│   ├── plug-kernel/            # Multi-Space Commit Sequencer, Trait composer, schema/edge enforcement, rail.plan/apply
+│   ├── plug-std/               # Compiled-in standard Graph/Authentication/Authorization plugins (all opt-in/swappable)
+│   ├── plug-plugins/           # Tier 2 HTTP/stdio/sock JSON-RPC loaders & Tier 3 wasmtime WASM host
+│   ├── plug-net/               # Axum HTTP/OpenRPC, MCP reflection, local .sock daemon, optional `--features web`
 │   └── plug-cli/               # Single `plug` binary (server, daemon, mcp, CLI)
-└── tests/                      # Generic StorageConformance suite, simulation tests, E2E scenarios
+└── tests/                      # StorageConformance suite, simulation tests, E2E scenarios
 ```
 
-**Compiler & DX Strategy:**
-- **Dev builds:** Opt-in `.cargo/config.toml` profile supporting `rustc_codegen_cranelift` (`-Z codegen-backend=cranelift` on nightly) plus `lld`/`mold` for fast incremental rebuilds during local development.
-- **Release builds:** Standard stable Rust + LLVM optimizations for production binaries.
-- **WASM plugin execution:** `wasmtime` (which uses Cranelift internally to JIT-compile WebAssembly modules in milliseconds with strict fuel/memory sandboxing).
+**Compiler & Runtime DX:**
+- **Dev builds:** Opt-in `.cargo/config.toml` supporting `rustc_codegen_cranelift` + `lld`/`mold` for fast incremental rebuilds.
+- **Release builds:** Standard stable Rust + LLVM optimizations.
+- **Tier 3 WASM sandboxing:** `wasmtime` (Cranelift JIT) with strict CPU fuel limits, memory caps, and zero ambient I/O.
 
 ---
 
-## 3. Core Graph Data Model (`plug-model`)
+## 3. Layer 1 — The Irreducible Graph Kernel (`plug-model` & `plug-kernel`)
 
-Everything in Plug—domain entities, scopes, principals, obligations, templates, and UI surfaces—is represented with **two primitives**: `Node` and `Edge`.
+Everything in the graph is represented with **two bare primitives** (`Node` and `Edge`). The kernel carries **zero** hardcoded domain fields (`state`, `slug`, `name`, `scope`, `attachments`, `work_lease`, `_obligation`, `_surface`).
 
-### 3.1 `Node` and `Edge`
+### 3.1 `Node`, `Edge`, and `Endpoint`
 
 ```rust
 pub struct SpaceId(pub CompactString);    // ^[a-z0-9][a-z0-9_-]{1,62}$
 pub struct NodeId(pub Ulid);              // Immutable 16-byte ULID
 pub struct Revision(pub u64);             // 0 = empty space; monotonic +1 per Commit
 pub struct Digest(pub [u8; 32]);          // BLAKE3-256
+pub struct ActorId(pub CompactString);    // Opaque canonical audit ID from AuthenticationPlugin
 
 pub struct Node {
     pub id: NodeId,
     pub space_id: SpaceId,
     pub node_type: TypeKey,
-    pub name: String,
-    pub slug: Option<CompactString>,      // Unique within space_id when present
-    pub state: StateKey,
-    pub scope: Option<NodeId>,            // Home scope node (must have category == Scope)
-    pub fields: serde_json::Map<String, serde_json::Value>, // JSON Schema Draft 2020-12
-    pub attachments: Vec<Attachment>,
+    pub fields: serde_json::Map<String, serde_json::Value>, // Validated by composed JSON Schemas
     pub rev: Revision,                    // Last revision that mutated this node
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
-    pub created_by: PrincipalRef,
+    pub created_by: ActorId,
 }
 
 pub enum Endpoint {
-    Local(NodeId),                        // Node inside the same Space
-    External(CompactString),              // Cross-space URI, GitHub PR URL, external ID
+    Local(NodeId),                        // Node inside the SAME Space (full referential integrity)
+    External(CompactString),              // Opaque external URI / cross-Space ref (never touches other Spaces)
 }
 
 pub struct Edge {
     pub space_id: SpaceId,
     pub from: NodeId,
     pub kind: EdgeKindKey,
-    pub to: Endpoint,                     // Composite PK: (space_id, from, kind, to)
+    pub to: Endpoint,                     // Composite PK: (space_id, from, kind, to_kind, to_id)
     pub props: serde_json::Map<String, serde_json::Value>,
     pub rev: Revision,
     pub created_at_ms: i64,
 }
 ```
 
-Using `(space_id, from, kind, to)` as the natural composite primary key for edges eliminates synthetic edge IDs, enforces pair uniqueness automatically, and makes `unlink` O(1).
+Using `(space_id, from, kind, to_kind, to_id)` as the natural composite primary key for edges eliminates synthetic edge IDs, enforces pair uniqueness automatically, prevents collisions between `Local` and `External` spellings, and makes `unlink` O(1).
 
-### 3.2 First-Class `Principal` and `Scope` Node Categories
+### 3.2 Flat Trait Composition & Structural Edge Invariants
 
-Every `NodeTypeDef` declares an explicit `category`:
+Instead of monolithic type structs with hardcoded flags or class inheritance, `NodeTypeDef` uses **flat Trait composition** (similar to Rust traits / ECS components):
 
 ```rust
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum NodeCategory {
-    Entity,     // Ordinary domain records (issue, change, vendor_contract, guest, ...)
-    Scope,      // Partition / containment boundary (project, workstream, environment, wedding, ...)
-    Principal,  // Actor / identity in the graph (human, agent, ci_verifier, couple, vendor, ...)
+pub struct TraitDef {
+    pub key: TraitKey,                    // e.g. "std.stateful", "std.scope", "std.blob_backed"
+    pub owner_plugin: Option<PluginId>,   // None for pure declarative schema traits
+    pub config_schema: serde_json::Value, // JSON Schema for per-use `TraitUse.config`
+    pub fields_schema: serde_json::Value, // JSON Schema fragment contributed to composed nodes
+    pub owned_fields: Vec<CompactString>, // Field keys exclusively written/validated by this trait (disjoint)
+    pub indexes: Vec<IndexDef>,           // Secondary / unique indexes contributed automatically
+}
+
+pub struct TraitUse {
+    pub trait_key: TraitKey,
+    #[serde(default)]
+    pub config: serde_json::Value,
+}
+
+pub struct NodeTypeDef {
+    pub display_name: String,
+    #[serde(default)]
+    pub compose: Vec<TraitUse>,           // Flat composition; field/ownership collisions rejected at compile time
+    #[serde(default)]
+    pub fields_schema: serde_json::Value, // Type-specific JSON Schema Draft 2020-12
+    #[serde(default)]
+    pub indexes: Vec<IndexDef>,           // Declared secondary or unique indexes
+}
+
+pub struct IndexDef {
+    pub name: CompactString,
+    /// Ordered key paths: `fields.<json_path>` and/or system metadata
+    /// (`$created_at_ms`, `$updated_at_ms`, `$created_by`, `$node_type`).
+    pub keys: Vec<CompactString>,
+    #[serde(default)]
+    pub unique: bool,                     // Enforced atomically within space_id
+}
+
+pub struct EdgeTypeDef {
+    #[serde(default)]
+    pub from_types: Vec<TypeKey>,         // Allowed source node types
+    #[serde(default)]
+    pub from_traits: Vec<TraitKey>,       // Allowed source traits (any node composing the trait)
+    #[serde(default)]
+    pub to_types: Vec<TypeKey>,           // Allowed local target node types
+    #[serde(default)]
+    pub to_traits: Vec<TraitKey>,         // Allowed local target traits
+    #[serde(default)]
+    pub allow_external: bool,             // Permits Endpoint::External
+    pub external_pattern: Option<String>, // Optional regex validating External URI format
+    #[serde(default)]
+    pub acyclic: bool,                    // Enforced by kernel on LinkEdge (bounded traversal)
+    pub max_out: Option<u32>,
+    pub max_in: Option<u32>,
+    pub on_delete: OnDeletePolicy,        // Restrict | Detach | Cascade (bounded by tx op limit)
+    #[serde(default)]
+    pub props_schema: serde_json::Value,  // JSON Schema Draft 2020-12 for edge.props
 }
 ```
 
-This makes **scopes** and **principals** completely symmetric in the kernel:
+**Key properties of Trait Composition:**
+- **Zero inheritance diamonds:** Composition is flat. At ontology compile time (`rail.plan`), the kernel merges `fields_schema` fragments conjunctively (`allOf`), verifies `owned_fields` are disjoint, and calls every referenced `GraphPlugin::validate_ontology`.
+- **Edges target traits or concrete types:** An edge like `attached_to` (`to_traits: ["std.attachable"]`) or `discusses` (`to_traits: ["std.commentable"]`) works automatically with any future node type that composes that trait.
+- **Indexed metadata for fast chronological queries:** Allowing `$created_at_ms` / `$created_by` inside composite `IndexDef`s lets plugins get O(log N + K) chronological pagination (e.g. `["fields.thread_id", "$created_at_ms"]`) with zero custom SQL.
+- **Bounded cascading deletes:** `OnDeletePolicy::Cascade` lets owned subgraphs (e.g. comments inside a deleted thread) clean up atomically inside one transaction, subject to the per-transaction op cap and `AuthorizationPlugin` checks on every cascaded target.
 
-| Capability | `category: scope` | `category: principal` |
-|---|---|---|
-| **Graph representation** | Ordinary `Node` with custom `fields_schema`, states, transitions, and edges. | Ordinary `Node` with custom `fields_schema`, states, transitions, and edges. |
-| **Category config** | `scope_config: { active_states, allow_nesting, hierarchy_edge?, allow_overlay }` | `principal_config: { authenticatable, active_states, human_presence_capable }` |
-| **Containment / Relations** | Nodes point to their home scope via `node.scope = Some(scope_id)`. Nested scopes use declared acyclic edges (e.g. `subscope`). | Group membership (`member_of`), delegation (`sponsored_by`), and team ownership use declared acyclic `principal_relations` edges. |
-| **Runtime enforcement** | Setting `node.scope` requires the target node's type to have `category == Scope` and be in an `active_state`. | Authenticating into a principal requires `authenticatable == true` and an `active_state`. Revoking/disabling a principal node immediately blocks future writes and emits a policy barrier. |
-| **Special kernel bindings** | Scopes may attach an `OntologyOverlay` scoped to their subtree. | Protected `_identity_binding` records map `(authn_plugin_id, external_sub) -> PrincipalNodeId`, decoupling identity providers from ontology types. |
+### 3.3 Five Primitive Graph Operations (`ChangeSet`)
 
-### 3.3 Reserved System Types (`_` Prefix)
+Every write—whether direct `ApplyTx` or lowered from a `GraphPlugin` command—commits through **one atomic `ChangeSet`** (capped at 1,000 ops) with optional CAS `Precondition`s and `IdempotencyKey`:
 
-Prefixes starting with `_` are owned by the kernel so user ontologies cannot collide with or forge them:
+```rust
+pub enum Op {
+    CreateNode { temp_key: Option<CompactString>, node_type: TypeKey, fields: JsonMap },
+    PatchNode  { target: NodeRef, fields: JsonMap }, // JSON null removes a field
+    DeleteNode { target: NodeRef },
+    LinkEdge   { from: NodeRef, kind: EdgeKindKey, to: EndpointInput, props: JsonMap },
+    UnlinkEdge { from: NodeRef, kind: EdgeKindKey, to: EndpointInput },
+}
+```
 
-- **`_obligation`**, **`_requires`**, **`_attests`**: Generalized approvals/gates. Transitions declaring `requires_obligations: ["deploy_review"]` require the attached `_obligation` node's status to be `satisfied`. Attestations support `eligible_principal_types`, `min_approvals`, `distinct_sponsors` (walking `sponsored_by` edges so 5 agents under 1 human count as 1 approval), `exclude_creator`, `veto_on_any_reject`, and `require_human_presence`.
-- **`_identity_binding`**: Maps external authn credentials to a `Principal` node. Protected from `tx.apply`.
-- **`_template`**: Optional graph-stored template definitions (in addition to ontology-embedded templates), governed via `rail.apply`.
-- **`_surface`**: Optional UI surface definitions (declarative view specs or content-addressed UI bundles) updated atomically alongside ontology changes via `rail.apply`.
+### 3.4 Safe Ontology Evolution (`rail.plan` & `rail.apply`)
 
-### 3.4 What Is CEL (Common Expression Language)?
-
-Plug uses **CEL** (Google's [Common Expression Language](https://cel.dev), via the Rust `cel` crate) as its built-in, zero-dependency expression language for:
-
-1. **Transition guards** (e.g., `open_incoming_edges('blocks') == 0` or `node.fields.quoted_cents <= scope.fields.total_budget_cents`),
-2. **Built-in `before_commit` mutators & assertions** (e.g., `remaining_cents = node.fields.quoted_cents - node.fields.deposit_paid_cents`),
-3. **Default authorization rules** (e.g., `principal.type == 'vendor' && action in ['read', 'attest'] && has_edge(node.id, 'assigned_to', principal.id)`),
-4. **Template parameter expressions** (computing field values and conditional node inclusion during template expansion).
-
-**Why CEL instead of a full scripting language or bespoke DSL?**
-- **Non-Turing-complete & guaranteed to terminate:** No unbounded loops, no recursion, no filesystem/network I/O—safe to compile and execute inline inside the write path in microseconds.
-- **One language everywhere:** Guards, field derivations, templates, and default authorization share one familiar C/JS-like expression syntax with strongly typed graph helpers (`has_edge`, `open_incoming_edges`, `edge_count`, `in_group`, `in_scope`, `obligation_satisfied`).
-- **Strictly optional for authorization and hooks:** Because `AuthzPlugin` and `HookPlugin` are plugin interfaces, teams that prefer OPA, Cedar, TypeScript/Python webhooks, or WASM plugins can plug those in alongside or instead of CEL.
+- **`rail.plan` (non-blocking dry run):** Wraps any `StorageDriver`'s point-in-time `StorageReader` snapshot in an in-memory `OverlayReader` (holding staged overwrites and tombstones in `BTreeMap`s). It compiles the candidate `OntologyDocument`, runs `GraphPlugin::validate_ontology` on all enabled plugins, simulates migrations/re-validations on affected nodes and edges, and runs a **non-lockout proof** (verifying via `AuthorizationPlugin` that the calling `ActorContext` retains `rail_plan` and `rail_apply` under the candidate ontology)—without writing a single row or blocking live traffic.
+- **`rail.apply` (atomic cutover):** Verifies `expected_rev` + `plan_digest`, checks `AuthorizationPlugin`, invokes `GraphPlugin::before_rail_apply` (where plugins such as `std.principals` can require a verified human-presence nonce), and commits the new `OntologyDocument` + `ontology_rev` atomically inside one `CommitBatch`.
 
 ---
 
 ## 4. Multi-Ontology Hosting
 
-A single Plug server hosts arbitrary, unrelated domains side-by-side through a two-level hierarchy:
+### Level 1 — Spaces (Kernel-Enforced Hard Multi-Tenant Isolation)
 
-### Level 1 — Spaces (Hard Multi-Tenant Isolation)
+- Each **Space** (`space_id`) has its own:
+  - Independent `OntologyDocument` (`format: "plug.ontology/2"`) and `ontology_rev`,
+  - Gapless revision stream (`rev = 0, 1, 2, ...`) and `incarnation`,
+  - Isolated `nodes`, `edges`, `node_indexes`, `plugin_state`, and plugin bindings (while sharing the server's `StorageDriver` and optional default `AuthenticationPlugin`s).
+- **Zero accidental cross-ontology leakage:** Every storage query, index scan, and edge traversal is partitioned by `space_id`. Unrelated domains (e.g. `buildbetter-eng` and `alice-wedding`) run side-by-side in one Postgres database or SQLite data directory with complete isolation.
+- **Explicit external & cross-Space links (`Endpoint::External`):**
+  - When an `EdgeTypeDef` sets `allow_external: true` (with optional `external_pattern`), edges may target opaque strings such as `https://github.com/org/repo/pull/514` or `plug://<other_space>/<node_id>`.
+  - `Endpoint::External` **never** queries another Space, creates cross-tenant foreign keys, leaks target existence, or requires distributed commits. Clients authorized in both Spaces resolve `plug://` URIs at the application layer.
 
-- Each **Space** (`space_id`) has:
-  - Its own independent root `OntologyDocument` (`format: "plug.ontology/2"`) and `ontology_rev`,
-  - Its own gapless revision stream (`rev = 0, 1, 2, ...`) and `incarnation`,
-  - Its own `NodeId` / `slug` uniqueness namespace,
-  - Its own configured `AuthzPlugin` policies and `HookPlugin` bindings (while sharing the server's `StorageDriver` and optional global `AuthnPlugin` providers).
-- **Zero accidental cross-ontology leakage:** Every storage query, index scan, and edge traversal is partitioned by `space_id`. A software engineering space (`buildbetter-eng`) and a wedding planning space (`alice-wedding`) can live in the same Postgres database (or separate SQLite files under one data directory) without ever seeing each other's types or nodes.
-- **Explicit cross-space links:** When two spaces *do* want to reference each other, they use `Endpoint::External("plug://<other_space>/<node_id>")`.
+### Level 2 — Scope Overlays (Delivered by `std.scopes`)
 
-### Level 2 — Scope Overlays (Specialization Within a Space)
-
-- Inside a Space, any `Scope` node (whose `ScopeTypeDef.allow_overlay == true`) may attach an `OntologyOverlay` via `rail.apply`.
-- **What an overlay may do:**
-  - Add new `Entity` node types, `edge_types`, `templates`, `before_commit` hooks, and `after_commit` hooks for nodes inside that scope subtree.
-  - Extend or narrow fields/guards on existing entity types within that scope.
-  - Add stricter `Forbid` authorization rules scoped to that subtree.
-- **Security boundary:** An overlay can **never** redefine Space-level `principal_types`, weaken `principal_relations`, or grant `Permit` rules that bypass Space-level authorization.
+Inside a single Space, teams that share nodes/edges can specialize subsets of the graph via **`std.scopes`** without complicating `plug-kernel`:
+- Any node composing `std.scope` with `allow_overlay: true` may attach an `OntologyOverlay` via `rail.apply`.
+- **Strict monotonicity invariant:** Overlays may only **add** traits, `allOf` schema narrowings, templates, scoped hooks, or **`Deny` (`Forbid`) authorization rules** to nodes within that scope subtree.
+- **Security boundary:** An overlay can **never** weaken Space-level schemas, shadow existing trait/type names, or grant `Allow` (`Permit`) authorization rules that bypass Space-level policies. Moving a node between scopes re-validates the node against the destination scope's effective composed schema.
 
 ---
 
-## 5. First-Class Templates
+## 5. The Five Plugin Surfaces & Three Integration Tiers (`plug-plugin-api`)
 
-Templates let humans and agents stamp out validated, multi-node subgraphs (e.g., a BuildBetter release checklist with gates + work items, or a wedding vendor onboarding bundle) in **one atomic, idempotent commit**.
+### 5.1 Plugin Surfaces
 
-### 5.1 `TemplateDef` Schema
+| Surface | Kernel Trait | Responsibility |
+|---|---|---|
+| **1. Storage** | `StorageDriver` | Durable snapshots, atomic multi-record `CommitBatch` (nodes, edges, indexes, `plugin_state`, revisions, idempotency), content-addressed `blobs`, writer epoch fencing. |
+| **2. Authentication** | `AuthenticationPlugin` | Verifies credentials on incoming requests and resolves an opaque `ActorContext` + `TokenCaveats`. |
+| **3. Authorization** | `AuthorizationPlugin` | Decides `Allow` / `Deny(reason)` / `Abstain` for every read, write op, custom command, and rail action under default-deny semantics. |
+| **4. Graph** | `GraphPlugin` | Extends the graph model itself: contributes `TraitDef`s, preset ontology fragments, custom commands lowered to `ChangeSet`, in-tx `before_commit` validators/mutators, and `introspect_actions`. |
+| **5. Hooks** | `HookPlugin` | Lifecycle reactions: `admission` (pre-tx external checks/patches with CAS preconditions) and `after_commit` (durable async event delivery with checkpoints & DLQ). |
 
-Templates live in `OntologyDocument.templates` (or Scope Overlays) and are versioned and ratified via `rail.plan` / `rail.apply`:
+### 5.2 `GraphPlugin` Trait Boundary
 
 ```rust
-pub struct TemplateDef {
-    pub id: TemplateKey,                                // e.g. "release_train", "bug_triage"
-    pub display_name: String,
-    pub description: String,
-    pub target_scope_types: Vec<TypeKey>,               // Empty = any scope or unscoped
-    pub params_schema: serde_json::Value,               // JSON Schema Draft 2020-12
-    pub nodes: Vec<TemplateNodeSpec>,                   // Max 200 expanded nodes per call
-    pub edges: Vec<TemplateEdgeSpec>,
-}
+#[async_trait]
+pub trait GraphPlugin: Send + Sync {
+    /// Static manifest: traits, default ontology fragments (types/edges/templates), and custom commands.
+    fn manifest(&self) -> GraphPluginManifest;
 
-pub struct TemplateNodeSpec {
-    pub temp_key: CompactString,                        // e.g. "$release" or "$gate_{item.name}"
-    pub for_each: Option<String>,                       // Optional CEL expr evaluating to a list
-    pub when: Option<String>,                           // Optional CEL bool predicate
-    pub node_type: TypeKey,
-    pub name_expr: String,                              // CEL string expression
-    pub slug_expr: Option<String>,
-    pub initial_state: Option<StateKey>,
-    pub fields_exprs: BTreeMap<CompactString, String>,  // field -> CEL expr over params, scope, principal, item
-}
+    /// Validates trait configs and composed node types during `rail.plan` / ontology compilation.
+    fn validate_ontology(&self, ctx: &OntologyCompileCtx) -> Result<(), OntologyError>;
 
-pub struct TemplateEdgeSpec {
-    pub from: CompactString,                            // "$temp_key" or CEL expr resolving to NodeId
-    pub kind: EdgeKindKey,
-    pub to: CompactString,                              // "$temp_key" or CEL expr resolving to Endpoint
-    pub for_each: Option<String>,
-    pub when: Option<String>,
-    pub props_exprs: BTreeMap<CompactString, String>,
+    /// Runs inside the Commit Sequencer on affected nodes/edges before storage commit.
+    /// Sees `(old_node, new_node)` diffs, may compute `owned_fields`, enforce invariants,
+    /// and read/write transactional `plugin_state` (KV + TTL).
+    fn before_commit(&self, ctx: &mut CommitCtx) -> Result<(), ApiError>;
+
+    /// Optional gate executed atomically during `rail.apply` (e.g. human-presence verification).
+    fn before_rail_apply(&self, _ctx: &mut RailApplyCtx) -> Result<(), ApiError> { Ok(()) }
+
+    /// Lowers a plugin-defined custom command (e.g. `transition`, `lease.claim`, `template.apply`)
+    /// into primitive `ChangeSet` ops + optional transactional `plugin_state` ops.
+    async fn handle_command(&self, ctx: &CommandCtx, cmd: PluginCommand) -> Result<PluginCommandPlan, ApiError>;
+
+    /// Exposes valid actions & unmet preconditions for `AvailableActions` and MCP reflection.
+    fn introspect_actions(&self, ctx: &IntrospectCtx) -> Vec<ActionAvailability>;
 }
 ```
 
-### 5.2 Atomic Execution (`Command::ApplyTemplate`)
+### 5.3 Three Integration Tiers (Optimized for Fast Onboarding)
 
-```rust
-Command::ApplyTemplate {
-    space_id: SpaceId,
-    template_id: TemplateKey,
-    scope: Option<NodeId>,
-    params: serde_json::Value,
-    idempotency_key: IdempotencyKey,
-    dry_run: bool,
-}
-```
-
-1. Validate `params` against `TemplateDef.params_schema` (Draft 2020-12).
-2. Check caller authorization (`action = "template_apply"`, target scope) and `target_scope_types`.
-3. Deterministically expand `nodes` and `edges` (evaluating `for_each`, `when`, and field CEL expressions) into a single standard `ChangeSet` of `Op::CreateNode` + `Op::LinkEdge` using `$temp_key` `NodeRef`s (capped at 200 nodes / 1,000 ops).
-4. Submit that `ChangeSet` through the **exact same Commit Sequencer** as `ApplyTx`.
-   - Every expanded node and edge is validated against `fields_schema`, `before_commit` mutators, CEL guards, edge constraints, and per-op authorization.
-   - If *any* node or edge fails validation or authz, **zero** records are written and the caller gets structured diagnostics with the failing `$temp_key` and hint.
-   - Supports `dry_run: true` to preview the expanded subgraph before committing.
-
----
-
-## 6. Plugin System (`plug-plugin-api` & `plug-plugins`)
-
-Plug's core kernel defines **four clean plugin surfaces** and **three integration tiers** so anyone can drop in custom behavior using whichever method is fastest for them.
-
-### 6.1 The Four Plugin Surfaces
-
-| Surface | Kernel Trait | What It Controls | Built-In Defaults |
+| Tier | Execution Model | Best For | Lock-Safety Rule |
 |---|---|---|---|
-| **1. Storage** | `StorageDriver` | Durable reads/writes, transactions, revision log, indexes, leases, blobs, writer fencing. | **PostgreSQL**, **SQLite**, **InMemory** |
-| **2. Authentication** | `AuthnPlugin` | Verifying credentials on incoming requests and resolving `PrincipalContext` + `TokenCaveats` + optional `HumanPresenceProof`. | **Anonymous Loopback**, **OIDC / JWT**, **Scoped API Keys**, **WebAuthn Presence** |
-| **3. Authorization** | `AuthzPlugin` | Deciding `Allow` / `Deny(reason)` for `(principal, action, resource, scope, graph_reader)` with default-deny semantics. | **Built-in CEL Policy Evaluator** (`forbid` > `permit`) |
-| **4. Event Hooks** | `HookPlugin` | Three lifecycle points: (a) `before_commit` in-tx field mutators/validators, (b) `admission` pre-tx external checks/patches, (c) `after_commit` durable async event delivery. | **CEL `before_commit`**, **HTTP Admission Webhooks**, **Durable HMAC `after_commit` Webhooks** |
+| **Tier 1: Native Rust Crate** | Compiled in (zero serialization overhead). | `StorageDriver` (Postgres, SQLite), `plug-std` defaults, high-throughput plugins. | May run synchronously inside Commit Sequencer (`before_commit`, in-tx `AuthorizationPlugin`). |
+| **Tier 2: Out-of-Process (HTTP, Stdio, or Unix Socket)** | Tiny JSON-RPC 2.0 service (`plug.plugin/1`) in **any language** (~30 lines of TS/Python/Go). HTTPS calls are HMAC-signed + SSRF-guarded. | Fastest onboarding for custom `Authentication`, external `Authorization` (OPA, Cedar, SpiceDB, OpenFGA), `admission` checks, custom `handle_command`, and `after_commit` sinks. | **Never runs under a DB write lock.** Evaluates against a lock-free snapshot and attaches `Precondition`s (`ontology_rev` + node `rev`s) for automatic CAS retry. |
+| **Tier 3: Sandboxed WASM Component (`wasmtime`)** | `.wasm` module matching `plug-plugin.wit`, Cranelift-JIT compiled with strict CPU fuel & memory caps and zero ambient I/O. | Portable, sub-millisecond in-process custom `GraphPlugin::before_commit` mutators/validators or custom `AuthorizationPlugin`s distributed as single artifacts. | Bounded fuel/memory; safe inside Commit Sequencer. |
 
-### 6.2 Three Integration Tiers (Optimized for Fast Onboarding)
-
-The kernel talks only to the four Rust traits above. Plugin authors choose the tier that best matches their speed, language, and latency needs:
-
-| Tier | How a Plugin Runs | Best For | Authoring Effort |
-|---|---|---|---|
-| **Tier 1: Native Rust Crate** | Compiled in (or feature-flagged in Cargo workspace) implementing `plug-plugin-api` traits directly. | **Storage drivers** (Postgres, SQLite, future SlateDB/Turso) and high-throughput built-ins (CEL, OIDC, API keys). | Medium (Rust trait impl; zero serialization overhead) |
-| **Tier 2: Out-of-Process Plugin (HTTP or Local Stdio / Unix Socket)** | A tiny JSON-RPC 2.0 service (`plug.plugin/1`) in **any language** (TypeScript, Python, Go, Rust). Runs as a remote HTTPS service (HMAC-signed + SSRF-guarded) or a local child process/sidecar over stdio/Unix socket. | **Fastest onboarding for 90% of custom authn, authz (e.g. OPA/Cedar/SpiceDB), admission checks, and event sinks.** | **~30 lines of code, zero Rust/WASM toolchain needed** |
-| **Tier 3: Sandboxed WASM Component (`wasmtime`)** | WebAssembly Component Model (`.wasm` matching `plug-plugin.wit`), JIT-compiled via `wasmtime` (Cranelift backend) with strict CPU fuel & memory caps and zero ambient I/O. | Portable, sub-millisecond in-process custom `before_commit` mutators, custom `authz` evaluators, or self-contained ontology bundles distributed as a single artifact. | Low–Medium (Rust, Go/TinyGo, JS/ComponentizeJS, Python/componentize-py) |
-
-**Lock-Safety Invariant for External Plugins:**
-- Synchronous Tier 2 plugins (`AuthnPlugin`, external `AuthzPlugin`, `admission` hooks) **never run while holding a database transaction lock**.
-- For `admission` hooks, the engine runs the plugin against a snapshot read, receives any allowed patches (restricted to the hook's declared `owns` fields), and attaches `Precondition { target, rev }` before entering the Commit Sequencer. If a concurrent writer mutated the node in the meantime, the sequencer cleanly returns `PreconditionFailed` for automatic CAS retry.
-
-### 6.3 Example Plugin Configuration (`plug.toml`)
+### 5.4 Example Configuration (`plug.toml`)
 
 ```toml
 [storage]
 driver = "postgres"                 # "postgres" | "sqlite" | "memory"
 url = "${PLUG_DATABASE_URL}"
 
-[[plugins.authn]]
+[[plugins.authentication]]
 id = "corp-oidc"
 kind = "builtin.oidc"
 issuer = "https://accounts.example.com"
 audience = "plug-prod"
 
-[[plugins.authn]]
+[[plugins.authentication]]
 id = "api-keys"
 kind = "builtin.api_key"
 
-[[plugins.authn]]
+[[plugins.authentication]]
 id = "custom-sso"
 kind = "http"                       # Tier 2: any language over HTTP or stdio/unix socket
-endpoint = "https://auth-bridge.internal/plug/authn"
+endpoint = "https://auth-bridge.internal/plug/authentication"
 timeout_ms = 1000
 
-[plugins.authz]
-mode = "chain"                      # Default-deny; any Forbid wins
+[plugins.authorization]
+mode = "chain"                      # Default-deny; any Deny wins
 providers = [
-  { id = "cel", kind = "builtin.cel" },
+  { id = "cel", kind = "std.cel" },
   { id = "opa", kind = "http", endpoint = "http://127.0.0.1:8181/v1/data/plug/allow", fail_mode = "closed" }
 ]
 
-[[plugins.hooks.before_commit]]
+[[plugins.graph]]
+id = "std"
+kind = "bundle"
+enable = ["std.scopes", "std.principals", "std.state_machine", "std.templates", "std.artifacts", "std.threads"]
+
+[[plugins.graph]]
 id = "custom-slug-normalizer"
 kind = "wasm"                       # Tier 3: Cranelift-compiled wasmtime sandbox
 path = "./plugins/slug_normalizer.wasm"
@@ -336,17 +335,229 @@ fuel_limit = 1_000_000
 
 [[plugins.hooks.after_commit]]
 id = "slack-notifier"
-kind = "stdio"                      # Tier 2: local script/sidecar
+kind = "stdio"                      # Tier 2: local sidecar
 command = ["node", "./plugins/slack-sink.mjs"]
 ```
 
 ---
 
-## 7. Storage Abstraction: PostgreSQL & SQLite (`plug-plugin-api` + Storage Crates)
+## 6. Authentication & Authorization
 
-Rather than coupling the engine to an embedded LSM or S3 object store, Plug v2 defines a narrow **`StorageDriver`** trait (~12 methods) and ships **PostgreSQL** (`plug-store-postgres`) and **SQLite** (`plug-store-sqlite`) in M1 alongside an `InMemory` driver for fast unit tests.
+### 6.1 Authentication (`AuthenticationPlugin`)
 
-### 7.1 `StorageDriver` Trait Boundary
+The kernel makes **zero assumptions** about how callers are modeled—an actor may be an external OIDC subject, a scoped API key, a local loopback user, or a graph node resolved by `std.principals`.
+
+```rust
+pub struct AuthenticationRequest {
+    pub space_id: SpaceId,
+    pub transport: TransportKind,            // Http | Mcp | UnixSocket | Stdio | Embedded
+    pub bearer_token: Option<String>,
+    pub headers: BTreeMap<String, String>,
+    pub client_cert_subject: Option<String>,
+    pub remote_addr: Option<String>,
+}
+
+pub enum AuthenticationOutcome {
+    Abstain,                                 // Credential scheme not handled -> try next plugin
+    Authenticated(ActorContext),             // Verified -> stop chain and proceed
+    Rejected(AuthenticationError),           // Invalid/expired credential -> fail closed immediately
+}
+
+pub struct ActorContext {
+    pub id: ActorId,                         // Canonical audit ID (e.g. "node:01J...", "oidc:iss|sub", "apikey:k_...")
+    pub authentication_plugin: CompactString,
+    pub caveats: TokenCaveats,               // Hard narrowing ceiling enforced before Authorization
+    pub claims: serde_json::Map<String, serde_json::Value>,
+}
+
+pub struct TokenCaveats {
+    pub allowed_spaces: Option<Vec<SpaceId>>,
+    pub allowed_actions: Option<Vec<ActionKey>>,
+    pub allowed_targets: Option<Vec<NodeId>>,
+    pub expires_at_ms: Option<i64>,
+}
+```
+
+**Authentication invariants:**
+1. **Fail-closed chain:** Configured `AuthenticationPlugin`s run in order. First `Authenticated` wins; first `Rejected` aborts immediately (never falls through on an invalid token); if all plugins return `Abstain`, the kernel rejects with `ErrorCode::Unauthenticated` (unless `builtin.anonymous_loopback` is explicitly enabled for local Unix `.sock` / `127.0.0.1` development).
+2. **Space binding & expiry:** Before invoking `AuthorizationPlugin` or storage, the kernel rejects expired `caveats.expires_at_ms` (`TokenExpired`) and rejects any request whose `space_id` is excluded by `caveats.allowed_spaces` (`Forbidden`), preventing cross-Space credential replay.
+3. **Graph-backed Principals (`std.principals` in `plug-std`):**
+   - Optional plugin that wraps base `AuthenticationPlugin`s to map verified external credentials to graph `NodeId`s.
+   - Stores credential-to-`NodeId` bindings and single-use human-presence nonces in **transactional `plugin_state`**—never in user-editable `node.fields` (preventing account takeover via `PatchNode`).
+   - Reads the mapped node via `StorageReader`, verifies it composes `std.principal` with `authenticatable == true` and satisfies `active_when`, sets `actor.id = "node:<ulid>"`, and populates `actor.claims` (`principal_node_id`, `principal_type`, optional `human_presence_verified`).
+   - Deactivating a principal node blocks subsequent requests immediately and emits a `policy_barrier` event.
+
+### 6.2 Authorization (`AuthorizationPlugin`)
+
+```rust
+pub struct AuthorizationRequest<'a> {
+    pub space_id: &'a SpaceId,
+    pub actor: &'a ActorContext,
+    pub action: AuthorizationAction,
+    pub resource: AuthorizationResource<'a>,
+    pub reader: &'a dyn StorageReader,       // Bounded point-in-time snapshot for graph-aware policies
+}
+
+pub enum AuthorizationDecision {
+    Allow,
+    Deny { reason: String, policy_id: Option<CompactString> },
+    Abstain,
+}
+
+#[async_trait]
+pub trait AuthorizationPlugin: Send + Sync {
+    async fn authorize(&self, req: &AuthorizationRequest<'_>) -> Result<AuthorizationDecision, AuthorizationError>;
+
+    /// Optional index predicate pushdown for fast authorized `Query` scans.
+    fn query_filter_pushdown(&self, _actor: &ActorContext) -> Option<QueryPredicate> { None }
+}
+```
+
+**Authorization invariants:**
+1. **Default-deny & `Deny` overrides `Allow`:** In chain mode (e.g. `std.cel` + `std.scopes` overlay forbids + external OPA/Cedar/SpiceDB), any `Deny` immediately fails closed; if all plugins return `Abstain`, access is denied (`ErrorCode::Forbidden`). External Tier 2 plugin timeouts/errors default to `fail_mode: closed` (`AuthorizationUnavailable`).
+2. **Caveats strictly narrow:** `TokenCaveats` are enforced *before* `AuthorizationPlugin`; a read-only token can never write regardless of broader actor policies.
+3. **TOCTOU & Lock-Safety:**
+   - **Tier 1 (Rust) & Tier 3 (WASM)** `AuthorizationPlugin`s re-check atomically inside the Commit Sequencer against the exact committing snapshot.
+   - **Tier 2 (HTTP / stdio)** `AuthorizationPlugin`s run against a lock-free snapshot *outside* the Commit Sequencer and attach `Precondition`s (`ontology_rev` + touched node `rev`s); any concurrent mutation triggers `PreconditionFailed` for automatic CAS re-evaluation.
+4. **No existence oracles on reads:** Point reads (`GetNode`) failing `read_node` return `NotFound` by default (configurable to `Forbidden` for debugging). `Query` combines optional `query_filter_pushdown` with bounded post-filtering and opaque keyset cursors.
+
+### 6.3 Authorization Checkpoints
+
+| Checkpoint | Evaluated On | Key Details |
+|---|---|---|
+| `read_node` / `read_edge` / `read_blob` | `GetNode`, `Query`, `History`, `AvailableActions`, `GetBlob` | Pushdown + bounded post-filtering; `NotFound` default avoids existence oracles. |
+| `create_node` / `patch_node` / `delete_node` | Every node op in `ChangeSet` (including `on_delete: cascade` targets) | `patch_node` supplies `old_node`, `new_node`, and `changed_fields` for field-level ACLs. |
+| `link_edge` / `unlink_edge` | Every edge mutation | Supplies `from_node`, `kind`, `to` (`Local` or `External`), and `props`. |
+| `command:<plugin>.<cmd>` | Custom `GraphPlugin` commands (`transition`, `lease.claim`, `template.apply`, etc.) | Checked at command entry **and** on every lowered primitive `Op` in the resulting `ChangeSet`. |
+| `rail_plan` / `rail_apply` / `space_admin` / `history_redact` | Ontology evolution & Space administration | `rail.plan` verifies the ratifying `ActorContext` retains `rail_plan` + `rail_apply` under the candidate ontology (`LockoutRefused` otherwise). |
+
+**Supported paradigms (zero kernel priors):**
+- **RBAC:** `actor.claims.roles` or graph edges (`has_edge(actor.claims.principal_node_id, 'has_role', ...)`).
+- **ABAC + Field-level:** `action == 'patch_node' && actor.id == old_node.created_by && !changed_fields.contains('budget_cents')`.
+- **ReBAC (Zanzibar-style):** bounded generic traversal (`reachable(actor_node, '<any_edge>', target, 8)`) in `std.cel`, or external SpiceDB / OpenFGA via Tier 2 HTTP.
+- **Scoped Overlays (`std.scopes`):** contributes a chain `AuthorizationPlugin` enforcing subtree `Deny` rules monotonically.
+
+---
+
+## 7. Layer 2 — Standard Plugin Library (`plug-std`) & Worked Patterns
+
+All modules below compile into the default `plug` binary as Tier 1 Rust plugins using the **exact same `plug-plugin-api` traits** available to third-party authors. Spaces enable only what they need:
+
+| Plugin | What It Contributes | Kernel Primitives Used |
+|---|---|---|
+| **`std.scopes`** | `std.scope` / `std.scoped` traits (projects-as-nodes), parent acyclicity, composite scope indexes, Level 2 Scope Overlays. | Nodes, edges/indexes, `AuthorizationPlugin` chain. |
+| **`std.principals`** | `std.principal` trait (`authenticatable`, `active_when`, `human_presence_capable`), credential binding & single-use presence nonces. | Nodes, `AuthenticationPlugin` decorator, transactional `plugin_state`. |
+| **`std.state_machine`** | `std.stateful` trait (supports one or multiple named FSMs per node), guards, `transition` command, `AvailableActions` introspection. | `fields`, declared composite indexes, `GraphPlugin`. |
+| **`std.templates`** | First-class parameterized subgraph blueprints (`TemplateDef`, `for_each`, `when`, CEL field/prop expressions) expanded atomically via `template.apply` into one `ChangeSet` (with `dry_run` preview). | `GraphPlugin::handle_command` -> atomic `ChangeSet`. |
+| **`std.artifacts`** | `artifact` node type, `std.attachable` / `std.blob_backed` / `std.immutable` traits, `attached_to` edge, `artifact.attach` command. | Nodes, edges, `blobs` + `StorageReader::has_blob`, `(old_node, new_node)` diff. |
+| **`std.threads`** | `thread` + `comment` node types, `std.commentable` trait, `discusses` / `in_thread` / `replies_to` edges, `thread.open` / `reply` / `resolve` commands. | Nodes, edges, `on_delete: cascade`, composite index `["fields.thread_id", "$created_at_ms"]`. |
+| **`std.work_lease`** | `std.claimable` trait + `lease.claim` / `claim_next` / `heartbeat` / `release` commands. | Transactional `plugin_state` with TTL (zero domain SQL tables). |
+| **`std.obligations`** | Generalized approval/quorum gates (`_obligation`, `_requires`, `_attests`, `attest` command) with generic `dedupe_root_edge: Option<EdgeKindKey>` (zero hardcoded edge names). | Nodes, edges, `GraphPlugin::before_commit`. |
+| **`std.cel`** | Common Expression Language (non-Turing-complete, guaranteed termination) for transition guards, `before_commit` mutators, template expressions, generic bounded graph helpers (`has_edge`, `reachable`, `root_along`, `edge_count`), and default `AuthorizationPlugin`. | `StorageReader` snapshot. |
+| **`std.authentication.*`** | `anonymous_loopback`, `api_key`, `oidc`, `webauthn_presence`. | `AuthenticationPlugin`, transactional `plugin_state`. |
+| **`std.surfaces` / `std.crdt`** | Optional UI surface bundles and rich-text CRDT co-editing (excluded from headless builds). | Nodes, `blobs`, `--features web`. |
+
+### 7.1 Worked Example — Artifacts (`std.artifacts`) & Comment Threads (`std.threads`)
+
+Both ship purely as composed graph definitions + tiny `GraphPlugin` hooks:
+
+```json
+{
+  "node_types": {
+    "artifact": {
+      "display_name": "Artifact",
+      "compose": [
+        { "trait": "std.blob_backed", "config": { "digest_field": "blob_digest", "optional": true } },
+        { "trait": "std.immutable", "config": { "lock_fields": ["kind", "blob_digest", "uri", "media_type"] } }
+      ],
+      "fields_schema": {
+        "type": "object",
+        "required": ["kind", "media_type"],
+        "properties": {
+          "kind": { "type": "string" },
+          "media_type": { "type": "string" },
+          "blob_digest": { "type": "string" },
+          "uri": { "type": "string", "format": "uri" },
+          "size_bytes": { "type": "integer", "minimum": 0 },
+          "summary": { "type": "string" }
+        }
+      }
+    },
+    "thread": {
+      "display_name": "Comment Thread",
+      "compose": [
+        { "trait": "std.stateful", "config": { "initial": "open", "states": ["open", "resolved"], "transitions": [
+          { "action": "resolve", "from": ["open"], "to": "resolved" },
+          { "action": "reopen", "from": ["resolved"], "to": "open" }
+        ]}}
+      ],
+      "fields_schema": { "type": "object", "properties": { "anchor": { "type": "object" } } }
+    },
+    "comment": {
+      "display_name": "Comment",
+      "fields_schema": {
+        "type": "object",
+        "required": ["thread_id", "body"],
+        "properties": {
+          "thread_id": { "type": "string" },
+          "body": { "type": "string", "minLength": 1 }
+        }
+      },
+      "indexes": [
+        { "name": "by_thread_time", "keys": ["fields.thread_id", "$created_at_ms"] }
+      ]
+    }
+  },
+  "edge_types": {
+    "attached_to": { "from_types": ["artifact"], "to_traits": ["std.attachable"], "on_delete": "detach" },
+    "discusses":   { "from_types": ["thread"],   "to_traits": ["std.commentable"], "max_out": 1, "on_delete": "cascade" },
+    "in_thread":   { "from_types": ["comment"],  "to_types": ["thread"],           "max_out": 1, "on_delete": "cascade" },
+    "replies_to":  { "from_types": ["comment"],  "to_types": ["comment"],          "max_out": 1, "acyclic": true, "on_delete": "detach" }
+  }
+}
+```
+
+### 7.2 First-Class Templates (`std.templates`)
+
+Templates stamp out validated multi-node subgraphs in **one atomic, idempotent commit** (capped at 200 expanded nodes / 1,000 ops):
+
+```rust
+pub struct TemplateDef {
+    pub id: TemplateKey,                                // e.g. "release_train", "vendor_onboarding"
+    pub display_name: String,
+    pub description: String,
+    pub params_schema: serde_json::Value,               // JSON Schema Draft 2020-12
+    pub nodes: Vec<TemplateNodeSpec>,
+    pub edges: Vec<TemplateEdgeSpec>,
+}
+
+pub struct TemplateNodeSpec {
+    pub temp_key: CompactString,                        // e.g. "$release" or "$gate_{item.name}"
+    pub for_each: Option<String>,                       // Optional expression evaluating to a list
+    pub when: Option<String>,                           // Optional bool predicate
+    pub node_type: TypeKey,
+    pub fields_exprs: BTreeMap<CompactString, String>,  // field -> expression over params, actor, item
+}
+
+pub struct TemplateEdgeSpec {
+    pub from: CompactString,                            // "$temp_key" or expression resolving to NodeId
+    pub kind: EdgeKindKey,
+    pub to: CompactString,                              // "$temp_key" or expression resolving to Endpoint
+    pub for_each: Option<String>,
+    pub when: Option<String>,
+    pub props_exprs: BTreeMap<CompactString, String>,
+}
+```
+
+`template.apply` validates `params`, expands `nodes` + `edges` deterministically into a standard `ChangeSet` of `CreateNode` + `LinkEdge` ops, and submits it through the **exact same Commit Sequencer** (supporting `dry_run: true` preview and returning `$temp_key`-annotated diagnostics on any failure with zero partial writes).
+
+---
+
+## 8. Storage Abstraction: PostgreSQL & SQLite (`StorageDriver`)
+
+Plug v2 defines a narrow **`StorageDriver`** trait and targets **PostgreSQL** (`plug-store-postgres`) and **SQLite** (`plug-store-sqlite`) first alongside an `InMemory` driver for tests.
+
+### 8.1 `StorageDriver` & `StorageReader` Boundary
 
 ```rust
 #[async_trait]
@@ -355,112 +566,93 @@ pub trait StorageDriver: Send + Sync {
     async fn get_space_meta(&self, space_id: &SpaceId) -> Result<Option<SpaceMeta>, StorageError>;
     async fn list_spaces(&self) -> Result<Vec<SpaceMeta>, StorageError>;
 
-    /// Acquires/renews single-writer epoch lease for a space (G5 fencing).
+    /// Acquires/renews single-writer epoch lease for a Space (G5 fencing).
     async fn acquire_writer_epoch(&self, space_id: &SpaceId, holder_id: &str) -> Result<Epoch, StorageError>;
 
     /// Point-in-time read-only snapshot (never blocks concurrent writers).
     async fn snapshot(&self, space_id: &SpaceId) -> Result<Box<dyn StorageReader>, StorageError>;
 
     /// Atomic multi-record commit verified against expected writer epoch and head_rev (G1, G3, G4, G5).
+    /// Atomically persists nodes, edges, declared node_indexes, plugin_state ops, revision log, and idempotency key.
     async fn commit(&self, space_id: &SpaceId, epoch: Epoch, batch: CommitBatch) -> Result<Revision, StorageError>;
 
-    /// Content-addressed blob storage for payloads > 64 KiB (attachments, UI bundles).
+    /// Content-addressed blob storage for binary payloads (artifacts, optional UI bundles).
     async fn put_blob(&self, digest: Digest, bytes: Bytes) -> Result<(), StorageError>;
     async fn get_blob(&self, digest: Digest) -> Result<Option<Bytes>, StorageError>;
-
-    /// Outbox checkpoint and DLQ operations for after_commit HookPlugins.
-    async fn get_hook_checkpoint(&self, space_id: &SpaceId, hook_id: &str) -> Result<Revision, StorageError>;
-    async fn set_hook_checkpoint(&self, space_id: &SpaceId, hook_id: &str, rev: Revision) -> Result<(), StorageError>;
-    async fn record_hook_dlq(&self, space_id: &SpaceId, entry: DeadLetter) -> Result<(), StorageError>;
 }
 ```
 
-`StorageReader` provides the read primitives needed by queries, CEL graph helpers, and `OverlayReader` (for non-blocking `rail.plan`):
-- `get_node(id)` / `get_node_by_slug(slug)`
-- `scan_nodes(scope, node_type, state, cursor, limit)`
+`StorageReader` provides lock-free read primitives for queries, `AuthorizationPlugin`, `GraphPlugin`, and `OverlayReader`:
+- `get_node(id)` / `scan_index(index_name, prefix, after_key, limit)` / `get_unique_index(index_name, key)`
 - `list_edges_out(from, kind?)` / `list_edges_in(to, kind?)` / `has_edge(from, kind, to)`
-- `get_lease(node_id)` / `get_idempotency(hash)` / `has_consumed_nonce(nonce)`
+- `get_plugin_state(plugin_id, key)` / `scan_plugin_state(plugin_id, prefix, limit)` (honoring `expires_at_ms`)
+- `has_blob(digest)` / `get_idempotency(hash)`
 - `get_ontology(version)` / `scan_revisions(after_rev, limit)`
 
-### 7.2 Shared Relational Schema (Postgres + SQLite)
+### 8.2 Minimal Generic Relational Schema (Postgres + SQLite)
 
-Both `plug-store-postgres` and `plug-store-sqlite` share the same clean, normalized 10-table layout (implemented with `sqlx` and tiny dialect differences for JSONB vs. JSON/TEXT and advisory locks vs. `BEGIN IMMEDIATE`):
+Both `plug-store-postgres` and `plug-store-sqlite` share a pure, domain-agnostic 9-table schema (implemented via `sqlx` with tiny dialect differences for `JSONB` vs. `TEXT` and `FOR UPDATE` + advisory locks vs. `BEGIN IMMEDIATE`):
 
-| Table | Primary Key | Key Indexes & Purpose |
+| Table | Primary Key | Purpose & Key Indexes |
 |---|---|---|
 | `spaces` | `(space_id)` | `incarnation`, `head_rev`, `history_floor`, `ontology_rev`, `writer_epoch`, `writer_holder`, `lease_expires_at_ms`. |
 | `ontologies` | `(space_id, version)` | Full canonical `OntologyDocument` JSON + `blake3` digest + `applied_at_ms`. |
-| `nodes` | `(space_id, id)` | Unique `(space_id, slug)` where `slug IS NOT NULL`; covering index `(space_id, scope_id, node_type, state, id)` for fast scoped queries. |
-| `edges` | `(space_id, from_id, kind, to_kind, to_id)` | Reverse index `(space_id, to_kind, to_id, kind, from_id)` for incoming blocker checks, `has_edge`, and `on_delete` enforcement. |
-| `revisions` | `(space_id, rev)` | Gapless commit log (`CommittedEntry` forward/inverse diffs, actor, timestamp, affected node IDs). Source of truth for `history`, SSE/WS deltas, and `after_commit` hooks. |
-| `idempotency_keys` | `(space_id, key_hash)` | 24-hour idempotency replay cache (`blake3(principal || method || key)` + params hash + cached `Commit`). |
-| `work_leases` | `(space_id, node_id)` | Ephemeral claim leases for types with `work_lease: true` (`holder`, `agent_label`, `worktree`, `branch`, `expires_at_ms`). |
-| `consumed_nonces` | `(space_id, nonce)` | Single-use `HumanPresenceProof` nonces (consumed atomically in the `rail.apply` / `history.redact` transaction). |
-| `blobs` | `(digest)` | Immutable content-addressed binary payloads (`>64 KiB` attachments, UI bundles, optional CRDT snapshots). |
-| `hook_checkpoints` / `hook_dlq` | `(space_id, hook_id)` / `(space_id, hook_id, rev)` | Durable cursor and dead-letter queue for async `after_commit` plugins. |
+| `nodes` | `(space_id, id)` | `node_type`, `fields` (JSONB/JSON), `rev`, `created_at_ms`, `updated_at_ms`, `created_by`. Index `(space_id, node_type, id)`. |
+| `edges` | `(space_id, from_id, kind, to_kind, to_id)` | `props`, `rev`, `created_at_ms`. Reverse index `(space_id, to_kind, to_id, kind, from_id)` for incoming traversals & `on_delete`. |
+| `node_indexes` | `(space_id, index_name, key_tuple, node_id)` | Generic declared secondary & unique indexes over `fields.*` and `$created_at_ms` / `$created_by` / `$node_type`. Unique indexes add a unique constraint on `(space_id, index_name, key_tuple)` where `is_unique = true`. |
+| `revisions` | `(space_id, rev)` | Gapless commit log (`CommittedEntry` forward/inverse diffs, `actor_id`, timestamp, affected IDs). Source of truth for `history`, SSE/WS deltas, and `after_commit` hooks. |
+| `idempotency_keys` | `(space_id, key_hash)` | 24-hour replay cache (`blake3(actor_id || method || key)` + params hash + cached `Commit`). |
+| `blobs` | `(digest)` | Immutable content-addressed binary payloads (`blake3`), referenced by plugins such as `std.artifacts`. |
+| `plugin_state` | `(space_id, plugin_id, key)` | Transactional per-plugin KV with optional `expires_at_ms` (committed inside `CommitBatch`). Powers `std.work_lease` TTLs, `std.principals` credential bindings & presence nonces, and `after_commit` hook checkpoints/DLQ with zero domain tables. |
 
-### 7.3 G1–G5 Durability & Concurrency Guarantees
+### 8.3 G1–G5 Durability & Concurrency Guarantees
 
 | Guarantee | SQLite (`plug-store-sqlite`) | PostgreSQL (`plug-store-postgres`) |
 |---|---|---|
 | **G1: Gapless revisions** | Single Commit Sequencer per Space + `BEGIN IMMEDIATE` checks `spaces.head_rev == expected`. | Single Commit Sequencer per Space + `SELECT ... FROM spaces WHERE space_id = $1 FOR UPDATE` verifies `head_rev == expected`. |
 | **G2: Linearizable reads** | SQLite WAL mode provides non-blocking snapshot reads concurrent with writes. | PostgreSQL MVCC (`REPEATABLE READ` snapshot transactions) provides zero-lock concurrent reads. |
-| **G3: Atomic multi-op commits** | All node/edge/index/rev/idempotency/nonce writes commit in one SQL transaction. | All node/edge/index/rev/idempotency/nonce writes commit in one SQL transaction. |
+| **G3: Atomic multi-op commits** | All node, edge, `node_indexes`, `plugin_state`, revision, and idempotency writes commit in one SQL transaction. | All node, edge, `node_indexes`, `plugin_state`, revision, and idempotency writes commit in one SQL transaction. |
 | **G4: 24h idempotency** | Checked and recorded inside the committing SQL transaction. | Checked and recorded inside the committing SQL transaction. |
-| **G5: Stale writer fencing** | File lock (`flock`) + `spaces.writer_epoch` checked inside every commit transaction. | Transaction checks `spaces.writer_epoch == expected` on the locked `spaces` row (plus session advisory lock for fast failover detection). A fenced writer immediately gets `ErrorCode::Fenced`. |
-
-### 7.4 Non-Blocking `rail.plan` via `OverlayReader`
-
-`rail.plan` wraps any driver's `Box<dyn StorageReader>` snapshot in an in-memory `OverlayReader` (holding staged node/edge overwrites and tombstones in `BTreeMap`s). It simulates migrations, validates affected nodes against candidate schemas and CEL guards, and runs a **non-lockout proof** (verifying the ratifying admin principal retains `rail_plan`, `rail_apply`, and core access)—without writing a single row to Postgres or SQLite or blocking live traffic.
+| **G5: Stale writer fencing** | File lock (`flock`) + `spaces.writer_epoch` checked inside every commit transaction. | Transaction checks `spaces.writer_epoch == expected` on the locked `spaces` row (plus session advisory lock for fast failover). Fenced writers immediately receive `ErrorCode::Fenced`. |
 
 ---
 
-## 8. Unified Command Surface, Transports & Worktree DX (`plug-net` & `plug-cli`)
+## 9. Unified Command Surface & Transports (`plug-net` & `plug-cli`)
 
-Every entry point decodes into **one `model::Command` enum** and returns `Result<serde_json::Value, ApiError>` with structured `ErrorCode`s and actionable `hint` strings:
+Every transport decodes requests into **one `model::Command` enum** and returns `Result<serde_json::Value, ApiError>` with structured `ErrorCode`s and actionable `hint` strings:
 
-- **Reads:** `GetNode`, `Query` (bounded scan + keyset pagination + `count_only`), `AvailableActions` (introspects valid transitions + unmet guards/fields/obligations), `History`, `Brief` (token-budgeted orientation packet for agents), `WhoAmI`, `ServerHello`, `Discover` (auto-generated OpenRPC 1.3 via `schemars`).
-- **Writes:** `ApplyTx` (atomic `ChangeSet` up to 1,000 ops with `Precondition`s and `IdempotencyKey`), `ApplyTemplate` (atomic template expansion), `Lease` (`Claim`, `ClaimNext`, `Heartbeat`, `Release`).
-- **Ontology Rails & Admin:** `RailPlan`, `RailApply` (requires `HumanPresenceProof` / interactive confirmation), `HistoryRedact`, `SpaceCreate` / `SpaceList`.
+- **Reads:** `GetNode`, `Query` (index-backed scan + keyset pagination + `count_only`), `AvailableActions` (aggregated from enabled `GraphPlugin::introspect_actions`), `History`, `GetBlob`, `WhoAmI`, `ServerHello`, `Discover` (auto-generated OpenRPC 1.3 via `schemars`).
+- **Writes:** `ApplyTx` (atomic `ChangeSet` up to 1,000 ops with `Precondition`s and `IdempotencyKey`), `InvokePluginCommand` (dispatches to a `GraphPlugin::handle_command` such as `transition`, `template.apply`, `lease.claim`, `artifact.attach`, `thread.reply`), `PutBlob`.
+- **Governance:** `RailPlan`, `RailApply`, `HistoryRedact`, `SpaceCreate` / `SpaceList`.
 
 ### Transports
 
-1. **Stateless HTTP JSON-RPC (`POST /v1/rpc`) + SSE Event Tailing (`GET /v1/events?space=...&after_rev=...`):** Production API for agents, services, and remote CLIs.
-2. **Ontology-Reflective MCP (`POST /mcp` & `plug mcp --stdio`):**
-   - Tool schemas dynamically embed the active Space's node types, `fields_schema`, edge types, templates, states, and actions.
+1. **Stateless HTTP JSON-RPC (`POST /v1/rpc`) + SSE (`GET /v1/events?space=...&after_rev=...`) + Blob HTTP (`PUT/GET /v1/blobs/{digest}`):** Production API for agents, services, and remote CLIs.
+2. **Ontology- & Plugin-Reflective MCP (`POST /mcp` & `plug mcp --stdio`):**
+   - Tool schemas dynamically reflect the active Space's composed `node_types`, `edge_types`, and enabled `GraphPluginManifest` commands (templates, transitions, threads, leases, etc.).
    - Emits `notifications/tools/list_changed` whenever `rail.apply` bumps `ontology_rev`.
-   - `rail_apply` is deliberately excluded from agent MCP execution tools to preserve human ratification.
+   - `rail_apply` is excluded from default agent MCP tool exposure unless explicitly authorized.
 3. **Git-Worktree Local Auto-Daemon (`.sock`):**
-   - Resolves the shared workspace via `--server`/`PLUG_SERVER` → `.plug/config.yaml` → `git rev-parse --git-common-dir` so parallel `git worktree` checkouts share one Space.
-   - In local SQLite mode without a remote server, the first CLI/MCP invocation auto-spawns a lightweight background `plug daemon` on `~/.plug/run/<ws_hash>.sock` (auto-exiting on idle) so 20+ local agents share one Commit Sequencer with <0.5 ms latency and zero SQLite lock contention.
+   - Resolves the shared Space via `--server` / `PLUG_SERVER` -> `.plug/config.yaml` -> `git rev-parse --git-common-dir` so parallel `git worktree` checkouts share one Space.
+   - In local SQLite mode without a remote server, the first CLI/MCP invocation auto-spawns a lightweight background `plug daemon` on `~/.plug/run/<ws_hash>.sock` (auto-exiting on idle) so 20+ local agents share one Commit Sequencer with sub-millisecond latency and zero SQLite lock contention.
 4. **Optional Web Edge (`--features web`):**
-   - Browser-only `/v1/ws` pushing authz-filtered `Delta`s (with `policy_barrier` on policy/principal changes), optional `loro` CRDT rich-text co-editing reconciled with plain-text agent patches, ephemeral presence, and sandboxed `_surface` UI bundles. Not compiled into headless agent/CLI builds by default.
+   - Browser-only `/v1/ws` pushing authorization-filtered `Delta`s (with `policy_barrier` on policy/actor changes) plus optional `std.crdt` and `std.surfaces` support. Not compiled into headless CLI/agent builds by default.
 
 ---
 
-## 9. Unopinionated Proof: Two Ontologies on One Server
+## 10. Unopinionated Proof: Two Domains on One Server
 
-Both domains below run side-by-side as separate Spaces on the exact same `plug` binary with zero domain code in the kernel:
+Both Spaces run side-by-side on the exact same `plug` binary with **zero** domain code in `plug-kernel`:
 
 | Concept | Space A: `buildbetter-eng` (Software Factory) | Space B: `alice-wedding` (Event Planning) |
 |---|---|---|
-| **Scope types (`category: scope`)** | `program`, `workstream`, `environment` | `wedding` (`event_date`, `total_budget_cents`) |
-| **Principal types (`category: principal`)** | `human`, `agent`, `ci_verifier`, `service` (with `sponsored_by`, `member_of`) | `couple`, `planner`, `vendor` |
-| **Entity types (`category: entity`)** | `work_item` (`work_lease: true`), `finding`, `change`, `gate`, `operation`, `release`, `resource_lock` | `vendor_contract` (`work_lease: false`), `guest` |
-| **Edge types** | `blocks` (acyclic), `depends_on`, `tracks`, `targets`, `gated_by`, `locks` | `depends_on` (acyclic), `assigned_to` |
-| **Guards & Mutators** | `open_incoming_edges('blocks') == 0`, required `commit` attachment before `done` | `before_commit` computes `remaining_cents`; guard enforces `quoted_cents <= scope.fields.total_budget_cents` |
-| **Obligations** | `deploy_review`: 2 approvals, `distinct_sponsors: true`, `require_human_presence: true`, `exclude_creator: true` | `contract_signoff`: 2 approvals (`couple` + `vendor`), `veto_on_any_reject: true` |
-| **Templates** | `release_train` (creates `release` + `gate`s + `operation` + `gated_by` edges atomically) | `vendor_onboarding` (creates `vendor_contract` + links `assigned_to` vendor atomically) |
+| **Enabled `plug-std` plugins** | `std.scopes`, `std.principals`, `std.state_machine`, `std.work_lease`, `std.obligations`, `std.templates`, `std.artifacts`, `std.threads`, `std.cel` | `std.scopes`, `std.principals`, `std.state_machine`, `std.obligations`, `std.templates`, `std.artifacts`, `std.cel` *(no `std.work_lease`, no `std.threads`)* |
+| **Composed node types** | `program`/`workstream` (`std.scope`), `human`/`agent`/`ci_verifier` (`std.principal`), `work_item` (`std.stateful` + `std.claimable` + `std.attachable` + `std.commentable`), `release`, `artifact`, `thread`, `comment` | `wedding` (`std.scope`), `couple`/`planner`/`vendor` (`std.principal`), `vendor_contract` (`std.stateful` + `std.attachable`), `guest` (`std.stateful`), `artifact` |
+| **Ontology-defined edges** | `blocks` (acyclic), `delegated_by` (acyclic, `max_out: 1`), `attached_to`, `discusses`, `in_thread`, `replies_to`, `implemented_by` (`allow_external: true`) | `depends_on` (acyclic), `assigned_to`, `attached_to` |
+| **Guards, Obligations & Templates** | `deploy_review` (`dedupe_root_edge: "delegated_by"`, `min_approvals: 2`), `release_train` template | `before_commit` computes `remaining_cents`; `contract_signoff` (`couple` + `vendor`); `vendor_onboarding` template |
 
 ---
 
-## 10. Milestone Implementation Playbook (`M0`–`M5`)
+## 11. Next Steps
 
-| Milestone | Scope | Exit Gate |
-|---|---|---|
-| **M0: Model, Plugin API & Rules** | `plug-model`, `plug-plugin-api`, `plug-rules` | `cargo test` passes: `proptest` JSON round-trips, `NodeCategory` (`entity`/`scope`/`principal`) validation, BuildBetter & Wedding ontologies compile, CEL guards/mutator DAG/authz pass, `TemplateDef` expands deterministically into atomic `ChangeSet`s. |
-| **M1: Postgres & SQLite Storage Drivers** | `plug-store-sqlite`, `plug-store-postgres`, `InMemory` | Generic `StorageConformance` suite passes identically across `InMemory`, `SQLite` (WAL), and `PostgreSQL` (Docker PG17): G1–G5 invariants, multi-space isolation, `OverlayReader` prefix/index merges, atomic rollback, `blobs`, and stale-writer fencing (`ErrorCode::Fenced`). |
-| **M2: Multi-Space Engine, Rails & Obligations** | `plug-engine` | 50 concurrent `ClaimNext` workers produce 50 distinct leases with 0 `WriteConflict`s; `ApplyTemplate` is all-or-nothing; `rail.plan` leaves live DB untouched and rejects admin lockout (`LockoutRefused`); `rail.apply` enforces single-use nonces; sponsor-deduplicated obligation quorums pass under deterministic `SimClock`. |
-| **M3: 3-Tier Plugin Runtime** | `plug-plugins` | Built-in OIDC/JWT + API keys + WebAuthn + CEL authz; Tier 2 HTTP & stdio/Unix-socket plugins (authn, authz, admission with CAS retry, `after_commit` with HMAC + SSRF redirect block + DLQ); Tier 3 `wasmtime` WASM Component plugin with fuel/memory limit enforcement. |
-| **M4: HTTP/OpenRPC, MCP, CLI & Worktree Daemon** | `plug-net`, `plug-cli` | OpenRPC `rpc.discover` snapshot tests; ontology-reflective MCP emits `tools/list_changed` on `rail.apply`; anonymous loopback enforcement; 20 parallel CLI processes across `git worktree`s auto-spawn 1 `.sock` daemon with 0 lock errors. |
-| **M5: Optional Web Edge & Go Plug Migration** | `plug-net` (`--features web`), migration tool | `/v1/ws` deltas + `PolicyBarrier` + optional `loro` CRDT reconciliation; dry-run & live importer that reads existing Go Plug PG17 scopes/items/edges into a v2 Space with parity verification before any cutover. |
+Milestones and implementation remain paused until this specification is finalized. Once locked, we will define the phased milestone plan starting from Layer 0 (`StorageDriver`: SQLite + PostgreSQL) and Layer 1 (`plug-model` + `plug-plugin-api` + `plug-kernel`), followed by `plug-std` and `plug-net`.
