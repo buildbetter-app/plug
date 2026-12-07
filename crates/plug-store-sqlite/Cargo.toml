@@ -16,4 +16,5 @@ tokio.workspace = true
 
 [dev-dependencies]
 plug-kernel.workspace = true
+proptest.workspace = true
 ulid.workspace = true

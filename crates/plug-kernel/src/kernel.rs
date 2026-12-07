@@ -938,6 +938,14 @@ impl Kernel {
             for nd in &rev_entry.node_diffs {
                 delta_touched_nodes.insert(nd.node_id);
             }
+            for ed in &rev_entry.edge_diffs {
+                if let Some(edge) = ed.after.as_ref().or(ed.before.as_ref()) {
+                    delta_touched_nodes.insert(edge.from);
+                    if let Endpoint::Local(to_id) = edge.to {
+                        delta_touched_nodes.insert(to_id);
+                    }
+                }
+            }
         }
         if delta_touched_nodes.len() > MAX_RAIL_DELTA_RECORDS {
             return Err(ApiError::new(
@@ -1271,6 +1279,8 @@ impl Kernel {
         }
 
         let mut temp_map: HashMap<CompactString, NodeId> = HashMap::new();
+        let mut created_in_tx: BTreeSet<NodeId> = BTreeSet::new();
+        let mut linked_in_tx: BTreeSet<(NodeId, EdgeKindKey, Endpoint)> = BTreeSet::new();
         let mut before_nodes: BTreeMap<NodeId, Node> = BTreeMap::new();
         let mut direct_touched_fields: BTreeMap<NodeId, BTreeSet<CompactString>> = BTreeMap::new();
         let mut before_edges: BTreeMap<(NodeId, EdgeKindKey, Endpoint), Edge> = BTreeMap::new();
@@ -1320,6 +1330,7 @@ impl Kernel {
                         updated_at_ms: commit_ts_ms,
                         created_by: actor.id.clone(),
                     };
+                    created_in_tx.insert(id);
                     direct_touched_fields
                         .entry(id)
                         .or_default()
@@ -1337,9 +1348,11 @@ impl Kernel {
                     let mut current = overlay.get_node(id).await?.ok_or_else(|| {
                         ApiError::new(ErrorCode::NotFound, format!("node {id} not found"))
                     })?;
-                    before_nodes
-                        .entry(id)
-                        .or_insert_with(|| current.clone());
+                    if !created_in_tx.contains(&id) {
+                        before_nodes
+                            .entry(id)
+                            .or_insert_with(|| current.clone());
+                    }
 
                     let ctype = compiled.node_types.get(&current.node_type).ok_or_else(|| {
                         ApiError::new(
@@ -1378,6 +1391,8 @@ impl Kernel {
                         root_id,
                         &compiled,
                         &mut overlay,
+                        &created_in_tx,
+                        &linked_in_tx,
                         &mut before_nodes,
                         &mut before_edges,
                         &mut total_effective_ops,
@@ -1404,6 +1419,10 @@ impl Kernel {
                             format!("edge ({from_id}, {kind}, {to_ep:?}) already exists"),
                         )
                         .with_hint("Use PatchEdge to update properties on an existing edge."));
+                    }
+                    let key = (from_id, kind.clone(), to_ep.clone());
+                    if !before_edges.contains_key(&key) {
+                        linked_in_tx.insert(key);
                     }
                     let edge = Edge {
                         space_id: space_id.clone(),
@@ -1439,9 +1458,10 @@ impl Kernel {
                                 format!("edge ({from_id}, {kind}, {to_ep:?}) not found"),
                             )
                         })?;
-                    before_edges
-                        .entry((from_id, kind.clone(), to_ep.clone()))
-                        .or_insert_with(|| edge.clone());
+                    let key = (from_id, kind.clone(), to_ep.clone());
+                    if !linked_in_tx.contains(&key) {
+                        before_edges.entry(key).or_insert_with(|| edge.clone());
+                    }
                     for (k, v) in props {
                         if v.is_null() {
                             edge.props.remove(k);
@@ -1470,9 +1490,10 @@ impl Kernel {
                                 format!("edge ({from_id}, {kind}, {to_ep:?}) not found"),
                             )
                         })?;
-                    before_edges
-                        .entry((from_id, kind.clone(), to_ep.clone()))
-                        .or_insert(existing);
+                    let key = (from_id, kind.clone(), to_ep.clone());
+                    if !linked_in_tx.contains(&key) {
+                        before_edges.entry(key).or_insert(existing);
+                    }
                     overlay.stage_delete_edge(from_id, kind.clone(), to_ep);
                     op_results.push(OpResult {
                         node_id: Some(from_id),
@@ -1585,6 +1606,38 @@ impl Kernel {
         }
         for deleted_id in &overlay.delete_nodes {
             delete_indexes_for_nodes.push(*deleted_id);
+        }
+
+        // Pre-commit unique index verification (enforces uniqueness even on `dry_run = true`,
+        // while still allowing atomic unique-key swaps across nodes in `delete_indexes_for_nodes`).
+        let cleared_index_nodes: BTreeSet<NodeId> =
+            delete_indexes_for_nodes.iter().copied().collect();
+        let mut staged_unique: BTreeMap<(CompactString, Vec<u8>), NodeId> = BTreeMap::new();
+        for idx in &put_indexes {
+            if !idx.unique {
+                continue;
+            }
+            let key = (idx.index_name.clone(), idx.key_tuple.clone());
+            if let Some(&other) = staged_unique.get(&key)
+                && other != idx.node_id
+            {
+                return Err(ApiError::new(
+                    ErrorCode::OntologyViolation,
+                    format!("unique index violation on '{}'", idx.index_name),
+                ));
+            }
+            if let Some(existing_owner) = reader
+                .get_unique_index(idx.index_name.as_str(), &idx.key_tuple)
+                .await?
+                && !cleared_index_nodes.contains(&existing_owner)
+                && existing_owner != idx.node_id
+            {
+                return Err(ApiError::new(
+                    ErrorCode::OntologyViolation,
+                    format!("unique index violation on '{}'", idx.index_name),
+                ));
+            }
+            staged_unique.insert(key, idx.node_id);
         }
 
         for edge in overlay.put_edges.values() {
@@ -1900,44 +1953,56 @@ async fn check_precondition(
             ),
         ));
     }
-    if let Some(NodeRef::Id(id)) = &pre.target {
-        let node = reader.get_node(*id).await?.ok_or_else(|| {
-            ApiError::new(
-                ErrorCode::PreconditionFailed,
-                format!("precondition target node {id} not found"),
-            )
-        })?;
-        if let Some(expected_rev) = pre.rev
-            && node.rev != expected_rev
-        {
+    match &pre.target {
+        Some(NodeRef::TempKey(k)) => {
             return Err(ApiError::new(
-                ErrorCode::PreconditionFailed,
-                format!(
-                    "node {id} rev precondition failed: expected {}, actual {}",
-                    expected_rev, node.rev
-                ),
+                ErrorCode::InvalidRequest,
+                format!("precondition target cannot be a temp_key ('{k}')"),
             ));
         }
-        if let (Some(field), Some(expected_hash)) = (&pre.field, &pre.value_hash) {
-            let val = node.fields.get(field.as_str()).unwrap_or(&serde_json::Value::Null);
-            let bytes = serde_json::to_vec(val)
-                .map_err(|e| ApiError::new(ErrorCode::InternalError, e.to_string()))?;
-            let actual_hash = Digest::of_bytes(&bytes);
-            if &actual_hash != expected_hash {
+        Some(NodeRef::Id(id)) => {
+            let node = reader.get_node(*id).await?.ok_or_else(|| {
+                ApiError::new(
+                    ErrorCode::PreconditionFailed,
+                    format!("precondition target node {id} not found"),
+                )
+            })?;
+            if let Some(expected_rev) = pre.rev
+                && node.rev != expected_rev
+            {
                 return Err(ApiError::new(
                     ErrorCode::PreconditionFailed,
-                    format!("field '{field}' value_hash precondition failed on node {id}"),
+                    format!(
+                        "node {id} rev precondition failed: expected {}, actual {}",
+                        expected_rev, node.rev
+                    ),
                 ));
             }
+            if let (Some(field), Some(expected_hash)) = (&pre.field, &pre.value_hash) {
+                let val = node.fields.get(field.as_str()).unwrap_or(&serde_json::Value::Null);
+                let bytes = serde_json::to_vec(val)
+                    .map_err(|e| ApiError::new(ErrorCode::InternalError, e.to_string()))?;
+                let actual_hash = Digest::of_bytes(&bytes);
+                if &actual_hash != expected_hash {
+                    return Err(ApiError::new(
+                        ErrorCode::PreconditionFailed,
+                        format!("field '{field}' value_hash precondition failed on node {id}"),
+                    ));
+                }
+            }
         }
+        None => {}
     }
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn stage_delete_with_cascade(
     root_id: NodeId,
     compiled: &CompiledOntology,
     overlay: &mut OverlayReader<'_>,
+    created_in_tx: &BTreeSet<NodeId>,
+    linked_in_tx: &BTreeSet<(NodeId, EdgeKindKey, Endpoint)>,
     before_nodes: &mut BTreeMap<NodeId, Node>,
     before_edges: &mut BTreeMap<(NodeId, EdgeKindKey, Endpoint), Edge>,
     total_ops: &mut usize,
@@ -1965,7 +2030,9 @@ async fn stage_delete_with_cascade(
             }
             None => continue,
         };
-        before_nodes.entry(node_id).or_insert(node);
+        if !created_in_tx.contains(&node_id) {
+            before_nodes.entry(node_id).or_insert(node);
+        }
         overlay.stage_delete_node(node_id);
 
         if depth > 0 {
@@ -1986,6 +2053,7 @@ async fn stage_delete_with_cascade(
                 .get(&edge.kind)
                 .map(|c| c.def.on_delete_from)
                 .unwrap_or(OnDeletePolicy::Detach);
+            let ekey = (edge.from, edge.kind.clone(), edge.to.clone());
             match policy {
                 OnDeletePolicy::Restrict => {
                     return Err(ApiError::new(
@@ -1997,15 +2065,15 @@ async fn stage_delete_with_cascade(
                     ));
                 }
                 OnDeletePolicy::Detach => {
-                    before_edges
-                        .entry((edge.from, edge.kind.clone(), edge.to.clone()))
-                        .or_insert_with(|| edge.clone());
+                    if !linked_in_tx.contains(&ekey) {
+                        before_edges.entry(ekey).or_insert_with(|| edge.clone());
+                    }
                     overlay.stage_delete_edge(edge.from, edge.kind, edge.to);
                 }
                 OnDeletePolicy::Cascade => {
-                    before_edges
-                        .entry((edge.from, edge.kind.clone(), edge.to.clone()))
-                        .or_insert_with(|| edge.clone());
+                    if !linked_in_tx.contains(&ekey) {
+                        before_edges.entry(ekey).or_insert_with(|| edge.clone());
+                    }
                     let target = edge.to.clone();
                     overlay.stage_delete_edge(edge.from, edge.kind, edge.to);
                     if let Endpoint::Local(tid) = target
@@ -2025,6 +2093,7 @@ async fn stage_delete_with_cascade(
                 .get(&edge.kind)
                 .map(|c| c.def.on_delete_to)
                 .unwrap_or(OnDeletePolicy::Detach);
+            let ekey = (edge.from, edge.kind.clone(), edge.to.clone());
             match policy {
                 OnDeletePolicy::Restrict => {
                     return Err(ApiError::new(
@@ -2036,15 +2105,15 @@ async fn stage_delete_with_cascade(
                     ));
                 }
                 OnDeletePolicy::Detach => {
-                    before_edges
-                        .entry((edge.from, edge.kind.clone(), edge.to.clone()))
-                        .or_insert_with(|| edge.clone());
+                    if !linked_in_tx.contains(&ekey) {
+                        before_edges.entry(ekey).or_insert_with(|| edge.clone());
+                    }
                     overlay.stage_delete_edge(edge.from, edge.kind, edge.to);
                 }
                 OnDeletePolicy::Cascade => {
-                    before_edges
-                        .entry((edge.from, edge.kind.clone(), edge.to.clone()))
-                        .or_insert_with(|| edge.clone());
+                    if !linked_in_tx.contains(&ekey) {
+                        before_edges.entry(ekey).or_insert_with(|| edge.clone());
+                    }
                     let src = edge.from;
                     overlay.stage_delete_edge(edge.from, edge.kind, edge.to);
                     if !overlay.delete_nodes.contains(&src) {
