@@ -1,0 +1,177 @@
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use plug_model::{ApiError, ErrorCode, NodeId, SpaceId};
+use plug_plugin_api::{
+    ActorContext, AuthenticationOutcome, AuthenticationPlugin, AuthenticationRequest,
+    AuthorizationAction, AuthorizationDecision, AuthorizationPlugin, AuthorizationRequest,
+    AuthorizationResource, StorageReader,
+};
+
+/// Simple AuthorizationPlugin that allows every request (for embedded / test usage).
+pub struct AllowAllAuthorization;
+
+#[async_trait]
+impl AuthorizationPlugin for AllowAllAuthorization {
+    fn id(&self) -> &str {
+        "builtin.allow_all"
+    }
+
+    async fn authorize(
+        &self,
+        _req: &AuthorizationRequest<'_>,
+    ) -> Result<AuthorizationDecision, ApiError> {
+        Ok(AuthorizationDecision::Allow)
+    }
+}
+
+/// Simple AuthenticationPlugin that authenticates requests with a fixed ActorContext.
+pub struct StaticAuthentication {
+    pub actor: ActorContext,
+}
+
+#[async_trait]
+impl AuthenticationPlugin for StaticAuthentication {
+    fn id(&self) -> &str {
+        "builtin.static"
+    }
+
+    async fn authenticate(
+        &self,
+        _req: &AuthenticationRequest,
+    ) -> Result<AuthenticationOutcome, ApiError> {
+        Ok(AuthenticationOutcome::Authenticated(self.actor.clone()))
+    }
+}
+
+pub async fn run_authentication_chain(
+    plugins: &[Arc<dyn AuthenticationPlugin>],
+    req: &AuthenticationRequest,
+    now_ms: i64,
+) -> Result<ActorContext, ApiError> {
+    for plugin in plugins {
+        match plugin.authenticate(req).await? {
+            AuthenticationOutcome::Abstain => continue,
+            AuthenticationOutcome::Rejected(err) => return Err(err),
+            AuthenticationOutcome::Authenticated(actor) => {
+                enforce_actor_caveats(&actor, &req.space_id, now_ms)?;
+                return Ok(actor);
+            }
+        }
+    }
+    Err(ApiError::new(
+        ErrorCode::Unauthenticated,
+        "no AuthenticationPlugin accepted the supplied credentials",
+    ))
+}
+
+pub fn enforce_actor_caveats(
+    actor: &ActorContext,
+    space_id: &SpaceId,
+    now_ms: i64,
+) -> Result<(), ApiError> {
+    if let Some(exp) = actor.caveats.expires_at_ms
+        && exp <= now_ms
+    {
+        return Err(ApiError::new(
+            ErrorCode::TokenExpired,
+            "authentication credential has expired",
+        ));
+    }
+    if let Some(spaces) = &actor.caveats.allowed_spaces
+        && !spaces.contains(space_id)
+    {
+        return Err(ApiError::new(
+            ErrorCode::Forbidden,
+            format!("credential is not permitted to access space '{space_id}'"),
+        ));
+    }
+    Ok(())
+}
+
+pub async fn run_authorization_chain(
+    plugins: &[Arc<dyn AuthorizationPlugin>],
+    space_id: &SpaceId,
+    actor: &ActorContext,
+    action: AuthorizationAction,
+    resource: AuthorizationResource<'_>,
+    reader: &dyn StorageReader,
+    now_ms: i64,
+    in_process_only: bool,
+) -> Result<(), ApiError> {
+    enforce_actor_caveats(actor, space_id, now_ms)?;
+
+    if let Some(allowed_actions) = &actor.caveats.allowed_actions {
+        let name = action.action_name();
+        if !allowed_actions.iter().any(|a| a.as_str() == name) {
+            return Err(ApiError::new(
+                ErrorCode::Forbidden,
+                format!("token caveats forbid action '{name}'"),
+            ));
+        }
+    }
+
+    if let Some(allowed_targets) = &actor.caveats.allowed_targets {
+        let target_id: Option<NodeId> = match &resource {
+            AuthorizationResource::Node(n) => Some(n.id),
+            AuthorizationResource::NodeMutation { before, after } => {
+                after.or(*before).map(|n| n.id)
+            }
+            AuthorizationResource::Edge(e) => Some(e.from),
+            _ => None,
+        };
+        if let Some(id) = target_id
+            && !allowed_targets.contains(&id)
+        {
+            return Err(ApiError::new(
+                ErrorCode::Forbidden,
+                format!("token caveats forbid access to target node {id}"),
+            ));
+        }
+    }
+
+    let req = AuthorizationRequest {
+        space_id,
+        actor,
+        action,
+        resource,
+        reader,
+    };
+
+    let mut any_allow = false;
+    let mut evaluated_any = false;
+
+    for plugin in plugins {
+        if in_process_only && !plugin.is_in_process_safe() {
+            continue;
+        }
+        evaluated_any = true;
+        match plugin.authorize(&req).await? {
+            AuthorizationDecision::Deny { reason, policy_id } => {
+                let mut err = ApiError::new(ErrorCode::Forbidden, reason);
+                if let Some(pid) = policy_id {
+                    err = err.with_details(serde_json::json!({ "policy_id": pid }));
+                }
+                return Err(err);
+            }
+            AuthorizationDecision::Allow => {
+                any_allow = true;
+            }
+            AuthorizationDecision::Abstain => {}
+        }
+    }
+
+    if !evaluated_any && in_process_only {
+        // Out-of-process Tier 2 plugins already authorized against the pre-commit snapshot + CAS.
+        return Ok(());
+    }
+
+    if any_allow {
+        Ok(())
+    } else {
+        Err(ApiError::new(
+            ErrorCode::Forbidden,
+            "default-deny: no AuthorizationPlugin permitted this operation",
+        ))
+    }
+}

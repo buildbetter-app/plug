@@ -1,0 +1,19 @@
+[package]
+name = "plug-kernel"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+blake3.workspace = true
+bytes.workspace = true
+compact_str.workspace = true
+jsonschema.workspace = true
+plug-model.workspace = true
+plug-plugin-api.workspace = true
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+ulid.workspace = true

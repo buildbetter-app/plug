@@ -1,0 +1,9 @@
+pub const MAX_CHANGESET_OPS: usize = 1_000;
+pub const MAX_NODE_BYTES: usize = 256 * 1024;
+pub const MAX_ACYCLIC_VISIT: usize = 10_000;
+pub const MAX_CASCADE_DEPTH: usize = 16;
+pub const MAX_QUERY_SCAN_ROWS: usize = 2_000;
+pub const MAX_RAIL_DELTA_RECORDS: usize = 1_000;
+pub const MAX_INLINE_BACKFILL_NODES: usize = 10_000;
+pub const IDEMPOTENCY_TTL_MS: i64 = 24 * 60 * 60 * 1_000;
+pub const DEFAULT_WRITER_LEASE_TTL_MS: i64 = 30_000;

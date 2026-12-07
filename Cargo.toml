@@ -1,0 +1,33 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/plug-model",
+    "crates/plug-plugin-api",
+    "crates/plug-kernel",
+    "crates/plug-store-sqlite",
+    "crates/plug-store-postgres",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+
+[workspace.dependencies]
+async-trait = "0.1"
+blake3 = "1"
+bytes = "1"
+compact_str = { version = "0.8", features = ["serde"] }
+hex = "0.4"
+jsonschema = "0.46"
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "macros"] }
+thiserror = "2"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
+ulid = { version = "1", features = ["serde"] }
+
+plug-model = { path = "crates/plug-model" }
+plug-plugin-api = { path = "crates/plug-plugin-api" }
+plug-kernel = { path = "crates/plug-kernel" }
