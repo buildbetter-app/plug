@@ -51,7 +51,7 @@ Five non-negotiable pillars define the architecture:
 │          ▼                                   ▼                                         │
 │  Layer 1: plug-kernel (Embeddable Typed, Schema-Enforced, ACID Graph Primitive)        │
 │  • Multi-Space router + single-writer Commit Sequencer (G1–G5)                         │
-│  • Bare Node & Edge + 5 primitive ops (Create/Patch/Delete Node, Link/Unlink Edge)     │
+│  • Bare Node & Edge + 6 primitive ops (Create/Patch/Delete Node, Link/Patch/Unlink)    │
 │  • Flat Trait Composer + JSON Schema Draft 2020-12 + structural edge invariants        │
 │  • Generic composite/unique node_indexes + transactional plugin_state (KV/TTL) + blobs │
 │  • Safe schema evolution: rail.plan (lock-free OverlayReader) & atomic rail.apply       │
@@ -171,6 +171,8 @@ pub struct IndexDef {
     pub keys: Vec<CompactString>,
     #[serde(default)]
     pub unique: bool,                     // Enforced atomically within space_id
+    #[serde(default = "default_true")]
+    pub sparse: bool,                     // When true (default), nodes missing any indexed key are omitted
 }
 
 pub struct EdgeTypeDef {
@@ -189,7 +191,8 @@ pub struct EdgeTypeDef {
     pub acyclic: bool,                    // Enforced by kernel on LinkEdge (bounded traversal)
     pub max_out: Option<u32>,
     pub max_in: Option<u32>,
-    pub on_delete: OnDeletePolicy,        // Restrict | Detach | Cascade (bounded by tx op limit)
+    pub on_delete_from: OnDeletePolicy,   // Restrict | Detach | Cascade when `from` node is deleted (default Detach)
+    pub on_delete_to: OnDeletePolicy,     // Restrict | Detach | Cascade when `to` node is deleted (default Detach)
     #[serde(default)]
     pub props_schema: serde_json::Value,  // JSON Schema Draft 2020-12 for edge.props
 }
@@ -199,26 +202,45 @@ pub struct EdgeTypeDef {
 - **Zero inheritance diamonds:** Composition is flat. At ontology compile time (`rail.plan`), the kernel merges `fields_schema` fragments conjunctively (`allOf`), verifies `owned_fields` are disjoint, and calls every referenced `GraphPlugin::validate_ontology`.
 - **Edges target traits or concrete types:** An edge like `attached_to` (`to_traits: ["std.attachable"]`) or `discusses` (`to_traits: ["std.commentable"]`) works automatically with any future node type that composes that trait.
 - **Indexed metadata for fast chronological queries:** Allowing `$created_at_ms` / `$created_by` inside composite `IndexDef`s lets plugins get O(log N + K) chronological pagination (e.g. `["fields.thread_id", "$created_at_ms"]`) with zero custom SQL.
-- **Bounded cascading deletes:** `OnDeletePolicy::Cascade` lets owned subgraphs (e.g. comments inside a deleted thread) clean up atomically inside one transaction, subject to the per-transaction op cap and `AuthorizationPlugin` checks on every cascaded target.
+- **Bounded directional cascading deletes:** `on_delete_from` and `on_delete_to` (`Restrict | Detach | Cascade`, default `Detach`) distinguish deleting the source vs. target node—for example, deleting a `thread` (`to`) cascades to its `comment`s (`from`), while deleting a `comment` (`from`) only detaches the edge. Cascades are bounded by `max_cascade_depth = 16` and the `1,000`-op `ChangeSet` cap, abort cleanly if any cascaded node hits a `Restrict` edge, and run `AuthorizationPlugin` on every cascaded target.
 
-### 3.3 Five Primitive Graph Operations (`ChangeSet`)
+### 3.3 Six Primitive Graph Operations (`ChangeSet`)
 
 Every write—whether direct `ApplyTx` or lowered from a `GraphPlugin` command—commits through **one atomic `ChangeSet`** (capped at 1,000 ops) with optional CAS `Precondition`s and `IdempotencyKey`:
 
 ```rust
 pub enum Op {
     CreateNode { temp_key: Option<CompactString>, node_type: TypeKey, fields: JsonMap },
-    PatchNode  { target: NodeRef, fields: JsonMap }, // JSON null removes a field
+    PatchNode  { target: NodeRef, fields: JsonMap }, // Top-level key replacement; JSON null removes a field
     DeleteNode { target: NodeRef },
-    LinkEdge   { from: NodeRef, kind: EdgeKindKey, to: EndpointInput, props: JsonMap },
+    LinkEdge   { from: NodeRef, kind: EdgeKindKey, to: EndpointInput, props: JsonMap }, // Strict: fails if edge exists
+    PatchEdge  { from: NodeRef, kind: EdgeKindKey, to: EndpointInput, props: JsonMap }, // Updates edge.props, preserves created_at_ms
     UnlinkEdge { from: NodeRef, kind: EdgeKindKey, to: EndpointInput },
 }
 ```
 
+- **`node_type` is immutable via `ApplyTx`** (only changeable through an explicit `rail.apply` migration).
+- **`PatchNode` uses top-level key replacement** (JSON `null` deletes the key), keeping `changed_fields` exact for field-level `AuthorizationPlugin` checks and avoiding surprise partial object merges.
+- **`LinkEdge` is strict** (`EdgeAlreadyExists` on duplicate `(space_id, from, kind, to)`); updating edge properties uses **`PatchEdge`** so `created_at_ms` is preserved and authorization/audit diffs stay crisp.
+
 ### 3.4 Safe Ontology Evolution (`rail.plan` & `rail.apply`)
 
 - **`rail.plan` (non-blocking dry run):** Wraps any `StorageDriver`'s point-in-time `StorageReader` snapshot in an in-memory `OverlayReader` (holding staged overwrites and tombstones in `BTreeMap`s). It compiles the candidate `OntologyDocument`, runs `GraphPlugin::validate_ontology` on all enabled plugins, simulates migrations/re-validations on affected nodes and edges, and runs a **non-lockout proof** (verifying via `AuthorizationPlugin` that the calling `ActorContext` retains `rail_plan` and `rail_apply` under the candidate ontology)—without writing a single row or blocking live traffic.
-- **`rail.apply` (atomic cutover):** Verifies `expected_rev` + `plan_digest`, checks `AuthorizationPlugin`, invokes `GraphPlugin::before_rail_apply` (where plugins such as `std.principals` can require a verified human-presence nonce), and commits the new `OntologyDocument` + `ontology_rev` atomically inside one `CommitBatch`.
+- **`rail.apply` (atomic cutover without write starvation):** Checks `expected_ontology_rev == current_ontology_rev` (rather than requiring strict `head_rev` equality on busy Spaces) plus `plan_digest`, re-validates only the delta nodes/edges modified in `(plan_rev, head_rev]` (capped at `1,000` delta records; returns `PlanStale` if exceeded or invalidated), checks `AuthorizationPlugin` + `GraphPlugin::before_rail_apply`, and commits the new `OntologyDocument` + `ontology_rev` atomically inside one `CommitBatch`. Synchronous inline migrations/index backfills are capped at `10,000` affected nodes (`MigrationTooLarge` if exceeded).
+
+### 3.5 Kernel Invariants & Edge-Case Contracts
+
+Nine kernel contracts lock down security, cross-DB parity, and operational resilience:
+
+1. **`owned_fields` Protection & 2-Phase `before_commit` Pipeline:** Any field declared in `TraitDef.owned_fields` is rejected on direct `ApplyTx` (`ErrorCode::OwnedFieldProtected`) unless the trait explicitly sets `allow_direct_write: true`. Inside the Commit Sequencer, writes execute in a deterministic 4-step pipeline: **(a) Phase 1 Mutate** (owning plugins write only their disjoint `owned_fields` in declared order) -> **(b) Schema & Structural Check** (JSON Schema Draft 2020-12, `acyclic`, `max_out`/`max_in`, directional `on_delete_from`/`on_delete_to`) -> **(c) Phase 2 Validate** (plugins verify final `(old_node, new_node)` diffs) -> **(d) In-Tx Authorization Re-check** (Tier 1/Tier 3 `AuthorizationPlugin` across all affected & cascaded records).
+2. **Directional `on_delete` (`on_delete_from` / `on_delete_to`):** Separate delete policies for source and target endpoints; any `Restrict` hit anywhere in a cascade rolls back the entire transaction.
+3. **Per-Space Blob Isolation & Orphan GC:** Blobs are scoped by `(space_id, digest)` so no Space can read or probe another Space's blobs. `PutBlob` writes unpinned blobs with a 24-hour staging window; committing a reference (or explicit pin op) marks the blob pinned so background GC only reclaims abandoned uploads.
+4. **Plugin-Private `plugin_state`:** Every `plugin_state` read/write is strictly namespaced by `(space_id, plugin_id)` so plugins cannot read each other's secrets (API key hashes, credential bindings, presence nonces). `plugin_state` writes are **never** emitted into public `revisions` diffs or SSE/WebSocket streams.
+5. **Order-Preserving Binary Index Tuples:** `node_indexes.key_tuple` uses a canonical order-preserving binary encoding (`BYTEA` in Postgres, `BLOB` in SQLite: type-tagged `null < bool < sign-flipped numeric < null-escaped UTF-8`) so numeric, negative, and timestamp indexes sort identically across Postgres, SQLite, and `InMemory`. Indexes are `sparse: true` by default and reject non-scalar (object/array) key values.
+6. **Strict `Op` Semantics:** Immutable `node_type`, top-level `PatchNode` replacement (`null` deletes), strict `LinkEdge` + dedicated `PatchEdge`.
+7. **Non-Starving `rail.apply` & Backfill Caps:** `expected_ontology_rev` + `(plan_rev, head_rev]` delta re-validation (max `1,000` delta records) and `10,000`-node inline backfill cap.
+8. **Atomic Space Bootstrap & Monotonic `Clock`:** `SpaceCreate` (gated by server-level `space_admin` authorization) accepts an optional `bootstrap: Option<BootstrapBatch>` committed atomically at `rev = 1` as `ActorId::system("bootstrap")` (solves default-deny chicken-and-egg setup). All timestamps come from an injectable `Clock` trait (`SystemClock` in prod, `SimClock` in tests) clamped monotonically per Space: `commit_ts = max(clock.now_ms(), space.last_commit_ts_ms)`.
+9. **Hard Resource Ceilings & `HistoryRedact` Tombstones:** `max_changeset_ops = 1_000`, `max_node_bytes = 256 KiB`, `max_acyclic_visit = 10_000` (`ClosureTooLarge`), `max_cascade_depth = 16`, and `max_query_scan_rows = 2_000` (if authorization post-filtering hits the scan ceiling before `limit`, `Query` yields matches found so far plus an opaque `next_cursor`). `HistoryRedact` replaces the targeted revision payload with a tombstone (`redacted: true`), keeping G1 gapless revision numbers intact while `as_of` reads over redacted history return `ErrorCode::HistoryGone`.
 
 ---
 
@@ -509,10 +531,10 @@ Both ship purely as composed graph definitions + tiny `GraphPlugin` hooks:
     }
   },
   "edge_types": {
-    "attached_to": { "from_types": ["artifact"], "to_traits": ["std.attachable"], "on_delete": "detach" },
-    "discusses":   { "from_types": ["thread"],   "to_traits": ["std.commentable"], "max_out": 1, "on_delete": "cascade" },
-    "in_thread":   { "from_types": ["comment"],  "to_types": ["thread"],           "max_out": 1, "on_delete": "cascade" },
-    "replies_to":  { "from_types": ["comment"],  "to_types": ["comment"],          "max_out": 1, "acyclic": true, "on_delete": "detach" }
+    "attached_to": { "from_types": ["artifact"], "to_traits": ["std.attachable"], "on_delete_from": "detach", "on_delete_to": "detach" },
+    "discusses":   { "from_types": ["thread"],   "to_traits": ["std.commentable"], "max_out": 1, "on_delete_from": "detach", "on_delete_to": "cascade" },
+    "in_thread":   { "from_types": ["comment"],  "to_types": ["thread"],           "max_out": 1, "on_delete_from": "detach", "on_delete_to": "cascade" },
+    "replies_to":  { "from_types": ["comment"],  "to_types": ["comment"],          "max_out": 1, "acyclic": true, "on_delete_from": "detach", "on_delete_to": "detach" }
   }
 }
 ```
@@ -576,9 +598,10 @@ pub trait StorageDriver: Send + Sync {
     /// Atomically persists nodes, edges, declared node_indexes, plugin_state ops, revision log, and idempotency key.
     async fn commit(&self, space_id: &SpaceId, epoch: Epoch, batch: CommitBatch) -> Result<Revision, StorageError>;
 
-    /// Content-addressed blob storage for binary payloads (artifacts, optional UI bundles).
-    async fn put_blob(&self, digest: Digest, bytes: Bytes) -> Result<(), StorageError>;
-    async fn get_blob(&self, digest: Digest) -> Result<Option<Bytes>, StorageError>;
+    /// Per-Space content-addressed blob storage for binary payloads (artifacts, optional UI bundles).
+    async fn put_blob(&self, space_id: &SpaceId, digest: Digest, bytes: Bytes, created_at_ms: i64) -> Result<(), StorageError>;
+    async fn get_blob(&self, space_id: &SpaceId, digest: Digest) -> Result<Option<Bytes>, StorageError>;
+    async fn sweep_unpinned_blobs(&self, space_id: &SpaceId, older_than_ms: i64) -> Result<u64, StorageError>;
 }
 ```
 
@@ -599,11 +622,11 @@ Both `plug-store-postgres` and `plug-store-sqlite` share a pure, domain-agnostic
 | `ontologies` | `(space_id, version)` | Full canonical `OntologyDocument` JSON + `blake3` digest + `applied_at_ms`. |
 | `nodes` | `(space_id, id)` | `node_type`, `fields` (JSONB/JSON), `rev`, `created_at_ms`, `updated_at_ms`, `created_by`. Index `(space_id, node_type, id)`. |
 | `edges` | `(space_id, from_id, kind, to_kind, to_id)` | `props`, `rev`, `created_at_ms`. Reverse index `(space_id, to_kind, to_id, kind, from_id)` for incoming traversals & `on_delete`. |
-| `node_indexes` | `(space_id, index_name, key_tuple, node_id)` | Generic declared secondary & unique indexes over `fields.*` and `$created_at_ms` / `$created_by` / `$node_type`. Unique indexes add a unique constraint on `(space_id, index_name, key_tuple)` where `is_unique = true`. |
-| `revisions` | `(space_id, rev)` | Gapless commit log (`CommittedEntry` forward/inverse diffs, `actor_id`, timestamp, affected IDs). Source of truth for `history`, SSE/WS deltas, and `after_commit` hooks. |
+| `node_indexes` | `(space_id, index_name, key_tuple, node_id)` | Generic declared secondary & unique indexes over `fields.*` and `$created_at_ms` / `$created_by` / `$node_type`. `key_tuple` is order-preserving binary (`BYTEA`/`BLOB`); sparse by default. Unique indexes enforce `(space_id, index_name, key_tuple)` where `is_unique = true`. |
+| `revisions` | `(space_id, rev)` | Gapless commit log (`CommittedEntry` forward/inverse node/edge diffs, `actor_id`, timestamp, affected IDs, `redacted` tombstone flag). Never contains `plugin_state`. Source of truth for `history`, SSE/WS deltas, and `after_commit` hooks. |
 | `idempotency_keys` | `(space_id, key_hash)` | 24-hour replay cache (`blake3(actor_id || method || key)` + params hash + cached `Commit`). |
-| `blobs` | `(digest)` | Immutable content-addressed binary payloads (`blake3`), referenced by plugins such as `std.artifacts`. |
-| `plugin_state` | `(space_id, plugin_id, key)` | Transactional per-plugin KV with optional `expires_at_ms` (committed inside `CommitBatch`). Powers `std.work_lease` TTLs, `std.principals` credential bindings & presence nonces, and `after_commit` hook checkpoints/DLQ with zero domain tables. |
+| `blobs` | `(space_id, digest)` | Per-Space content-addressed binary payloads (`blake3`, `created_at_ms`, `pinned`), eliminating cross-Space existence oracles and allowing 24h GC of unpinned staging uploads. |
+| `plugin_state` | `(space_id, plugin_id, key)` | Strictly plugin-private transactional KV with optional `expires_at_ms` (committed inside `CommitBatch`, never emitted to `revisions`). Powers `std.work_lease` TTLs, `std.principals` credential bindings & presence nonces, and `after_commit` hook checkpoints/DLQ. |
 
 ### 8.3 G1–G5 Durability & Concurrency Guarantees
 
@@ -653,6 +676,11 @@ Both Spaces run side-by-side on the exact same `plug` binary with **zero** domai
 
 ---
 
-## 11. Next Steps
+## 11. Core Implementation Focus (Layer 0 + Layer 1)
 
-Milestones and implementation remain paused until this specification is finalized. Once locked, we will define the phased milestone plan starting from Layer 0 (`StorageDriver`: SQLite + PostgreSQL) and Layer 1 (`plug-model` + `plug-plugin-api` + `plug-kernel`), followed by `plug-std` and `plug-net`.
+Implementation begins strictly with **Core**—zero domain plugins, zero HTTP/MCP transports yet—so the typed, schema-enforced, ACID graph primitive is rock-solid and independently embeddable:
+
+1. **`plug-model`:** Pure zero-I/O data model (`Node`, `Edge`, `Endpoint`, `TraitDef`, `NodeTypeDef`, `EdgeTypeDef`, `IndexDef`, `OntologyDocument`, 6-op `ChangeSet`/`Precondition`, `Commit`, `ApiError`, and order-preserving binary `TupleEncoder`).
+2. **`plug-plugin-api`:** All 5 plugin traits (`StorageDriver`/`StorageReader`, `AuthenticationPlugin`, `AuthorizationPlugin`, `GraphPlugin`, `HookPlugin`), `Clock`/`SimClock`, `CommitBatch`, and `PluginStateOp`.
+3. **`plug-kernel` + `InMemoryStorageDriver`:** Multi-Space router, single-writer Commit Sequencer (G1–G5), flat trait composer + JSON Schema Draft 2020-12 validation, `owned_fields` protection + 2-phase `before_commit`, directional `on_delete_from`/`on_delete_to` + bounded `acyclic`/`max_out`/`max_in`, order-preserving `node_indexes`, plugin-private `plugin_state`, per-Space `blobs`, `OverlayReader` + `rail.plan`/`rail.apply` with delta re-validation & non-lockout proof, `SpaceCreate.bootstrap`, and `HistoryRedact`.
+4. **`plug-store-sqlite` & `plug-store-postgres`:** 9-table `StorageDriver` implementations verified by one shared `StorageConformance` test suite.
