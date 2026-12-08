@@ -589,6 +589,7 @@ impl Kernel {
             false,
         )
         .await?;
+        drop(reader);
         self.storage
             .put_blob(space_id, digest, bytes, self.clock.now_ms())
             .await?;
@@ -613,6 +614,7 @@ impl Kernel {
             false,
         )
         .await?;
+        drop(reader);
         self.storage
             .get_blob(space_id, digest)
             .await?
@@ -637,6 +639,7 @@ impl Kernel {
             false,
         )
         .await?;
+        drop(reader);
         self.storage
             .sweep_unpinned_blobs(space_id, older_than_ms)
             .await
@@ -746,6 +749,7 @@ impl Kernel {
         let plan = plugin
             .handle_command(space_id, actor, &cmd, reader.as_ref(), now_ms)
             .await?;
+        drop(reader);
 
         // Enforce plugin-private plugin_state namespace!
         for op in &plan.plugin_state_ops {
@@ -1142,6 +1146,7 @@ impl Kernel {
             false,
         )
         .await?;
+        drop(reader);
 
         let seq_arc = self.sequencer_for(space_id);
         let mut seq = seq_arc.lock().await;

@@ -13,7 +13,8 @@ use plug_plugin_api::{
     CommitBatch, IdempotencyRecord, PluginStateOp, StorageDriver, StorageError, StorageReader,
 };
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
-use sqlx::{Row, SqlitePool};
+use sqlx::{Row, Sqlite, SqliteExecutor, SqlitePool, Transaction};
+use tokio::sync::Mutex;
 
 const SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS spaces (
@@ -115,6 +116,7 @@ CREATE TABLE IF NOT EXISTS plugin_state (
 #[derive(Clone)]
 pub struct SqliteStorageDriver {
     pool: SqlitePool,
+    wal_mode: bool,
 }
 
 impl SqliteStorageDriver {
@@ -131,7 +133,10 @@ impl SqliteStorageDriver {
             .connect_with(opts)
             .await
             .map_err(map_sqlx_err)?;
-        let driver = Self { pool };
+        let driver = Self {
+            pool,
+            wal_mode: true,
+        };
         driver.migrate().await?;
         Ok(driver)
     }
@@ -146,9 +151,37 @@ impl SqliteStorageDriver {
             .connect_with(opts)
             .await
             .map_err(map_sqlx_err)?;
-        let driver = Self { pool };
+        let driver = Self {
+            pool,
+            wal_mode: false,
+        };
         driver.migrate().await?;
         Ok(driver)
+    }
+
+    /// Runs `PRAGMA integrity_check` and fails if SQLite reports any corruption.
+    pub async fn integrity_check(&self) -> Result<(), StorageError> {
+        let row = sqlx::query("PRAGMA integrity_check")
+            .fetch_one(&self.pool)
+            .await
+            .map_err(map_sqlx_err)?;
+        let status: String = row.get(0);
+        if status.eq_ignore_ascii_case("ok") {
+            Ok(())
+        } else {
+            Err(StorageError::Backend(format!(
+                "sqlite integrity_check failed: {status}"
+            )))
+        }
+    }
+
+    /// Disables or configures SQLite WAL autocheckpoint page threshold on pooled connections.
+    pub async fn set_wal_autocheckpoint(&self, pages: i64) -> Result<(), StorageError> {
+        sqlx::query(&format!("PRAGMA wal_autocheckpoint = {pages}"))
+            .execute(&self.pool)
+            .await
+            .map_err(map_sqlx_err)?;
+        Ok(())
     }
 
     async fn migrate(&self) -> Result<(), StorageError> {
@@ -160,88 +193,481 @@ impl SqliteStorageDriver {
     }
 }
 
-struct SqliteReader {
+/// Non-transactional pool reader used only for single-connection `:memory:` databases.
+struct SqlitePoolReader {
     pool: SqlitePool,
     space_id: SpaceId,
 }
 
-#[async_trait]
-impl StorageReader for SqliteReader {
-    async fn space_meta(&self) -> Result<SpaceMeta, StorageError> {
-        fetch_space_meta(&self.pool, &self.space_id)
-            .await?
-            .ok_or_else(|| StorageError::NotFound(format!("space '{}' not found", self.space_id)))
-    }
+/// True point-in-time WAL snapshot reader (`BEGIN DEFERRED` with pinned WAL read mark).
+/// Guarantees G2 linearizable snapshot isolation even while concurrent writers commit.
+struct SqliteWalSnapshotReader {
+    tx: Mutex<Transaction<'static, Sqlite>>,
+    space_id: SpaceId,
+}
 
-    async fn get_ontology(&self, version: u64) -> Result<Option<OntologyDocument>, StorageError> {
-        let row = sqlx::query(
-            "SELECT doc_json FROM ontologies WHERE space_id = ?1 AND version = ?2",
-        )
-        .bind(self.space_id.as_str())
+async fn exec_space_meta<'e, E: SqliteExecutor<'e>>(
+    exec: E,
+    space_id: &SpaceId,
+) -> Result<SpaceMeta, StorageError> {
+    fetch_space_meta_exec(exec, space_id)
+        .await?
+        .ok_or_else(|| StorageError::NotFound(format!("space '{space_id}' not found")))
+}
+
+async fn exec_get_ontology<'e, E: SqliteExecutor<'e>>(
+    exec: E,
+    space_id: &SpaceId,
+    version: u64,
+) -> Result<Option<OntologyDocument>, StorageError> {
+    let row = sqlx::query("SELECT doc_json FROM ontologies WHERE space_id = ?1 AND version = ?2")
+        .bind(space_id.as_str())
         .bind(version as i64)
-        .fetch_optional(&self.pool)
+        .fetch_optional(exec)
         .await
         .map_err(map_sqlx_err)?;
-        match row {
-            Some(r) => {
-                let s: String = r.get("doc_json");
-                let doc = serde_json::from_str(&s)
-                    .map_err(|e| StorageError::Backend(format!("corrupt ontology json: {e}")))?;
-                Ok(Some(doc))
-            }
-            None => Ok(None),
+    match row {
+        Some(r) => {
+            let s: String = r.get("doc_json");
+            let doc = serde_json::from_str(&s)
+                .map_err(|e| StorageError::Backend(format!("corrupt ontology json: {e}")))?;
+            Ok(Some(doc))
         }
+        None => Ok(None),
     }
+}
 
-    async fn get_node(&self, id: NodeId) -> Result<Option<Node>, StorageError> {
-        let row = sqlx::query(
+async fn exec_get_node<'e, E: SqliteExecutor<'e>>(
+    exec: E,
+    space_id: &SpaceId,
+    id: NodeId,
+) -> Result<Option<Node>, StorageError> {
+    let row = sqlx::query(
+        "SELECT id, node_type, fields_json, rev, created_at_ms, updated_at_ms, created_by \
+         FROM nodes WHERE space_id = ?1 AND id = ?2",
+    )
+    .bind(space_id.as_str())
+    .bind(id.to_string())
+    .fetch_optional(exec)
+    .await
+    .map_err(map_sqlx_err)?;
+    row.map(|r| decode_node(space_id, &r)).transpose()
+}
+
+async fn exec_scan_nodes<'e, E: SqliteExecutor<'e>>(
+    exec: E,
+    space_id: &SpaceId,
+    node_type: Option<&TypeKey>,
+    after: Option<NodeId>,
+    limit: usize,
+) -> Result<Vec<Node>, StorageError> {
+    let after_str = after.map(|id| id.to_string()).unwrap_or_default();
+    let rows = if let Some(nt) = node_type {
+        sqlx::query(
             "SELECT id, node_type, fields_json, rev, created_at_ms, updated_at_ms, created_by \
-             FROM nodes WHERE space_id = ?1 AND id = ?2",
+             FROM nodes WHERE space_id = ?1 AND node_type = ?2 AND id > ?3 \
+             ORDER BY id ASC LIMIT ?4",
         )
-        .bind(self.space_id.as_str())
-        .bind(id.to_string())
-        .fetch_optional(&self.pool)
+        .bind(space_id.as_str())
+        .bind(nt.as_str())
+        .bind(&after_str)
+        .bind(limit as i64)
+        .fetch_all(exec)
+        .await
+        .map_err(map_sqlx_err)?
+    } else {
+        sqlx::query(
+            "SELECT id, node_type, fields_json, rev, created_at_ms, updated_at_ms, created_by \
+             FROM nodes WHERE space_id = ?1 AND id > ?2 \
+             ORDER BY id ASC LIMIT ?3",
+        )
+        .bind(space_id.as_str())
+        .bind(&after_str)
+        .bind(limit as i64)
+        .fetch_all(exec)
+        .await
+        .map_err(map_sqlx_err)?
+    };
+    rows.iter().map(|r| decode_node(space_id, r)).collect()
+}
+
+async fn exec_scan_index<'e, E: SqliteExecutor<'e>>(
+    exec: E,
+    space_id: &SpaceId,
+    index_name: &str,
+    prefix: &[u8],
+    after: Option<(&[u8], NodeId)>,
+    limit: usize,
+) -> Result<Vec<(Vec<u8>, NodeId)>, StorageError> {
+    let upper = prefix_upper_bound(prefix);
+    let rows = match (after, upper) {
+        (Some((after_t, after_id)), Some(ub)) => {
+            sqlx::query(
+                "SELECT key_tuple, node_id FROM node_indexes \
+                 WHERE space_id = ?1 AND index_name = ?2 \
+                   AND key_tuple >= ?3 AND key_tuple < ?4 \
+                   AND (key_tuple > ?5 OR (key_tuple = ?5 AND node_id > ?6)) \
+                 ORDER BY key_tuple ASC, node_id ASC LIMIT ?7",
+            )
+            .bind(space_id.as_str())
+            .bind(index_name)
+            .bind(prefix)
+            .bind(&ub)
+            .bind(after_t)
+            .bind(after_id.to_string())
+            .bind(limit as i64)
+            .fetch_all(exec)
+            .await
+            .map_err(map_sqlx_err)?
+        }
+        (Some((after_t, after_id)), None) => {
+            sqlx::query(
+                "SELECT key_tuple, node_id FROM node_indexes \
+                 WHERE space_id = ?1 AND index_name = ?2 \
+                   AND key_tuple >= ?3 \
+                   AND (key_tuple > ?4 OR (key_tuple = ?4 AND node_id > ?5)) \
+                 ORDER BY key_tuple ASC, node_id ASC LIMIT ?6",
+            )
+            .bind(space_id.as_str())
+            .bind(index_name)
+            .bind(prefix)
+            .bind(after_t)
+            .bind(after_id.to_string())
+            .bind(limit as i64)
+            .fetch_all(exec)
+            .await
+            .map_err(map_sqlx_err)?
+        }
+        (None, Some(ub)) => {
+            sqlx::query(
+                "SELECT key_tuple, node_id FROM node_indexes \
+                 WHERE space_id = ?1 AND index_name = ?2 \
+                   AND key_tuple >= ?3 AND key_tuple < ?4 \
+                 ORDER BY key_tuple ASC, node_id ASC LIMIT ?5",
+            )
+            .bind(space_id.as_str())
+            .bind(index_name)
+            .bind(prefix)
+            .bind(&ub)
+            .bind(limit as i64)
+            .fetch_all(exec)
+            .await
+            .map_err(map_sqlx_err)?
+        }
+        (None, None) => {
+            sqlx::query(
+                "SELECT key_tuple, node_id FROM node_indexes \
+                 WHERE space_id = ?1 AND index_name = ?2 \
+                   AND key_tuple >= ?3 \
+                 ORDER BY key_tuple ASC, node_id ASC LIMIT ?4",
+            )
+            .bind(space_id.as_str())
+            .bind(index_name)
+            .bind(prefix)
+            .bind(limit as i64)
+            .fetch_all(exec)
+            .await
+            .map_err(map_sqlx_err)?
+        }
+    };
+
+    let mut out = Vec::with_capacity(rows.len());
+    for r in rows {
+        let tuple: Vec<u8> = r.get("key_tuple");
+        let nid_str: String = r.get("node_id");
+        let nid: NodeId = nid_str
+            .parse()
+            .map_err(|e| StorageError::Backend(format!("corrupt node_id: {e}")))?;
+        out.push((tuple, nid));
+    }
+    Ok(out)
+}
+
+async fn exec_get_unique_index<'e, E: SqliteExecutor<'e>>(
+    exec: E,
+    space_id: &SpaceId,
+    index_name: &str,
+    key_tuple: &[u8],
+) -> Result<Option<NodeId>, StorageError> {
+    let row = sqlx::query(
+        "SELECT node_id FROM node_indexes \
+         WHERE space_id = ?1 AND index_name = ?2 AND key_tuple = ?3 AND is_unique = 1 LIMIT 1",
+    )
+    .bind(space_id.as_str())
+    .bind(index_name)
+    .bind(key_tuple)
+    .fetch_optional(exec)
+    .await
+    .map_err(map_sqlx_err)?;
+    match row {
+        Some(r) => {
+            let s: String = r.get("node_id");
+            Ok(Some(
+                s.parse()
+                    .map_err(|e| StorageError::Backend(format!("corrupt node_id: {e}")))?,
+            ))
+        }
+        None => Ok(None),
+    }
+}
+
+async fn exec_get_edge<'e, E: SqliteExecutor<'e>>(
+    exec: E,
+    space_id: &SpaceId,
+    from: NodeId,
+    kind: &EdgeKindKey,
+    to: &Endpoint,
+) -> Result<Option<Edge>, StorageError> {
+    let row = sqlx::query(
+        "SELECT from_id, kind, to_kind, to_id, props_json, rev, created_at_ms \
+         FROM edges WHERE space_id = ?1 AND from_id = ?2 AND kind = ?3 AND to_kind = ?4 AND to_id = ?5",
+    )
+    .bind(space_id.as_str())
+    .bind(from.to_string())
+    .bind(kind.as_str())
+    .bind(to.to_kind_tag())
+    .bind(to.to_id_string())
+    .fetch_optional(exec)
+    .await
+    .map_err(map_sqlx_err)?;
+    row.map(|r| decode_edge(space_id, &r)).transpose()
+}
+
+async fn exec_list_edges_out<'e, E: SqliteExecutor<'e>>(
+    exec: E,
+    space_id: &SpaceId,
+    from: NodeId,
+    kind: Option<&EdgeKindKey>,
+) -> Result<Vec<Edge>, StorageError> {
+    let rows = if let Some(k) = kind {
+        sqlx::query(
+            "SELECT from_id, kind, to_kind, to_id, props_json, rev, created_at_ms \
+             FROM edges WHERE space_id = ?1 AND from_id = ?2 AND kind = ?3",
+        )
+        .bind(space_id.as_str())
+        .bind(from.to_string())
+        .bind(k.as_str())
+        .fetch_all(exec)
+        .await
+        .map_err(map_sqlx_err)?
+    } else {
+        sqlx::query(
+            "SELECT from_id, kind, to_kind, to_id, props_json, rev, created_at_ms \
+             FROM edges WHERE space_id = ?1 AND from_id = ?2",
+        )
+        .bind(space_id.as_str())
+        .bind(from.to_string())
+        .fetch_all(exec)
+        .await
+        .map_err(map_sqlx_err)?
+    };
+    rows.iter().map(|r| decode_edge(space_id, r)).collect()
+}
+
+async fn exec_list_edges_in<'e, E: SqliteExecutor<'e>>(
+    exec: E,
+    space_id: &SpaceId,
+    to: &Endpoint,
+    kind: Option<&EdgeKindKey>,
+) -> Result<Vec<Edge>, StorageError> {
+    let rows = if let Some(k) = kind {
+        sqlx::query(
+            "SELECT from_id, kind, to_kind, to_id, props_json, rev, created_at_ms \
+             FROM edges WHERE space_id = ?1 AND to_kind = ?2 AND to_id = ?3 AND kind = ?4",
+        )
+        .bind(space_id.as_str())
+        .bind(to.to_kind_tag())
+        .bind(to.to_id_string())
+        .bind(k.as_str())
+        .fetch_all(exec)
+        .await
+        .map_err(map_sqlx_err)?
+    } else {
+        sqlx::query(
+            "SELECT from_id, kind, to_kind, to_id, props_json, rev, created_at_ms \
+             FROM edges WHERE space_id = ?1 AND to_kind = ?2 AND to_id = ?3",
+        )
+        .bind(space_id.as_str())
+        .bind(to.to_kind_tag())
+        .bind(to.to_id_string())
+        .fetch_all(exec)
+        .await
+        .map_err(map_sqlx_err)?
+    };
+    rows.iter().map(|r| decode_edge(space_id, r)).collect()
+}
+
+async fn exec_get_plugin_state<'e, E: SqliteExecutor<'e>>(
+    exec: E,
+    space_id: &SpaceId,
+    plugin_id: &PluginId,
+    key: &[u8],
+    now_ms: i64,
+) -> Result<Option<Vec<u8>>, StorageError> {
+    let row = sqlx::query(
+        "SELECT value FROM plugin_state \
+         WHERE space_id = ?1 AND plugin_id = ?2 AND key = ?3 \
+           AND (expires_at_ms IS NULL OR expires_at_ms > ?4)",
+    )
+    .bind(space_id.as_str())
+    .bind(plugin_id.as_str())
+    .bind(key)
+    .bind(now_ms)
+    .fetch_optional(exec)
+    .await
+    .map_err(map_sqlx_err)?;
+    Ok(row.map(|r| r.get("value")))
+}
+
+async fn exec_scan_plugin_state<'e, E: SqliteExecutor<'e>>(
+    exec: E,
+    space_id: &SpaceId,
+    plugin_id: &PluginId,
+    prefix: &[u8],
+    now_ms: i64,
+    limit: usize,
+) -> Result<Vec<(Vec<u8>, Vec<u8>)>, StorageError> {
+    let upper = prefix_upper_bound(prefix);
+    let rows = if let Some(ub) = upper {
+        sqlx::query(
+            "SELECT key, value FROM plugin_state \
+             WHERE space_id = ?1 AND plugin_id = ?2 AND key >= ?3 AND key < ?4 \
+               AND (expires_at_ms IS NULL OR expires_at_ms > ?5) \
+             ORDER BY key ASC LIMIT ?6",
+        )
+        .bind(space_id.as_str())
+        .bind(plugin_id.as_str())
+        .bind(prefix)
+        .bind(&ub)
+        .bind(now_ms)
+        .bind(limit as i64)
+        .fetch_all(exec)
+        .await
+        .map_err(map_sqlx_err)?
+    } else {
+        sqlx::query(
+            "SELECT key, value FROM plugin_state \
+             WHERE space_id = ?1 AND plugin_id = ?2 AND key >= ?3 \
+               AND (expires_at_ms IS NULL OR expires_at_ms > ?4) \
+             ORDER BY key ASC LIMIT ?5",
+        )
+        .bind(space_id.as_str())
+        .bind(plugin_id.as_str())
+        .bind(prefix)
+        .bind(now_ms)
+        .bind(limit as i64)
+        .fetch_all(exec)
+        .await
+        .map_err(map_sqlx_err)?
+    };
+    Ok(rows
+        .into_iter()
+        .map(|r| (r.get("key"), r.get("value")))
+        .collect())
+}
+
+async fn exec_has_blob<'e, E: SqliteExecutor<'e>>(
+    exec: E,
+    space_id: &SpaceId,
+    digest: Digest,
+) -> Result<bool, StorageError> {
+    let row = sqlx::query("SELECT 1 FROM blobs WHERE space_id = ?1 AND digest = ?2 LIMIT 1")
+        .bind(space_id.as_str())
+        .bind(&digest.0[..])
+        .fetch_optional(exec)
         .await
         .map_err(map_sqlx_err)?;
-        row.map(|r| decode_node(&self.space_id, &r)).transpose()
-    }
+    Ok(row.is_some())
+}
 
+async fn exec_get_idempotency<'e, E: SqliteExecutor<'e>>(
+    exec: E,
+    space_id: &SpaceId,
+    key_hash: Digest,
+    now_ms: i64,
+) -> Result<Option<IdempotencyRecord>, StorageError> {
+    let row = sqlx::query(
+        "SELECT params_hash, commit_json, expires_at_ms FROM idempotency_keys \
+         WHERE space_id = ?1 AND key_hash = ?2 AND expires_at_ms > ?3",
+    )
+    .bind(space_id.as_str())
+    .bind(&key_hash.0[..])
+    .bind(now_ms)
+    .fetch_optional(exec)
+    .await
+    .map_err(map_sqlx_err)?;
+    match row {
+        Some(r) => {
+            let pbytes: Vec<u8> = r.get("params_hash");
+            let arr: [u8; 32] = pbytes
+                .try_into()
+                .map_err(|_| StorageError::Backend("corrupt params_hash".into()))?;
+            let cjson: String = r.get("commit_json");
+            let commit = serde_json::from_str(&cjson)
+                .map_err(|e| StorageError::Backend(format!("corrupt commit_json: {e}")))?;
+            Ok(Some(IdempotencyRecord {
+                key_hash,
+                params_hash: Digest(arr),
+                commit,
+                expires_at_ms: r.get("expires_at_ms"),
+            }))
+        }
+        None => Ok(None),
+    }
+}
+
+async fn exec_scan_revisions<'e, E: SqliteExecutor<'e>>(
+    exec: E,
+    space_id: &SpaceId,
+    after_rev: Revision,
+    limit: usize,
+) -> Result<Vec<CommittedEntry>, StorageError> {
+    let rows = sqlx::query(
+        "SELECT entry_json, redacted FROM revisions \
+         WHERE space_id = ?1 AND rev > ?2 ORDER BY rev ASC LIMIT ?3",
+    )
+    .bind(space_id.as_str())
+    .bind(after_rev.0 as i64)
+    .bind(limit as i64)
+    .fetch_all(exec)
+    .await
+    .map_err(map_sqlx_err)?;
+
+    let mut out = Vec::with_capacity(rows.len());
+    for r in rows {
+        let s: String = r.get("entry_json");
+        let mut entry: CommittedEntry = serde_json::from_str(&s)
+            .map_err(|e| StorageError::Backend(format!("corrupt revision json: {e}")))?;
+        let redacted: i64 = r.get("redacted");
+        if redacted != 0 {
+            entry.redacted = true;
+            entry.node_diffs.clear();
+            entry.edge_diffs.clear();
+        }
+        out.push(entry);
+    }
+    Ok(out)
+}
+
+#[async_trait]
+impl StorageReader for SqlitePoolReader {
+    async fn space_meta(&self) -> Result<SpaceMeta, StorageError> {
+        exec_space_meta(&self.pool, &self.space_id).await
+    }
+    async fn get_ontology(&self, version: u64) -> Result<Option<OntologyDocument>, StorageError> {
+        exec_get_ontology(&self.pool, &self.space_id, version).await
+    }
+    async fn get_node(&self, id: NodeId) -> Result<Option<Node>, StorageError> {
+        exec_get_node(&self.pool, &self.space_id, id).await
+    }
     async fn scan_nodes(
         &self,
         node_type: Option<&TypeKey>,
         after: Option<NodeId>,
         limit: usize,
     ) -> Result<Vec<Node>, StorageError> {
-        let after_str = after.map(|id| id.to_string()).unwrap_or_default();
-        let rows = if let Some(nt) = node_type {
-            sqlx::query(
-                "SELECT id, node_type, fields_json, rev, created_at_ms, updated_at_ms, created_by \
-                 FROM nodes WHERE space_id = ?1 AND node_type = ?2 AND id > ?3 \
-                 ORDER BY id ASC LIMIT ?4",
-            )
-            .bind(self.space_id.as_str())
-            .bind(nt.as_str())
-            .bind(&after_str)
-            .bind(limit as i64)
-            .fetch_all(&self.pool)
-            .await
-            .map_err(map_sqlx_err)?
-        } else {
-            sqlx::query(
-                "SELECT id, node_type, fields_json, rev, created_at_ms, updated_at_ms, created_by \
-                 FROM nodes WHERE space_id = ?1 AND id > ?2 \
-                 ORDER BY id ASC LIMIT ?3",
-            )
-            .bind(self.space_id.as_str())
-            .bind(&after_str)
-            .bind(limit as i64)
-            .fetch_all(&self.pool)
-            .await
-            .map_err(map_sqlx_err)?
-        };
-        rows.iter().map(|r| decode_node(&self.space_id, r)).collect()
+        exec_scan_nodes(&self.pool, &self.space_id, node_type, after, limit).await
     }
-
     async fn scan_index(
         &self,
         index_name: &str,
@@ -249,221 +675,45 @@ impl StorageReader for SqliteReader {
         after: Option<(&[u8], NodeId)>,
         limit: usize,
     ) -> Result<Vec<(Vec<u8>, NodeId)>, StorageError> {
-        let upper = prefix_upper_bound(prefix);
-        let rows = match (after, upper) {
-            (Some((after_t, after_id)), Some(ub)) => {
-                sqlx::query(
-                    "SELECT key_tuple, node_id FROM node_indexes \
-                     WHERE space_id = ?1 AND index_name = ?2 \
-                       AND key_tuple >= ?3 AND key_tuple < ?4 \
-                       AND (key_tuple > ?5 OR (key_tuple = ?5 AND node_id > ?6)) \
-                     ORDER BY key_tuple ASC, node_id ASC LIMIT ?7",
-                )
-                .bind(self.space_id.as_str())
-                .bind(index_name)
-                .bind(prefix)
-                .bind(&ub)
-                .bind(after_t)
-                .bind(after_id.to_string())
-                .bind(limit as i64)
-                .fetch_all(&self.pool)
-                .await
-                .map_err(map_sqlx_err)?
-            }
-            (Some((after_t, after_id)), None) => {
-                sqlx::query(
-                    "SELECT key_tuple, node_id FROM node_indexes \
-                     WHERE space_id = ?1 AND index_name = ?2 \
-                       AND key_tuple >= ?3 \
-                       AND (key_tuple > ?4 OR (key_tuple = ?4 AND node_id > ?5)) \
-                     ORDER BY key_tuple ASC, node_id ASC LIMIT ?6",
-                )
-                .bind(self.space_id.as_str())
-                .bind(index_name)
-                .bind(prefix)
-                .bind(after_t)
-                .bind(after_id.to_string())
-                .bind(limit as i64)
-                .fetch_all(&self.pool)
-                .await
-                .map_err(map_sqlx_err)?
-            }
-            (None, Some(ub)) => {
-                sqlx::query(
-                    "SELECT key_tuple, node_id FROM node_indexes \
-                     WHERE space_id = ?1 AND index_name = ?2 \
-                       AND key_tuple >= ?3 AND key_tuple < ?4 \
-                     ORDER BY key_tuple ASC, node_id ASC LIMIT ?5",
-                )
-                .bind(self.space_id.as_str())
-                .bind(index_name)
-                .bind(prefix)
-                .bind(&ub)
-                .bind(limit as i64)
-                .fetch_all(&self.pool)
-                .await
-                .map_err(map_sqlx_err)?
-            }
-            (None, None) => {
-                sqlx::query(
-                    "SELECT key_tuple, node_id FROM node_indexes \
-                     WHERE space_id = ?1 AND index_name = ?2 \
-                       AND key_tuple >= ?3 \
-                     ORDER BY key_tuple ASC, node_id ASC LIMIT ?4",
-                )
-                .bind(self.space_id.as_str())
-                .bind(index_name)
-                .bind(prefix)
-                .bind(limit as i64)
-                .fetch_all(&self.pool)
-                .await
-                .map_err(map_sqlx_err)?
-            }
-        };
-
-        let mut out = Vec::with_capacity(rows.len());
-        for r in rows {
-            let tuple: Vec<u8> = r.get("key_tuple");
-            let nid_str: String = r.get("node_id");
-            let nid: NodeId = nid_str
-                .parse()
-                .map_err(|e| StorageError::Backend(format!("corrupt node_id: {e}")))?;
-            out.push((tuple, nid));
-        }
-        Ok(out)
+        exec_scan_index(&self.pool, &self.space_id, index_name, prefix, after, limit).await
     }
-
     async fn get_unique_index(
         &self,
         index_name: &str,
         key_tuple: &[u8],
     ) -> Result<Option<NodeId>, StorageError> {
-        let row = sqlx::query(
-            "SELECT node_id FROM node_indexes \
-             WHERE space_id = ?1 AND index_name = ?2 AND key_tuple = ?3 AND is_unique = 1 LIMIT 1",
-        )
-        .bind(self.space_id.as_str())
-        .bind(index_name)
-        .bind(key_tuple)
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(map_sqlx_err)?;
-        match row {
-            Some(r) => {
-                let s: String = r.get("node_id");
-                Ok(Some(
-                    s.parse()
-                        .map_err(|e| StorageError::Backend(format!("corrupt node_id: {e}")))?,
-                ))
-            }
-            None => Ok(None),
-        }
+        exec_get_unique_index(&self.pool, &self.space_id, index_name, key_tuple).await
     }
-
     async fn get_edge(
         &self,
         from: NodeId,
         kind: &EdgeKindKey,
         to: &Endpoint,
     ) -> Result<Option<Edge>, StorageError> {
-        let row = sqlx::query(
-            "SELECT from_id, kind, to_kind, to_id, props_json, rev, created_at_ms \
-             FROM edges WHERE space_id = ?1 AND from_id = ?2 AND kind = ?3 AND to_kind = ?4 AND to_id = ?5",
-        )
-        .bind(self.space_id.as_str())
-        .bind(from.to_string())
-        .bind(kind.as_str())
-        .bind(to.to_kind_tag())
-        .bind(to.to_id_string())
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(map_sqlx_err)?;
-        row.map(|r| decode_edge(&self.space_id, &r)).transpose()
+        exec_get_edge(&self.pool, &self.space_id, from, kind, to).await
     }
-
     async fn list_edges_out(
         &self,
         from: NodeId,
         kind: Option<&EdgeKindKey>,
     ) -> Result<Vec<Edge>, StorageError> {
-        let rows = if let Some(k) = kind {
-            sqlx::query(
-                "SELECT from_id, kind, to_kind, to_id, props_json, rev, created_at_ms \
-                 FROM edges WHERE space_id = ?1 AND from_id = ?2 AND kind = ?3",
-            )
-            .bind(self.space_id.as_str())
-            .bind(from.to_string())
-            .bind(k.as_str())
-            .fetch_all(&self.pool)
-            .await
-            .map_err(map_sqlx_err)?
-        } else {
-            sqlx::query(
-                "SELECT from_id, kind, to_kind, to_id, props_json, rev, created_at_ms \
-                 FROM edges WHERE space_id = ?1 AND from_id = ?2",
-            )
-            .bind(self.space_id.as_str())
-            .bind(from.to_string())
-            .fetch_all(&self.pool)
-            .await
-            .map_err(map_sqlx_err)?
-        };
-        rows.iter().map(|r| decode_edge(&self.space_id, r)).collect()
+        exec_list_edges_out(&self.pool, &self.space_id, from, kind).await
     }
-
     async fn list_edges_in(
         &self,
         to: &Endpoint,
         kind: Option<&EdgeKindKey>,
     ) -> Result<Vec<Edge>, StorageError> {
-        let rows = if let Some(k) = kind {
-            sqlx::query(
-                "SELECT from_id, kind, to_kind, to_id, props_json, rev, created_at_ms \
-                 FROM edges WHERE space_id = ?1 AND to_kind = ?2 AND to_id = ?3 AND kind = ?4",
-            )
-            .bind(self.space_id.as_str())
-            .bind(to.to_kind_tag())
-            .bind(to.to_id_string())
-            .bind(k.as_str())
-            .fetch_all(&self.pool)
-            .await
-            .map_err(map_sqlx_err)?
-        } else {
-            sqlx::query(
-                "SELECT from_id, kind, to_kind, to_id, props_json, rev, created_at_ms \
-                 FROM edges WHERE space_id = ?1 AND to_kind = ?2 AND to_id = ?3",
-            )
-            .bind(self.space_id.as_str())
-            .bind(to.to_kind_tag())
-            .bind(to.to_id_string())
-            .fetch_all(&self.pool)
-            .await
-            .map_err(map_sqlx_err)?
-        };
-        rows.iter().map(|r| decode_edge(&self.space_id, r)).collect()
+        exec_list_edges_in(&self.pool, &self.space_id, to, kind).await
     }
-
     async fn get_plugin_state(
         &self,
         plugin_id: &PluginId,
         key: &[u8],
         now_ms: i64,
     ) -> Result<Option<Vec<u8>>, StorageError> {
-        let row = sqlx::query(
-            "SELECT value FROM plugin_state \
-             WHERE space_id = ?1 AND plugin_id = ?2 AND key = ?3 \
-               AND (expires_at_ms IS NULL OR expires_at_ms > ?4)",
-        )
-        .bind(self.space_id.as_str())
-        .bind(plugin_id.as_str())
-        .bind(key)
-        .bind(now_ms)
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(map_sqlx_err)?;
-        Ok(row.map(|r| r.get("value")))
+        exec_get_plugin_state(&self.pool, &self.space_id, plugin_id, key, now_ms).await
     }
-
     async fn scan_plugin_state(
         &self,
         plugin_id: &PluginId,
@@ -471,122 +721,131 @@ impl StorageReader for SqliteReader {
         now_ms: i64,
         limit: usize,
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, StorageError> {
-        let upper = prefix_upper_bound(prefix);
-        let rows = if let Some(ub) = upper {
-            sqlx::query(
-                "SELECT key, value FROM plugin_state \
-                 WHERE space_id = ?1 AND plugin_id = ?2 AND key >= ?3 AND key < ?4 \
-                   AND (expires_at_ms IS NULL OR expires_at_ms > ?5) \
-                 ORDER BY key ASC LIMIT ?6",
-            )
-            .bind(self.space_id.as_str())
-            .bind(plugin_id.as_str())
-            .bind(prefix)
-            .bind(&ub)
-            .bind(now_ms)
-            .bind(limit as i64)
-            .fetch_all(&self.pool)
-            .await
-            .map_err(map_sqlx_err)?
-        } else {
-            sqlx::query(
-                "SELECT key, value FROM plugin_state \
-                 WHERE space_id = ?1 AND plugin_id = ?2 AND key >= ?3 \
-                   AND (expires_at_ms IS NULL OR expires_at_ms > ?4) \
-                 ORDER BY key ASC LIMIT ?5",
-            )
-            .bind(self.space_id.as_str())
-            .bind(plugin_id.as_str())
-            .bind(prefix)
-            .bind(now_ms)
-            .bind(limit as i64)
-            .fetch_all(&self.pool)
-            .await
-            .map_err(map_sqlx_err)?
-        };
-        Ok(rows
-            .into_iter()
-            .map(|r| (r.get("key"), r.get("value")))
-            .collect())
+        exec_scan_plugin_state(&self.pool, &self.space_id, plugin_id, prefix, now_ms, limit).await
     }
-
     async fn has_blob(&self, digest: Digest) -> Result<bool, StorageError> {
-        let row = sqlx::query(
-            "SELECT 1 FROM blobs WHERE space_id = ?1 AND digest = ?2 LIMIT 1",
-        )
-        .bind(self.space_id.as_str())
-        .bind(&digest.0[..])
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(map_sqlx_err)?;
-        Ok(row.is_some())
+        exec_has_blob(&self.pool, &self.space_id, digest).await
     }
-
     async fn get_idempotency(
         &self,
         key_hash: Digest,
         now_ms: i64,
     ) -> Result<Option<IdempotencyRecord>, StorageError> {
-        let row = sqlx::query(
-            "SELECT params_hash, commit_json, expires_at_ms FROM idempotency_keys \
-             WHERE space_id = ?1 AND key_hash = ?2 AND expires_at_ms > ?3",
-        )
-        .bind(self.space_id.as_str())
-        .bind(&key_hash.0[..])
-        .bind(now_ms)
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(map_sqlx_err)?;
-        match row {
-            Some(r) => {
-                let pbytes: Vec<u8> = r.get("params_hash");
-                let arr: [u8; 32] = pbytes
-                    .try_into()
-                    .map_err(|_| StorageError::Backend("corrupt params_hash".into()))?;
-                let cjson: String = r.get("commit_json");
-                let commit = serde_json::from_str(&cjson)
-                    .map_err(|e| StorageError::Backend(format!("corrupt commit_json: {e}")))?;
-                Ok(Some(IdempotencyRecord {
-                    key_hash,
-                    params_hash: Digest(arr),
-                    commit,
-                    expires_at_ms: r.get("expires_at_ms"),
-                }))
-            }
-            None => Ok(None),
-        }
+        exec_get_idempotency(&self.pool, &self.space_id, key_hash, now_ms).await
     }
-
     async fn scan_revisions(
         &self,
         after_rev: Revision,
         limit: usize,
     ) -> Result<Vec<CommittedEntry>, StorageError> {
-        let rows = sqlx::query(
-            "SELECT entry_json, redacted FROM revisions \
-             WHERE space_id = ?1 AND rev > ?2 ORDER BY rev ASC LIMIT ?3",
-        )
-        .bind(self.space_id.as_str())
-        .bind(after_rev.0 as i64)
-        .bind(limit as i64)
-        .fetch_all(&self.pool)
-        .await
-        .map_err(map_sqlx_err)?;
+        exec_scan_revisions(&self.pool, &self.space_id, after_rev, limit).await
+    }
+}
 
-        let mut out = Vec::with_capacity(rows.len());
-        for r in rows {
-            let s: String = r.get("entry_json");
-            let mut entry: CommittedEntry = serde_json::from_str(&s)
-                .map_err(|e| StorageError::Backend(format!("corrupt revision json: {e}")))?;
-            let redacted: i64 = r.get("redacted");
-            if redacted != 0 {
-                entry.redacted = true;
-                entry.node_diffs.clear();
-                entry.edge_diffs.clear();
-            }
-            out.push(entry);
-        }
-        Ok(out)
+#[async_trait]
+impl StorageReader for SqliteWalSnapshotReader {
+    async fn space_meta(&self) -> Result<SpaceMeta, StorageError> {
+        let mut tx = self.tx.lock().await;
+        exec_space_meta(&mut **tx, &self.space_id).await
+    }
+    async fn get_ontology(&self, version: u64) -> Result<Option<OntologyDocument>, StorageError> {
+        let mut tx = self.tx.lock().await;
+        exec_get_ontology(&mut **tx, &self.space_id, version).await
+    }
+    async fn get_node(&self, id: NodeId) -> Result<Option<Node>, StorageError> {
+        let mut tx = self.tx.lock().await;
+        exec_get_node(&mut **tx, &self.space_id, id).await
+    }
+    async fn scan_nodes(
+        &self,
+        node_type: Option<&TypeKey>,
+        after: Option<NodeId>,
+        limit: usize,
+    ) -> Result<Vec<Node>, StorageError> {
+        let mut tx = self.tx.lock().await;
+        exec_scan_nodes(&mut **tx, &self.space_id, node_type, after, limit).await
+    }
+    async fn scan_index(
+        &self,
+        index_name: &str,
+        prefix: &[u8],
+        after: Option<(&[u8], NodeId)>,
+        limit: usize,
+    ) -> Result<Vec<(Vec<u8>, NodeId)>, StorageError> {
+        let mut tx = self.tx.lock().await;
+        exec_scan_index(&mut **tx, &self.space_id, index_name, prefix, after, limit).await
+    }
+    async fn get_unique_index(
+        &self,
+        index_name: &str,
+        key_tuple: &[u8],
+    ) -> Result<Option<NodeId>, StorageError> {
+        let mut tx = self.tx.lock().await;
+        exec_get_unique_index(&mut **tx, &self.space_id, index_name, key_tuple).await
+    }
+    async fn get_edge(
+        &self,
+        from: NodeId,
+        kind: &EdgeKindKey,
+        to: &Endpoint,
+    ) -> Result<Option<Edge>, StorageError> {
+        let mut tx = self.tx.lock().await;
+        exec_get_edge(&mut **tx, &self.space_id, from, kind, to).await
+    }
+    async fn list_edges_out(
+        &self,
+        from: NodeId,
+        kind: Option<&EdgeKindKey>,
+    ) -> Result<Vec<Edge>, StorageError> {
+        let mut tx = self.tx.lock().await;
+        exec_list_edges_out(&mut **tx, &self.space_id, from, kind).await
+    }
+    async fn list_edges_in(
+        &self,
+        to: &Endpoint,
+        kind: Option<&EdgeKindKey>,
+    ) -> Result<Vec<Edge>, StorageError> {
+        let mut tx = self.tx.lock().await;
+        exec_list_edges_in(&mut **tx, &self.space_id, to, kind).await
+    }
+    async fn get_plugin_state(
+        &self,
+        plugin_id: &PluginId,
+        key: &[u8],
+        now_ms: i64,
+    ) -> Result<Option<Vec<u8>>, StorageError> {
+        let mut tx = self.tx.lock().await;
+        exec_get_plugin_state(&mut **tx, &self.space_id, plugin_id, key, now_ms).await
+    }
+    async fn scan_plugin_state(
+        &self,
+        plugin_id: &PluginId,
+        prefix: &[u8],
+        now_ms: i64,
+        limit: usize,
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, StorageError> {
+        let mut tx = self.tx.lock().await;
+        exec_scan_plugin_state(&mut **tx, &self.space_id, plugin_id, prefix, now_ms, limit).await
+    }
+    async fn has_blob(&self, digest: Digest) -> Result<bool, StorageError> {
+        let mut tx = self.tx.lock().await;
+        exec_has_blob(&mut **tx, &self.space_id, digest).await
+    }
+    async fn get_idempotency(
+        &self,
+        key_hash: Digest,
+        now_ms: i64,
+    ) -> Result<Option<IdempotencyRecord>, StorageError> {
+        let mut tx = self.tx.lock().await;
+        exec_get_idempotency(&mut **tx, &self.space_id, key_hash, now_ms).await
+    }
+    async fn scan_revisions(
+        &self,
+        after_rev: Revision,
+        limit: usize,
+    ) -> Result<Vec<CommittedEntry>, StorageError> {
+        let mut tx = self.tx.lock().await;
+        exec_scan_revisions(&mut **tx, &self.space_id, after_rev, limit).await
     }
 }
 
@@ -705,15 +964,35 @@ impl StorageDriver for SqliteStorageDriver {
     }
 
     async fn snapshot(&self, space_id: &SpaceId) -> Result<Box<dyn StorageReader>, StorageError> {
-        if fetch_space_meta(&self.pool, space_id).await?.is_none() {
-            return Err(StorageError::NotFound(format!(
-                "space '{space_id}' not found"
-            )));
+        if self.wal_mode {
+            let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
+            // Issuing the first SELECT inside BEGIN DEFERRED pins SQLite's WAL read mark
+            // to this exact point-in-time snapshot.
+            let exists = sqlx::query("SELECT 1 FROM spaces WHERE space_id = ?1")
+                .bind(space_id.as_str())
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(map_sqlx_err)?;
+            if exists.is_none() {
+                return Err(StorageError::NotFound(format!(
+                    "space '{space_id}' not found"
+                )));
+            }
+            Ok(Box::new(SqliteWalSnapshotReader {
+                tx: Mutex::new(tx),
+                space_id: space_id.clone(),
+            }))
+        } else {
+            if fetch_space_meta(&self.pool, space_id).await?.is_none() {
+                return Err(StorageError::NotFound(format!(
+                    "space '{space_id}' not found"
+                )));
+            }
+            Ok(Box::new(SqlitePoolReader {
+                pool: self.pool.clone(),
+                space_id: space_id.clone(),
+            }))
         }
-        Ok(Box::new(SqliteReader {
-            pool: self.pool.clone(),
-            space_id: space_id.clone(),
-        }))
     }
 
     async fn commit(
@@ -1094,13 +1373,20 @@ async fn fetch_space_meta(
     pool: &SqlitePool,
     space_id: &SpaceId,
 ) -> Result<Option<SpaceMeta>, StorageError> {
+    fetch_space_meta_exec(pool, space_id).await
+}
+
+async fn fetch_space_meta_exec<'e, E: SqliteExecutor<'e>>(
+    exec: E,
+    space_id: &SpaceId,
+) -> Result<Option<SpaceMeta>, StorageError> {
     let row = sqlx::query(
         "SELECT space_id, incarnation, head_rev, history_floor, ontology_rev, \
          last_commit_ts_ms, writer_epoch, writer_holder, lease_expires_at_ms \
          FROM spaces WHERE space_id = ?1",
     )
     .bind(space_id.as_str())
-    .fetch_optional(pool)
+    .fetch_optional(exec)
     .await
     .map_err(map_sqlx_err)?;
     row.as_ref().map(decode_space_meta).transpose()
