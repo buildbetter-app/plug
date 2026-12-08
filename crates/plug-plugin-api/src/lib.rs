@@ -1,6 +1,7 @@
 pub mod authentication;
 pub mod authorization;
 pub mod clock;
+pub mod expr;
 pub mod graph_plugin;
 pub mod hook;
 pub mod storage;
@@ -14,6 +15,7 @@ pub use authorization::{
     AuthorizationResource, QueryPredicate,
 };
 pub use clock::{Clock, SimClock, SystemClock};
+pub use expr::{ExprEvalCtx, ExprEvaluator};
 pub use graph_plugin::{
     ActionAvailability, GraphPlugin, GraphPluginManifest, MutationPhaseCtx, NodeMutationDiff,
     OntologyCompileView, PluginCommand, PluginCommandPlan, PluginCommandSpec, PluginIntent,
