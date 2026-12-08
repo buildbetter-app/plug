@@ -594,3 +594,132 @@ async fn concurrent_writers_produce_gapless_revisions() {
     revs.sort_unstable();
     assert_eq!(revs, (1..=25).collect::<Vec<u64>>());
 }
+
+struct TimeStampingCommandPlugin {
+    calls: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+#[async_trait]
+impl plug_plugin_api::GraphPlugin for TimeStampingCommandPlugin {
+    fn manifest(&self) -> plug_plugin_api::GraphPluginManifest {
+        plug_plugin_api::GraphPluginManifest {
+            plugin_id: PluginId::from("test.clock_cmd"),
+            traits: vec![],
+            default_node_types: Default::default(),
+            default_edge_types: Default::default(),
+            commands: vec![plug_plugin_api::PluginCommandSpec {
+                name: "stamp".into(),
+                params_schema: serde_json::json!({ "type": "object" }),
+                description: "Creates a node stamped with current time".into(),
+            }],
+        }
+    }
+
+    async fn handle_command(
+        &self,
+        _space_id: &SpaceId,
+        _actor: &ActorContext,
+        cmd: &plug_plugin_api::PluginCommand,
+        _reader: &dyn plug_plugin_api::StorageReader,
+        now_ms: i64,
+    ) -> Result<plug_plugin_api::PluginCommandPlan, ApiError> {
+        self.calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let label = cmd
+            .params
+            .get("label")
+            .and_then(|v| v.as_str())
+            .unwrap_or("default");
+        Ok(plug_plugin_api::PluginCommandPlan {
+            changeset: ChangeSet {
+                ops: vec![Op::CreateNode {
+                    temp_key: None,
+                    node_type: TypeKey::from("event"),
+                    fields: serde_json::json!({
+                        "label": label,
+                        "stamped_at": now_ms,
+                    })
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+                }],
+                expect: vec![],
+            },
+            ..Default::default()
+        })
+    }
+}
+
+#[tokio::test]
+async fn plugin_command_idempotency_replays_across_clock_and_rejects_mismatched_params() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let clock = Arc::new(SimClock::new(10_000));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let kernel = Kernel::with_clock_and_config(
+        Arc::new(InMemoryStorageDriver::new()),
+        clock.clone(),
+        KernelConfig::default(),
+        vec![],
+        vec![Arc::new(AllowAllAuthorization)],
+        vec![Arc::new(TimeStampingCommandPlugin {
+            calls: calls.clone(),
+        })],
+        vec![],
+    );
+
+    let actor = ActorContext::anonymous();
+    let space = SpaceId::parse("space-cmd-idem").unwrap();
+    let mut doc = OntologyDocument::empty();
+    doc.node_types.insert(
+        TypeKey::from("event"),
+        NodeTypeDef {
+            display_name: "Event".into(),
+            compose: vec![],
+            fields_schema: serde_json::json!({ "type": "object" }),
+            indexes: vec![],
+        },
+    );
+    kernel
+        .create_space(&actor, space.clone(), doc, None)
+        .await
+        .unwrap();
+
+    let cmd = plug_plugin_api::PluginCommand {
+        plugin_id: PluginId::from("test.clock_cmd"),
+        name: "stamp".into(),
+        params: serde_json::json!({ "label": "alpha" }),
+    };
+    let key = plug_model::IdempotencyKey::parse("cmd-idem-1").unwrap();
+
+    let first = kernel
+        .invoke_plugin_command(&actor, &space, cmd.clone(), Some(key.clone()), false)
+        .await
+        .unwrap();
+    assert!(!first.replayed);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    // Advance the clock so re-lowering would produce a different ChangeSet timestamp.
+    clock.advance_ms(15_000);
+
+    let replayed = kernel
+        .invoke_plugin_command(&actor, &space, cmd, Some(key.clone()), false)
+        .await
+        .unwrap();
+    assert!(replayed.replayed);
+    assert_eq!(replayed.revision, first.revision);
+    assert_eq!(replayed.results[0].node_id, first.results[0].node_id);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    // Same key with different params must fail with IdempotencyKeyReused.
+    let different = plug_plugin_api::PluginCommand {
+        plugin_id: PluginId::from("test.clock_cmd"),
+        name: "stamp".into(),
+        params: serde_json::json!({ "label": "beta" }),
+    };
+    let err = kernel
+        .invoke_plugin_command(&actor, &space, different, Some(key), false)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::IdempotencyKeyReused);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}

@@ -10,13 +10,14 @@ use tokio::sync::{mpsc, oneshot};
 use crate::evaluator::from_json;
 use crate::{node_value, violation};
 
-pub(crate) const HELPERS: [&str; 6] = [
+pub(crate) const HELPERS: [&str; 7] = [
     "has_edge",
     "edge_count",
     "reachable",
     "root_along",
     "node_get",
     "open_incoming_edges",
+    "obligation_satisfied",
 ];
 const MAX_DEPTH: i64 = 16;
 const MAX_VISITED: usize = 5_000;
@@ -233,6 +234,45 @@ async fn evaluate(
                 }
             }
             Ok(count.into())
+        }
+        ("obligation_satisfied", [Str(target), Str(policy_key)]) => {
+            let target_id: NodeId = target.parse()?;
+            let requires_kind = EdgeKindKey::from("_requires");
+            let edges = outgoing(reader, target_id, &requires_kind).await?;
+            let mut found = false;
+            for edge in edges {
+                let Endpoint::Local(ob_id) = edge.to else {
+                    return Err(violation("_requires must have a local target"));
+                };
+                let record = reader
+                    .get_node(ob_id)
+                    .await?
+                    .ok_or_else(|| violation("obligation node missing"))?;
+                if record.node_type.as_str() != "_obligation" {
+                    return Err(violation("expected an _obligation node"));
+                }
+                let recorded_target = record
+                    .fields
+                    .get("target_node_id")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| violation("obligation has no target_node_id"))?
+                    .parse::<NodeId>()?;
+                if recorded_target != target_id {
+                    return Err(violation("_requires source differs from recorded target"));
+                }
+                let record_policy = record
+                    .fields
+                    .get("policy_key")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| violation("obligation has no policy_key"))?;
+                if record_policy == policy_key.as_str() {
+                    found = true;
+                    if record.fields.get("status").and_then(|v| v.as_str()) != Some("satisfied") {
+                        return Ok(false.into());
+                    }
+                }
+            }
+            Ok(found.into())
         }
         _ => Err(violation(format!("invalid arguments to {name}"))),
     }

@@ -231,6 +231,7 @@ impl Kernel {
                 Vec::new(),
                 Vec::new(),
                 None,
+                None,
                 "bootstrap",
                 false,
                 true, // bypass per-node authorization during atomic genesis bootstrap
@@ -669,6 +670,7 @@ impl Kernel {
             Vec::new(),
             Vec::new(),
             idempotency_key,
+            None,
             "apply_tx",
             dry_run,
             false,
@@ -713,6 +715,34 @@ impl Kernel {
         )
         .await?;
 
+        let method_tag = format!("command:{}.{}", cmd.plugin_id, cmd.name);
+        let cmd_params_hash = if idempotency_key.is_some() {
+            let cmd_bytes = serde_json::to_vec(&cmd)
+                .map_err(|e| ApiError::new(ErrorCode::InternalError, e.to_string()))?;
+            Some(Digest::of_bytes(&cmd_bytes))
+        } else {
+            None
+        };
+
+        // Pre-lowering request-level idempotency replay check on the same snapshot passed to
+        // `handle_command`: ensures retries of time- or state-dependent commands (e.g.
+        // template.apply, obligation.attest, work_lease.claim, crdt.apply_update) replay the
+        // original commit instead of failing or hashing a newly lowered ChangeSet.
+        if let (Some(key), Some(params_hash)) = (&idempotency_key, cmd_params_hash) {
+            let key_hash = hash_idempotency_key(&actor.id, &method_tag, key);
+            if let Some(existing) = reader.get_idempotency(key_hash, now_ms).await? {
+                if existing.params_hash != params_hash {
+                    return Err(ApiError::new(
+                        ErrorCode::IdempotencyKeyReused,
+                        "idempotency_key already used with different request payload",
+                    ));
+                }
+                let mut replayed = existing.commit;
+                replayed.replayed = true;
+                return Ok(replayed);
+            }
+        }
+
         let plan = plugin
             .handle_command(space_id, actor, &cmd, reader.as_ref(), now_ms)
             .await?;
@@ -752,7 +782,8 @@ impl Kernel {
             plan.pin_blobs,
             plan.intents,
             idempotency_key,
-            &format!("command:{}.{}", cmd.plugin_id, cmd.name),
+            cmd_params_hash,
+            &method_tag,
             dry_run,
             false,
         )
@@ -1222,6 +1253,7 @@ impl Kernel {
         mut pin_blobs: Vec<Digest>,
         intents: Vec<PluginIntent>,
         idempotency_key: Option<IdempotencyKey>,
+        params_hash_override: Option<Digest>,
         method_tag: &str,
         dry_run: bool,
         bypass_authorization: bool,
@@ -1248,9 +1280,14 @@ impl Kernel {
         // G4: Idempotency check
         let idem_record = if let Some(ref key) = idempotency_key {
             let key_hash = hash_idempotency_key(&actor.id, method_tag, key);
-            let params_bytes = serde_json::to_vec(&changeset)
-                .map_err(|e| ApiError::new(ErrorCode::InternalError, e.to_string()))?;
-            let params_hash = Digest::of_bytes(&params_bytes);
+            let params_hash = match params_hash_override {
+                Some(h) => h,
+                None => {
+                    let params_bytes = serde_json::to_vec(&changeset)
+                        .map_err(|e| ApiError::new(ErrorCode::InternalError, e.to_string()))?;
+                    Digest::of_bytes(&params_bytes)
+                }
+            };
             if let Some(existing) = reader.get_idempotency(key_hash, now_ms).await? {
                 if existing.params_hash != params_hash {
                     return Err(ApiError::new(

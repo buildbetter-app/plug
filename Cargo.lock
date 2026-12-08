@@ -1723,6 +1723,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "plug-std"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "plug-kernel",
+ "plug-model",
+ "plug-plugin-api",
+ "plug-std-artifacts",
+ "plug-std-auth",
+ "plug-std-cel",
+ "plug-std-crdt",
+ "plug-std-obligations",
+ "plug-std-principals",
+ "plug-std-scopes",
+ "plug-std-state-machine",
+ "plug-std-surfaces",
+ "plug-std-templates",
+ "plug-std-threads",
+ "plug-std-work-lease",
+ "plug-store-sqlite",
+ "serde_json",
+ "tokio",
+ "ulid",
+]
+
+[[package]]
 name = "plug-std-artifacts"
 version = "0.1.0"
 dependencies = [

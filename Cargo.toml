@@ -18,6 +18,7 @@ members = [
     "crates/plug-std-obligations",
     "crates/plug-std-surfaces",
     "crates/plug-std-crdt",
+    "crates/plug-std",
 ]
 
 [workspace.package]

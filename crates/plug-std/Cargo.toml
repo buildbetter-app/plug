@@ -1,0 +1,29 @@
+[package]
+name = "plug-std"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+plug-kernel.workspace = true
+plug-model.workspace = true
+plug-plugin-api.workspace = true
+plug-std-artifacts = { path = "../plug-std-artifacts" }
+plug-std-auth = { path = "../plug-std-auth" }
+plug-std-cel = { path = "../plug-std-cel" }
+plug-std-crdt = { path = "../plug-std-crdt" }
+plug-std-obligations = { path = "../plug-std-obligations" }
+plug-std-principals = { path = "../plug-std-principals" }
+plug-std-scopes = { path = "../plug-std-scopes" }
+plug-std-state-machine = { path = "../plug-std-state-machine" }
+plug-std-surfaces = { path = "../plug-std-surfaces" }
+plug-std-templates = { path = "../plug-std-templates" }
+plug-std-threads = { path = "../plug-std-threads" }
+plug-std-work-lease = { path = "../plug-std-work-lease" }
+serde_json.workspace = true
+
+[dev-dependencies]
+bytes.workspace = true
+plug-store-sqlite = { path = "../plug-store-sqlite" }
+tokio.workspace = true
+ulid.workspace = true
