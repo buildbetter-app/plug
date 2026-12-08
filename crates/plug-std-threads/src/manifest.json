@@ -1,0 +1,89 @@
+{
+  "plugin_id": "std.threads",
+  "traits": [
+    {
+      "key": "std.commentable",
+      "owner_plugin": "std.threads",
+      "config_schema": { "type": ["object", "null"], "additionalProperties": false }
+    },
+    {
+      "key": "std.threads.membership",
+      "owner_plugin": "std.threads",
+      "config_schema": { "type": ["object", "null"], "additionalProperties": false },
+      "owned_fields": ["thread_id"],
+      "allow_direct_write": true
+    }
+  ],
+  "default_node_types": {
+    "thread": {
+      "display_name": "Comment Thread",
+      "fields_schema": {
+        "type": "object", "required": ["status"],
+        "properties": {
+          "status": { "enum": ["open", "resolved"] },
+          "anchor": { "type": "object" },
+          "title": { "type": "string" },
+          "resolution_reason": { "type": "string" }
+        }
+      }
+    },
+    "comment": {
+      "display_name": "Comment",
+      "compose": [{ "trait": "std.threads.membership" }],
+      "fields_schema": {
+        "type": "object", "required": ["thread_id", "body"],
+        "properties": {
+          "thread_id": { "type": "string" },
+          "body": { "type": "string", "minLength": 1 },
+          "edited_at_ms": { "type": "integer" }
+        }
+      },
+      "indexes": [{ "name": "by_thread_time", "keys": ["fields.thread_id", "$created_at_ms"] }]
+    }
+  },
+  "default_edge_types": {
+    "discusses": { "from_types": ["thread"], "to_traits": ["std.commentable"], "max_out": 1, "on_delete_from": "detach", "on_delete_to": "cascade" },
+    "in_thread": { "from_types": ["comment"], "to_types": ["thread"], "max_out": 1, "on_delete_from": "detach", "on_delete_to": "cascade" },
+    "replies_to": { "from_types": ["comment"], "to_types": ["comment"], "max_out": 1, "acyclic": true, "on_delete_from": "detach", "on_delete_to": "detach" }
+  },
+  "commands": [
+    {
+      "name": "thread.open",
+      "description": "Open a thread on a target and optionally add its first comment.",
+      "params_schema": {
+        "type": "object", "required": ["target_id"], "additionalProperties": false,
+        "properties": {
+          "target_id": { "type": "string" }, "title": { "type": "string" },
+          "anchor": { "type": "object" }, "initial_body": { "type": "string", "minLength": 1 }
+        }
+      }
+    },
+    {
+      "name": "thread.reply",
+      "description": "Add a comment to an open thread, optionally replying to a comment in that thread.",
+      "params_schema": {
+        "type": "object", "required": ["thread_id", "body"], "additionalProperties": false,
+        "properties": {
+          "thread_id": { "type": "string" }, "body": { "type": "string", "minLength": 1 },
+          "reply_to_comment_id": { "type": "string" }
+        }
+      }
+    },
+    {
+      "name": "thread.resolve",
+      "description": "Resolve an open thread and record an optional resolution reason.",
+      "params_schema": {
+        "type": "object", "required": ["thread_id"], "additionalProperties": false,
+        "properties": { "thread_id": { "type": "string" }, "reason": { "type": "string" } }
+      }
+    },
+    {
+      "name": "thread.reopen",
+      "description": "Reopen a resolved thread.",
+      "params_schema": {
+        "type": "object", "required": ["thread_id"], "additionalProperties": false,
+        "properties": { "thread_id": { "type": "string" } }
+      }
+    }
+  ]
+}

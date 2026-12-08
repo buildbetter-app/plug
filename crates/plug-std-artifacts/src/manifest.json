@@ -1,0 +1,79 @@
+{
+  "plugin_id": "std.artifacts",
+  "traits": [
+    {
+      "key": "std.attachable",
+      "owner_plugin": "std.artifacts",
+      "config_schema": { "type": ["object", "null"], "additionalProperties": false }
+    },
+    {
+      "key": "std.blob_backed",
+      "owner_plugin": "std.artifacts",
+      "config_schema": {
+        "type": ["object", "null"],
+        "properties": {
+          "digest_field": { "type": "string", "minLength": 1, "default": "blob_digest" },
+          "optional": { "type": "boolean", "default": false }
+        },
+        "additionalProperties": false
+      }
+    },
+    {
+      "key": "std.immutable",
+      "owner_plugin": "std.artifacts",
+      "config_schema": {
+        "type": "object",
+        "required": ["lock_fields"],
+        "properties": {
+          "lock_fields": { "type": "array", "items": { "type": "string" } }
+        },
+        "additionalProperties": false
+      }
+    }
+  ],
+  "default_node_types": {
+    "artifact": {
+      "display_name": "Artifact",
+      "compose": [
+        { "trait": "std.blob_backed", "config": { "digest_field": "blob_digest", "optional": true } },
+        { "trait": "std.immutable", "config": { "lock_fields": ["kind", "blob_digest", "uri", "media_type"] } }
+      ],
+      "fields_schema": {
+        "type": "object",
+        "required": ["kind", "media_type"],
+        "properties": {
+          "kind": { "type": "string" },
+          "media_type": { "type": "string" },
+          "blob_digest": { "type": "string" },
+          "uri": { "type": "string", "format": "uri" },
+          "size_bytes": { "type": "integer", "minimum": 0 },
+          "summary": { "type": "string" }
+        }
+      }
+    }
+  },
+  "default_edge_types": {
+    "attached_to": { "from_types": ["artifact"], "to_traits": ["std.attachable"], "on_delete_from": "detach", "on_delete_to": "detach" }
+  },
+  "commands": [
+    {
+      "name": "artifact.attach",
+      "description": "Create an artifact and attach it to a target in this Space.",
+      "params_schema": {
+        "type": "object",
+        "required": ["target_id", "kind", "media_type"],
+        "properties": {
+          "target_id": { "type": "string" },
+          "kind": { "type": "string" },
+          "media_type": { "type": "string" },
+          "blob_digest": { "type": "string", "pattern": "^[0-9a-fA-F]{64}$" },
+          "uri": { "type": "string", "format": "uri" },
+          "size_bytes": { "type": "integer", "minimum": 0 },
+          "summary": { "type": "string" },
+          "edge_props": { "type": "object" }
+        },
+        "additionalProperties": false
+      }
+    }
+  ]
+}
