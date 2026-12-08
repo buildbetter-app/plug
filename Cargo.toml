@@ -4,6 +4,9 @@ members = [
     "crates/plug-model",
     "crates/plug-plugin-api",
     "crates/plug-kernel",
+    "crates/plug-std-auth",
+    "crates/plug-std-principals",
+    "crates/plug-std-scopes",
     "crates/plug-store-sqlite",
     "crates/plug-store-postgres",
 ]
