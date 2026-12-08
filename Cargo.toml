@@ -10,6 +10,8 @@ members = [
     "crates/plug-store-postgres",
     "crates/plug-std-state-machine",
     "crates/plug-std-templates",
+    "crates/plug-std-work-lease",
+    "crates/plug-std-obligations",
 ]
 
 [workspace.package]

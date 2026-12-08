@@ -1,0 +1,201 @@
+use super::{PLUGIN_ID, node_by_id, policy_key, record_target};
+use plug_model::{
+    ApiError, EdgeKindKey, Endpoint, ErrorCode, Node, NodeId, OntologyDocument, TraitKey, TypeKey,
+};
+use plug_plugin_api::{ActorContext, StorageReader};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::BTreeSet;
+
+fn default_depth() -> u32 {
+    8
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ObligationPolicyDef {
+    #[serde(default)]
+    pub eligible_node_types: Vec<TypeKey>,
+    #[serde(default)]
+    pub eligible_traits: Vec<TraitKey>,
+    pub min_approvals: u32,
+    #[serde(default)]
+    pub dedupe_root_edge: Option<EdgeKindKey>,
+    #[serde(default = "default_depth")]
+    pub dedupe_max_depth: u32,
+    #[serde(default)]
+    pub require_human_presence: bool,
+    #[serde(default)]
+    pub veto_on_any_reject: bool,
+    #[serde(default)]
+    pub exclude_creator: bool,
+}
+
+pub(super) fn policy(
+    ontology: &OntologyDocument,
+    key: &str,
+) -> Result<ObligationPolicyDef, ApiError> {
+    let value = ontology
+        .plugins
+        .get(&PLUGIN_ID.into())
+        .and_then(|v| v.get("policies"))
+        .and_then(|v| v.get(key))
+        .ok_or_else(|| {
+            ApiError::new(
+                ErrorCode::OntologyViolation,
+                format!("unknown obligation policy '{key}'"),
+            )
+        })?;
+    serde_json::from_value(value.clone()).map_err(|e| {
+        ApiError::new(
+            ErrorCode::OntologyViolation,
+            format!("invalid obligation policy '{key}': {e}"),
+        )
+    })
+}
+
+pub(super) fn principal(actor: &ActorContext) -> Result<NodeId, ApiError> {
+    let raw = match actor.claims.get("principal_node_id") {
+        Some(value) => value.as_str(),
+        None => actor.id.as_str().strip_prefix("node:"),
+    };
+    raw.and_then(|s| s.parse().ok()).ok_or_else(|| {
+        ApiError::new(
+            ErrorCode::Forbidden,
+            "attestation requires a valid principal node",
+        )
+    })
+}
+
+pub(super) fn presence(actor: &ActorContext) -> bool {
+    actor
+        .claims
+        .get("human_presence_verified")
+        .and_then(Value::as_bool)
+        == Some(true)
+}
+
+/// Reject ambiguous or truncated chains. Treating the last visited node as a root
+/// would let a long chain contribute multiple identities to the same quorum.
+async fn root(
+    reader: &dyn StorageReader,
+    start: NodeId,
+    policy: &ObligationPolicyDef,
+) -> Result<NodeId, ApiError> {
+    let Some(kind) = &policy.dedupe_root_edge else {
+        return Ok(start);
+    };
+    let mut current = start;
+    let mut visited = BTreeSet::new();
+    for depth in 0..=policy.dedupe_max_depth {
+        if !visited.insert(current) {
+            return Err(ApiError::new(
+                ErrorCode::CycleDetected,
+                "cycle in counted identity chain",
+            ));
+        }
+        let edges = reader.list_edges_out(current, Some(kind)).await?;
+        match edges.as_slice() {
+            [] => return Ok(current),
+            [edge] => match edge.to {
+                Endpoint::Local(next) => current = next,
+                Endpoint::External(_) => {
+                    return Err(ApiError::new(
+                        ErrorCode::EdgeConstraintViolation,
+                        "counted identity requires a local root",
+                    ));
+                }
+            },
+            _ => {
+                return Err(ApiError::new(
+                    ErrorCode::EdgeConstraintViolation,
+                    "counted identity has multiple parents",
+                ));
+            }
+        }
+        if depth == policy.dedupe_max_depth {
+            break;
+        }
+    }
+    Err(ApiError::new(
+        ErrorCode::ClosureTooLarge,
+        "counted identity exceeds dedupe_max_depth",
+    ))
+}
+
+pub(super) async fn counted_identity(
+    reader: &dyn StorageReader,
+    ontology: &OntologyDocument,
+    actor: &ActorContext,
+    obligation: &Node,
+) -> Result<NodeId, ApiError> {
+    let p = policy(ontology, policy_key(obligation)?)?;
+    let who = principal(actor)?;
+    let person = node_by_id(reader, who).await?;
+    let eligible = p.eligible_node_types.contains(&person.node_type)
+        || ontology
+            .node_types
+            .get(&person.node_type)
+            .is_some_and(|ty| {
+                ty.compose
+                    .iter()
+                    .any(|binding| p.eligible_traits.contains(&binding.trait_key))
+            });
+    if !eligible {
+        return Err(ApiError::new(
+            ErrorCode::Forbidden,
+            "principal does not match the policy's eligible types or traits",
+        ));
+    }
+    if p.require_human_presence && !presence(actor) {
+        return Err(ApiError::new(
+            ErrorCode::Forbidden,
+            "verified human presence is required",
+        ));
+    }
+    if p.exclude_creator {
+        let target = node_by_id(reader, record_target(obligation)?).await?;
+        if target.created_by == actor.id
+            || target
+                .created_by
+                .as_str()
+                .strip_prefix("node:")
+                .and_then(|s| s.parse::<NodeId>().ok())
+                == Some(who)
+        {
+            return Err(ApiError::new(
+                ErrorCode::Forbidden,
+                "the target creator cannot attest",
+            ));
+        }
+    }
+    root(reader, who, &p).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn no_identity_edge_is_assumed_and_depth_defaults_to_eight() {
+        let p: ObligationPolicyDef = serde_json::from_value(json!({"min_approvals":2})).unwrap();
+        assert_eq!(p.dedupe_root_edge, None);
+        assert_eq!(p.dedupe_max_depth, 8);
+        assert!(
+            serde_json::from_value::<ObligationPolicyDef>(json!({"min_approvals":-1})).is_err()
+        );
+    }
+
+    #[test]
+    fn invalid_explicit_identity_is_rejected_even_with_a_valid_actor_id() {
+        let id = NodeId::new();
+        let mut actor = ActorContext::anonymous();
+        actor.id = plug_model::ActorId::new(format!("node:{id}")).unwrap();
+        assert_eq!(principal(&actor).unwrap(), id);
+        actor
+            .claims
+            .insert("principal_node_id".into(), json!("invalid"));
+        assert_eq!(principal(&actor).unwrap_err().code, ErrorCode::Forbidden);
+    }
+}
