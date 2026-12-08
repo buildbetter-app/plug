@@ -1,0 +1,239 @@
+use std::collections::{HashSet, VecDeque};
+use std::sync::Arc;
+
+use cel::extractors::Arguments;
+use cel::{Context, ExecutionError, FunctionContext, Value};
+use plug_model::{ApiError, Edge, EdgeKindKey, Endpoint, NodeId};
+use plug_plugin_api::StorageReader;
+use tokio::sync::{mpsc, oneshot};
+
+use crate::evaluator::from_json;
+use crate::{node_value, violation};
+
+pub(crate) const HELPERS: [&str; 6] = [
+    "has_edge",
+    "edge_count",
+    "reachable",
+    "root_along",
+    "node_get",
+    "open_incoming_edges",
+];
+const MAX_DEPTH: i64 = 16;
+const MAX_VISITED: usize = 5_000;
+
+pub(crate) struct Request {
+    name: &'static str,
+    args: Arc<Vec<Value>>,
+    reply: oneshot::Sender<Result<Value, ApiError>>,
+}
+
+impl Request {
+    pub async fn answer(self, reader: &dyn StorageReader) {
+        let result = evaluate(self.name, &self.args, reader).await;
+        let _ = self.reply.send(result);
+    }
+}
+
+pub(crate) fn register(
+    context: &mut Context<'_, '_>,
+    requests: mpsc::Sender<Request>,
+) -> Result<(), ApiError> {
+    for name in HELPERS {
+        let tx = requests.clone();
+        context
+            .add_function(
+                name,
+                move |ctx: &FunctionContext,
+                      Arguments(args): Arguments|
+                      -> Result<Value, ExecutionError> {
+                    if ctx.this.is_some() {
+                        return Err(ctx.error("expected a global graph helper"));
+                    }
+                    let (reply, result) = oneshot::channel();
+                    tx.blocking_send(Request { name, args, reply })
+                        .map_err(|_| ctx.error("reader closed"))?;
+                    result
+                        .blocking_recv()
+                        .map_err(|_| ctx.error("reader closed"))?
+                        .map_err(|e| ctx.error(e.message))
+                },
+            )
+            .map_err(violation)?;
+    }
+    Ok(())
+}
+
+fn depth(value: i64) -> Result<i64, ApiError> {
+    if value < 0 {
+        Err(violation("max_depth must be non-negative"))
+    } else {
+        Ok(value.min(MAX_DEPTH))
+    }
+}
+
+fn check_size(count: usize) -> Result<(), ApiError> {
+    if count > MAX_VISITED {
+        return Err(violation(format!(
+            "graph lookup exceeded {MAX_VISITED} entries"
+        )));
+    }
+    Ok(())
+}
+
+async fn outgoing(
+    reader: &dyn StorageReader,
+    node: NodeId,
+    kind: &EdgeKindKey,
+) -> Result<Vec<Edge>, ApiError> {
+    let edges = reader.list_edges_out(node, Some(kind)).await?;
+    check_size(edges.len())?;
+    Ok(edges)
+}
+
+async fn reachable(
+    reader: &dyn StorageReader,
+    start: NodeId,
+    kind: EdgeKindKey,
+    target: NodeId,
+    limit: i64,
+) -> Result<bool, ApiError> {
+    let mut seen = HashSet::from([start]);
+    let mut queue = VecDeque::from([(start, 0)]);
+    while let Some((node, distance)) = queue.pop_front() {
+        if node == target {
+            return Ok(true);
+        }
+        if distance == limit {
+            continue;
+        }
+        for edge in outgoing(reader, node, &kind).await? {
+            if let Endpoint::Local(next) = edge.to
+                && seen.insert(next)
+            {
+                check_size(seen.len())?;
+                if next == target {
+                    return Ok(true);
+                }
+                queue.push_back((next, distance + 1));
+            }
+        }
+    }
+    Ok(false)
+}
+
+// A root is only established by reaching a node without a local parent.
+// Cycles, multiple parents and an exhausted depth bound cannot certify a root.
+async fn root_along(
+    reader: &dyn StorageReader,
+    mut node: NodeId,
+    kind: EdgeKindKey,
+    limit: i64,
+) -> Result<NodeId, ApiError> {
+    let mut seen = HashSet::new();
+    for _ in 0..=limit {
+        if !seen.insert(node) {
+            return Err(violation("root_along encountered a cycle"));
+        }
+        let mut parents =
+            outgoing(reader, node, &kind)
+                .await?
+                .into_iter()
+                .filter_map(|e| match e.to {
+                    Endpoint::Local(id) => Some(id),
+                    Endpoint::External(_) => None,
+                });
+        let Some(parent) = parents.next() else {
+            return Ok(node);
+        };
+        if parents.next().is_some() {
+            return Err(violation("root_along encountered multiple parents"));
+        }
+        node = parent;
+    }
+    Err(violation("root_along exceeded max_depth"))
+}
+
+async fn evaluate(
+    name: &str,
+    args: &[Value],
+    reader: &dyn StorageReader,
+) -> Result<Value, ApiError> {
+    use Value::{Int, List, String as Str};
+    match (name, args) {
+        ("has_edge", [Str(from), Str(kind), Str(to)]) => Ok(reader
+            .has_edge(
+                from.parse()?,
+                &EdgeKindKey::parse(kind.as_str())?,
+                &Endpoint::Local(to.parse()?),
+            )
+            .await?
+            .into()),
+        ("edge_count", [Str(node), Str(dir), Str(kind)]) => {
+            let node = node.parse()?;
+            let kind = EdgeKindKey::parse(kind.as_str())?;
+            let edges = match dir.as_str() {
+                "in" => {
+                    reader
+                        .list_edges_in(&Endpoint::Local(node), Some(&kind))
+                        .await?
+                }
+                "out" => reader.list_edges_out(node, Some(&kind)).await?,
+                _ => return Err(violation("edge_count direction must be 'in' or 'out'")),
+            };
+            check_size(edges.len())?;
+            Ok((edges.len() as i64).into())
+        }
+        ("reachable", [Str(start), Str(kind), Str(target), Int(limit)]) => Ok(reachable(
+            reader,
+            start.parse()?,
+            EdgeKindKey::parse(kind.as_str())?,
+            target.parse()?,
+            depth(*limit)?,
+        )
+        .await?
+        .into()),
+        ("root_along", [Str(start), Str(kind), Int(limit)]) => Ok(root_along(
+            reader,
+            start.parse()?,
+            EdgeKindKey::parse(kind.as_str())?,
+            depth(*limit)?,
+        )
+        .await?
+        .to_string()
+        .into()),
+        ("node_get", [Str(node)]) => Ok(reader
+            .get_node(node.parse()?)
+            .await?
+            .map(|n| from_json(&node_value(&n)))
+            .unwrap_or(Value::Null)),
+        ("open_incoming_edges", [Str(node), Str(kind), List(states)]) => {
+            let terminal = states
+                .iter()
+                .map(|s| match s {
+                    Str(s) => Ok(s.as_str()),
+                    _ => Err(violation("terminal_states must be a list of strings")),
+                })
+                .collect::<Result<HashSet<_>, _>>()?;
+            let edges = reader
+                .list_edges_in(
+                    &Endpoint::Local(node.parse()?),
+                    Some(&EdgeKindKey::parse(kind.as_str())?),
+                )
+                .await?;
+            check_size(edges.len())?;
+            let mut count = 0_i64;
+            for edge in edges {
+                let source = reader
+                    .get_node(edge.from)
+                    .await?
+                    .ok_or_else(|| violation("incoming edge source missing"))?;
+                let state = source.fields.get("state").and_then(|v| v.as_str());
+                if !state.is_some_and(|s| terminal.contains(s)) {
+                    count += 1;
+                }
+            }
+            Ok(count.into())
+        }
+        _ => Err(violation(format!("invalid arguments to {name}"))),
+    }
+}
