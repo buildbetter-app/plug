@@ -12,6 +12,8 @@ members = [
     "crates/plug-std-templates",
     "crates/plug-std-work-lease",
     "crates/plug-std-obligations",
+    "crates/plug-std-surfaces",
+    "crates/plug-std-crdt",
 ]
 
 [workspace.package]
