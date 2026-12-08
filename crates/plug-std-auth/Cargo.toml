@@ -1,0 +1,22 @@
+[package]
+name = "plug-std-auth"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+plug-model.workspace = true
+plug-plugin-api.workspace = true
+plug-kernel.workspace = true
+async-trait.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+base64 = "0.22"
+blake3.workspace = true
+jsonwebtoken = "9.3"
+ring = "0.17"
+subtle = "2.6"
+http = "1"
+
+[dev-dependencies]
+tokio.workspace = true
