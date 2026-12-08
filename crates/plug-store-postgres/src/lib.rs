@@ -1052,17 +1052,22 @@ impl StorageDriver for PostgresStorageDriver {
         bytes: Bytes,
         created_at_ms: i64,
     ) -> Result<(), StorageError> {
+        // Stage only for an existing Space, including on idempotent re-uploads.
         sqlx::query(
-            "INSERT INTO blobs (space_id, digest, bytes, created_at_ms, pinned) \
-             VALUES ($1, $2, $3, $4, FALSE) ON CONFLICT (space_id, digest) DO NOTHING",
+            "WITH target AS (SELECT space_id FROM spaces WHERE space_id = $1), \
+             uploaded AS (INSERT INTO blobs (space_id, digest, bytes, created_at_ms, pinned) \
+                          SELECT space_id, $2, $3, $4, FALSE FROM target \
+                          ON CONFLICT (space_id, digest) DO NOTHING) \
+             SELECT space_id FROM target",
         )
         .bind(space_id.as_str())
         .bind(&digest.0[..])
         .bind(bytes.as_ref())
         .bind(created_at_ms)
-        .execute(&self.pool)
+        .fetch_optional(&self.pool)
         .await
-        .map_err(map_sqlx_err)?;
+        .map_err(map_sqlx_err)?
+        .ok_or_else(|| StorageError::NotFound(format!("space '{space_id}' not found")))?;
         Ok(())
     }
 
@@ -1071,13 +1076,17 @@ impl StorageDriver for PostgresStorageDriver {
         space_id: &SpaceId,
         digest: Digest,
     ) -> Result<Option<Bytes>, StorageError> {
-        let row = sqlx::query("SELECT bytes FROM blobs WHERE space_id = $1 AND digest = $2")
-            .bind(space_id.as_str())
-            .bind(&digest.0[..])
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(map_sqlx_err)?;
-        Ok(row.map(|r| Bytes::from(r.get::<Vec<u8>, _>("bytes"))))
+        let row = sqlx::query(
+            "SELECT b.bytes FROM spaces s LEFT JOIN blobs b ON b.space_id = s.space_id \
+             AND b.digest = $2 WHERE s.space_id = $1",
+        )
+        .bind(space_id.as_str())
+        .bind(&digest.0[..])
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?
+        .ok_or_else(|| StorageError::NotFound(format!("space '{space_id}' not found")))?;
+        Ok(row.get::<Option<Vec<u8>>, _>("bytes").map(Bytes::from))
     }
 
     async fn sweep_unpinned_blobs(
@@ -1085,15 +1094,19 @@ impl StorageDriver for PostgresStorageDriver {
         space_id: &SpaceId,
         older_than_ms: i64,
     ) -> Result<u64, StorageError> {
-        let res = sqlx::query(
-            "DELETE FROM blobs WHERE space_id = $1 AND pinned = FALSE AND created_at_ms < $2",
+        let count: i64 = sqlx::query_scalar(
+            "WITH target AS (SELECT space_id FROM spaces WHERE space_id = $1), \
+             swept AS (DELETE FROM blobs USING target WHERE blobs.space_id = target.space_id \
+                       AND pinned = FALSE AND created_at_ms < $2 RETURNING 1) \
+             SELECT (SELECT COUNT(*) FROM swept) FROM target",
         )
         .bind(space_id.as_str())
         .bind(older_than_ms)
-        .execute(&self.pool)
+        .fetch_optional(&self.pool)
         .await
-        .map_err(map_sqlx_err)?;
-        Ok(res.rows_affected())
+        .map_err(map_sqlx_err)?
+        .ok_or_else(|| StorageError::NotFound(format!("space '{space_id}' not found")))?;
+        Ok(count as u64)
     }
 }
 
