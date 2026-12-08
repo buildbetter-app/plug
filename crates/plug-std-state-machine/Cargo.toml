@@ -1,0 +1,17 @@
+[package]
+name = "plug-std-state-machine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+plug-model.workspace = true
+plug-plugin-api.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+cel = { version = "0.16.1", default-features = false, features = ["json"] }
+plug-kernel.workspace = true
+tokio.workspace = true

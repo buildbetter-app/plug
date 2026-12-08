@@ -8,6 +8,8 @@ members = [
     "crates/plug-std-threads",
     "crates/plug-store-sqlite",
     "crates/plug-store-postgres",
+    "crates/plug-std-state-machine",
+    "crates/plug-std-templates",
 ]
 
 [workspace.package]
