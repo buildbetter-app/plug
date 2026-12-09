@@ -232,6 +232,28 @@ async fn graph_queries_edges_history_and_idempotency() {
     .await;
     assert_eq!(filtered["edges"], json!([]));
     assert_eq!(
+        out,
+        f.rpc(
+            "edge.list_batch",
+            json!({"node_ids":[a, b, a],"direction":"out","kind":"links"})
+        )
+        .await
+    );
+    assert_eq!(
+        out,
+        f.rpc(
+            "edge.list_batch",
+            json!({"node_ids":[b, a],"direction":"in","kind":"links"})
+        )
+        .await
+    );
+    let filtered_batch = success(
+        f.request("edge.list_batch", json!({"node_ids":[a, b],"direction":"out"}))
+            .bearer_auth(key["token"].as_str().unwrap()),
+    )
+    .await;
+    assert_eq!(filtered_batch["edges"], json!([]));
+    assert_eq!(
         f.rpc("history.list", json!({"limit":1})).await["entries"][0]["rev"],
         first["revision"]
     );

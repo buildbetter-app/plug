@@ -269,6 +269,32 @@ impl Server {
                 };
                 Ok(json!({"edges":edges}))
             }
+            "edge.list_batch" => {
+                let node_ids: Vec<NodeId> = field(params, "node_ids")?;
+                if node_ids.len() > plug_kernel::limits::MAX_QUERY_SCAN_ROWS {
+                    return Err(invalid(format!(
+                        "node_ids exceeds maximum batch size of {}",
+                        plug_kernel::limits::MAX_QUERY_SCAN_ROWS
+                    )));
+                }
+                let kind = optional(params, "kind")?;
+                let edges = match params["direction"].as_str() {
+                    Some("out") => {
+                        kernel
+                            .list_edges_out_batch(actor, space, &node_ids, kind.as_ref())
+                            .await?
+                    }
+                    Some("in") => {
+                        let endpoints: Vec<Endpoint> =
+                            node_ids.into_iter().map(Endpoint::Local).collect();
+                        kernel
+                            .list_edges_in_batch(actor, space, &endpoints, kind.as_ref())
+                            .await?
+                    }
+                    _ => return Err(invalid("direction must be in or out")),
+                };
+                Ok(json!({"edges":edges}))
+            }
             "tx.apply" => Ok(json!(
                 kernel
                     .apply_tx(actor, space, field(params, "changeset")?, key, dry)

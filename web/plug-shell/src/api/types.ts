@@ -208,6 +208,10 @@ export interface RpcMethods {
     { node_id: string; direction: "out" | "in"; kind?: string },
     { edges: Edge[] },
   ];
+  "edge.list_batch": [
+    { node_ids: string[]; direction: "out" | "in"; kind?: string },
+    { edges: Edge[] },
+  ];
   "lease.list": [{}, { leases: Lease[] }];
   "lease.get": [{ node_id: string }, { lease: Lease | null }];
   "auth.whoami": [{}, Session];

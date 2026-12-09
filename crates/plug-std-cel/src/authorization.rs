@@ -5,11 +5,12 @@ use async_trait::async_trait;
 use plug_model::{ApiError, ErrorCode, OntologyDocument};
 use plug_plugin_api::{
     AuthorizationAction, AuthorizationDecision, AuthorizationPlugin, AuthorizationRequest,
-    AuthorizationResource, Clock, ExprEvalCtx, ExprEvaluator, SystemClock,
+    AuthorizationResource, Clock, ExprEvaluator, SystemClock,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::evaluator::{compile, from_json};
 use crate::{CelEvaluator, PLUGIN_ID, config_field, node_value, violation};
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -138,7 +139,7 @@ impl AuthorizationPlugin for CelAuthorizationPlugin {
         let meta = req.reader.space_meta().await?;
         let ontology = req
             .reader
-            .get_ontology(meta.ontology_rev)
+            .get_ontology_arc(meta.ontology_rev)
             .await?
             .ok_or_else(|| {
                 ApiError::new(
@@ -148,17 +149,42 @@ impl AuthorizationPlugin for CelAuthorizationPlugin {
             })?;
         let active = policies(&ontology)?;
         let rules = active.as_deref().unwrap_or(&self.fallback);
-        let ctx = ExprEvalCtx {
-            space_id: req.space_id,
-            actor: req.actor,
-            now_ms: self.clock.now_ms(),
-            ontology: Some(&ontology),
-            reader: req.reader,
-            vars: bindings(req),
-        };
+        if rules.is_empty() {
+            return Ok(AuthorizationDecision::Abstain);
+        }
+        let mut cel_bindings: BTreeMap<String, cel::Value> = BTreeMap::from([
+            ("action".into(), req.action.action_name().into()),
+            ("actor".into(), from_json(&json!(req.actor))),
+            ("now_ms".into(), self.clock.now_ms().into()),
+            ("space_id".into(), req.space_id.as_str().into()),
+        ]);
+        let mut resource_bound = false;
+
+        let has_forbid = rules.iter().any(|r| r.effect == PolicyEffect::Forbid);
         let mut decision = AuthorizationDecision::Abstain;
         for rule in rules {
-            let matches = CelEvaluator.eval_bool(&rule.when, &ctx).await;
+            if rule.effect == PolicyEffect::Permit
+                && matches!(decision, AuthorizationDecision::Allow)
+            {
+                if !has_forbid {
+                    break;
+                }
+                continue;
+            }
+            let matches = match compile(&rule.when) {
+                Ok(compiled) => {
+                    if compiled.uses_resource && !resource_bound {
+                        for (k, v) in bindings(req) {
+                            cel_bindings.insert(k, from_json(&v));
+                        }
+                        resource_bound = true;
+                    }
+                    CelEvaluator
+                        .eval_compiled_bool(&rule.when, compiled, cel_bindings.clone(), req.reader)
+                        .await
+                }
+                Err(err) => Err(err),
+            };
             match (rule.effect, matches) {
                 (PolicyEffect::Forbid, Ok(true) | Err(_)) => {
                     return Ok(AuthorizationDecision::Deny {
@@ -166,7 +192,12 @@ impl AuthorizationPlugin for CelAuthorizationPlugin {
                         policy_id: Some(rule.id.as_str().into()),
                     });
                 }
-                (PolicyEffect::Permit, Ok(true)) => decision = AuthorizationDecision::Allow,
+                (PolicyEffect::Permit, Ok(true)) => {
+                    decision = AuthorizationDecision::Allow;
+                    if !has_forbid {
+                        break;
+                    }
+                }
                 _ => {}
             }
         }

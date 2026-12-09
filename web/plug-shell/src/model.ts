@@ -145,7 +145,7 @@ export async function loadGraph(
   do {
     if (!active()) throw new Error("Space closed");
     const page = await client.rpc("node.query", {
-      limit: 250,
+      limit: 1000,
       ...(cursor == null ? {} : { cursor }),
     });
     nodes.push(...page.nodes);
@@ -155,19 +155,52 @@ export async function loadGraph(
     if (cursor != null) seen.add(JSON.stringify(cursor));
   } while (cursor != null);
   const edges: Edge[] = [];
-  let index = 0;
-  async function readEdges() {
-    while (active() && index < nodes.length) {
-      const node = nodes[index++];
-      edges.push(
-        ...(
-          await client.rpc("edge.list", { node_id: node.id, direction: "out" })
-        ).edges,
+  if (nodes.length > 0) {
+    const batchSize = 1000;
+    const chunks: string[][] = [];
+    for (let i = 0; i < nodes.length; i += batchSize) {
+      chunks.push(nodes.slice(i, i + batchSize).map((n) => n.id));
+    }
+    try {
+      const results = await Promise.all(
+        chunks.map(async (node_ids) => {
+          if (!active()) throw new Error("Space closed");
+          return (
+            await client.rpc("edge.list_batch", {
+              node_ids,
+              direction: "out",
+            })
+          ).edges;
+        }),
+      );
+      for (const batch of results) edges.push(...batch);
+    } catch (err) {
+      const code =
+        err && typeof err === "object" && "code" in err
+          ? String((err as { code?: unknown }).code)
+          : "";
+      const message = err instanceof Error ? err.message : String(err);
+      if (code !== "not_found" && !message.includes("unknown RPC method")) {
+        throw err;
+      }
+      let index = 0;
+      async function readEdges() {
+        while (active() && index < nodes.length) {
+          const node = nodes[index++];
+          edges.push(
+            ...(
+              await client.rpc("edge.list", {
+                node_id: node.id,
+                direction: "out",
+              })
+            ).edges,
+          );
+        }
+      }
+      await Promise.all(
+        Array.from({ length: Math.min(8, nodes.length) }, readEdges),
       );
     }
   }
-  await Promise.all(
-    Array.from({ length: Math.min(8, nodes.length) }, readEdges),
-  );
   return graphOf(nodes, edges, leases, ontology);
 }

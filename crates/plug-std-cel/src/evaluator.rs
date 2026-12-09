@@ -1,11 +1,11 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex, mpsc as std_mpsc};
 
 use async_trait::async_trait;
 use cel::common::types::{CelBool, DYN_TYPE, LIST_TYPE};
 use cel::{Context, Env, Program, RuntimeOptions, Value};
 use plug_model::{ApiError, ErrorCode};
-use plug_plugin_api::{ExprEvalCtx, ExprEvaluator};
+use plug_plugin_api::{ExprEvalCtx, ExprEvaluator, StorageReader};
 use serde_json::Value as Json;
 use tokio::sync::{Semaphore, mpsc, oneshot};
 
@@ -36,7 +36,19 @@ static ENV: LazyLock<Arc<Env>> = LazyLock::new(|| {
 pub(crate) struct Expression {
     pub program: Program,
     uses_reader: bool,
+    pub(crate) uses_resource: bool,
 }
+
+const RESOURCE_VARS: [&str; 8] = [
+    "node",
+    "old_node",
+    "new_node",
+    "before",
+    "after",
+    "edge",
+    "command",
+    "changed_fields",
+];
 
 // Cache immutable programs only. Space data, actors, clocks and results are per evaluation.
 static PROGRAMS: Mutex<VecDeque<(String, Arc<Expression>)>> = Mutex::new(VecDeque::new());
@@ -51,9 +63,13 @@ pub(crate) fn compile(source: &str) -> Result<Arc<Expression>, ApiError> {
     let program = ENV.compile(source).map_err(violation)?;
     let references = program.references();
     let uses_reader = HELPERS.iter().any(|name| references.has_function(name));
+    let uses_resource = RESOURCE_VARS
+        .iter()
+        .any(|name| references.has_variable(name));
     let expression = Arc::new(Expression {
         program,
         uses_reader,
+        uses_resource,
     });
     let mut cache = PROGRAMS.lock().expect("program cache lock");
     if cache.len() >= 128 {
@@ -146,6 +162,100 @@ fn execute(
     to_json(&expr.program.execute(&context).map_err(violation)?)
 }
 
+const CEL_WORKER_THREADS: usize = 16;
+
+type WorkerJob = Box<dyn FnOnce() + Send + 'static>;
+
+// Persistent OS thread pool independent of Tokio's worker *and* blocking pools:
+// a reader is free to await a timer, another local task, or spawn_blocking even
+// on a single-thread runtime with a single blocking worker, without spawning a
+// fresh OS thread per CEL evaluation.
+struct CelWorkerPool {
+    tx: std_mpsc::Sender<WorkerJob>,
+}
+
+static WORKER_POOL: LazyLock<CelWorkerPool> = LazyLock::new(|| {
+    let (tx, rx) = std_mpsc::channel::<WorkerJob>();
+    let rx = Arc::new(Mutex::new(rx));
+    for i in 0..CEL_WORKER_THREADS {
+        let rx = Arc::clone(&rx);
+        std::thread::Builder::new()
+            .name(format!("plug-cel-{i}"))
+            .spawn(move || {
+                loop {
+                    let job = {
+                        let guard = rx.lock().expect("cel worker queue lock");
+                        guard.recv()
+                    };
+                    match job {
+                        Ok(run) => run(),
+                        Err(_) => break,
+                    }
+                }
+            })
+            .expect("spawn plug-cel worker thread");
+    }
+    CelWorkerPool { tx }
+});
+
+impl CelEvaluator {
+    pub(crate) async fn eval_compiled_value(
+        &self,
+        expr: Arc<Expression>,
+        bindings: BTreeMap<String, Value>,
+        reader: &dyn StorageReader,
+    ) -> Result<Json, ApiError> {
+        if !expr.uses_reader {
+            return execute(&expr, bindings, None);
+        }
+
+        static SLOTS: Semaphore = Semaphore::const_new(CEL_WORKER_THREADS);
+        let permit = SLOTS.acquire().await.expect("permanent worker semaphore");
+        let (requests, mut incoming) = mpsc::channel(1);
+        let (finished, result) = oneshot::channel();
+        WORKER_POOL
+            .tx
+            .send(Box::new(move || {
+                let _permit = permit;
+                let _ = finished.send(execute(&expr, bindings, Some(requests)));
+            }))
+            .map_err(|_| ApiError::new(ErrorCode::InternalError, "CEL worker pool closed"))?;
+
+        while let Some(request) = incoming.recv().await {
+            request.answer(reader).await;
+        }
+        result
+            .await
+            .map_err(|_| ApiError::new(ErrorCode::InternalError, "CEL worker stopped"))?
+    }
+
+    pub(crate) async fn eval_compiled_bool(
+        &self,
+        source: &str,
+        expr: Arc<Expression>,
+        bindings: BTreeMap<String, Value>,
+        reader: &dyn StorageReader,
+    ) -> Result<bool, ApiError> {
+        let val = self.eval_compiled_value(expr, bindings, reader).await?;
+        val.as_bool().ok_or_else(|| {
+            ApiError::new(
+                ErrorCode::OntologyViolation,
+                format!("expression '{source}' expected bool result, got {val}"),
+            )
+        })
+    }
+
+    pub(crate) async fn eval_value_with_bindings(
+        &self,
+        expr: &str,
+        bindings: BTreeMap<String, Value>,
+        reader: &dyn StorageReader,
+    ) -> Result<Json, ApiError> {
+        let expr = compile(expr)?;
+        self.eval_compiled_value(expr, bindings, reader).await
+    }
+}
+
 #[async_trait]
 impl ExprEvaluator for CelEvaluator {
     fn validate_expr(&self, expr: &str) -> Result<(), ApiError> {
@@ -153,7 +263,6 @@ impl ExprEvaluator for CelEvaluator {
     }
 
     async fn eval_value(&self, expr: &str, ctx: &ExprEvalCtx<'_>) -> Result<Json, ApiError> {
-        let expr = compile(expr)?;
         let mut bindings: BTreeMap<_, _> = ctx
             .vars
             .iter()
@@ -162,30 +271,7 @@ impl ExprEvaluator for CelEvaluator {
         bindings.insert("actor".into(), from_json(&serde_json::json!(ctx.actor)));
         bindings.insert("now_ms".into(), ctx.now_ms.into());
         bindings.insert("space_id".into(), ctx.space_id.as_str().into());
-        if !expr.uses_reader {
-            return execute(&expr, bindings, None);
-        }
-
-        // Independent of Tokio's worker *and* blocking pools: a reader is free
-        // to await a timer, another local task or spawn_blocking even on a
-        // single-thread runtime with a single blocking worker.
-        static SLOTS: Semaphore = Semaphore::const_new(32);
-        let permit = SLOTS.acquire().await.expect("permanent worker semaphore");
-        let (requests, mut incoming) = mpsc::channel(1);
-        let (finished, result) = oneshot::channel();
-        std::thread::Builder::new()
-            .name("plug-cel".into())
-            .spawn(move || {
-                let _permit = permit;
-                let _ = finished.send(execute(&expr, bindings, Some(requests)));
-            })
-            .map_err(|e| ApiError::new(ErrorCode::InternalError, e.to_string()))?;
-
-        while let Some(request) = incoming.recv().await {
-            request.answer(ctx.reader).await;
-        }
-        result
+        self.eval_value_with_bindings(expr, bindings, ctx.reader)
             .await
-            .map_err(|_| ApiError::new(ErrorCode::InternalError, "CEL worker stopped"))?
     }
 }

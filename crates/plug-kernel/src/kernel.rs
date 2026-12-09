@@ -341,6 +341,86 @@ impl Kernel {
         Ok(allowed)
     }
 
+    pub async fn list_edges_out_batch(
+        &self,
+        actor: &ActorContext,
+        space_id: &SpaceId,
+        from_ids: &[NodeId],
+        kind: Option<&EdgeKindKey>,
+    ) -> Result<Vec<Edge>, ApiError> {
+        if from_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut seen = BTreeSet::new();
+        let deduped: Vec<NodeId> = from_ids
+            .iter()
+            .copied()
+            .filter(|id| seen.insert(*id))
+            .collect();
+        let reader = self.storage.snapshot(space_id).await?;
+        let edges = reader.list_edges_out_batch(&deduped, kind).await?;
+        let now_ms = self.clock.now_ms();
+        let mut allowed = Vec::with_capacity(edges.len());
+        for edge in edges {
+            if run_authorization_chain(
+                &self.authorization_plugins,
+                space_id,
+                actor,
+                AuthorizationAction::ReadEdge,
+                AuthorizationResource::Edge(&edge),
+                reader.as_ref(),
+                now_ms,
+                false,
+            )
+            .await
+            .is_ok()
+            {
+                allowed.push(edge);
+            }
+        }
+        Ok(allowed)
+    }
+
+    pub async fn list_edges_in_batch(
+        &self,
+        actor: &ActorContext,
+        space_id: &SpaceId,
+        to_endpoints: &[Endpoint],
+        kind: Option<&EdgeKindKey>,
+    ) -> Result<Vec<Edge>, ApiError> {
+        if to_endpoints.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut seen = BTreeSet::new();
+        let deduped: Vec<Endpoint> = to_endpoints
+            .iter()
+            .filter(|ep| seen.insert((*ep).clone()))
+            .cloned()
+            .collect();
+        let reader = self.storage.snapshot(space_id).await?;
+        let edges = reader.list_edges_in_batch(&deduped, kind).await?;
+        let now_ms = self.clock.now_ms();
+        let mut allowed = Vec::with_capacity(edges.len());
+        for edge in edges {
+            if run_authorization_chain(
+                &self.authorization_plugins,
+                space_id,
+                actor,
+                AuthorizationAction::ReadEdge,
+                AuthorizationResource::Edge(&edge),
+                reader.as_ref(),
+                now_ms,
+                false,
+            )
+            .await
+            .is_ok()
+            {
+                allowed.push(edge);
+            }
+        }
+        Ok(allowed)
+    }
+
     /// Bounded, authorization-filtered query with index support and `MAX_QUERY_SCAN_ROWS` yield.
     pub async fn query_nodes(
         &self,

@@ -1,5 +1,7 @@
+use std::collections::HashMap;
 use std::path::Path;
 use std::str::FromStr;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -13,7 +15,7 @@ use plug_plugin_api::{
     CommitBatch, IdempotencyRecord, PluginStateOp, StorageDriver, StorageError, StorageReader,
 };
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
-use sqlx::{Row, Sqlite, SqliteExecutor, SqlitePool, Transaction};
+use sqlx::{QueryBuilder, Row, Sqlite, SqliteExecutor, SqlitePool, Transaction};
 use tokio::sync::Mutex;
 
 const SCHEMA_SQL: &str = r#"
@@ -199,11 +201,22 @@ struct SqlitePoolReader {
     space_id: SpaceId,
 }
 
+const SNAPSHOT_NODE_CACHE_LIMIT: usize = 512;
+const SQLITE_BATCH_CHUNK: usize = 500;
+
+#[derive(Default)]
+struct SnapshotReadCache {
+    ontologies: HashMap<u64, Option<Arc<OntologyDocument>>>,
+    nodes: HashMap<NodeId, Option<Node>>,
+}
+
 /// True point-in-time WAL snapshot reader (`BEGIN DEFERRED` with pinned WAL read mark).
 /// Guarantees G2 linearizable snapshot isolation even while concurrent writers commit.
 struct SqliteWalSnapshotReader {
     tx: Mutex<Transaction<'static, Sqlite>>,
     space_id: SpaceId,
+    space_meta: SpaceMeta,
+    cache: StdMutex<SnapshotReadCache>,
 }
 
 async fn exec_space_meta<'e, E: SqliteExecutor<'e>>(
@@ -497,6 +510,164 @@ async fn exec_list_edges_in<'e, E: SqliteExecutor<'e>>(
     rows.iter().map(|r| decode_edge(space_id, r)).collect()
 }
 
+async fn exec_list_edges_out_batch<'e, E: SqliteExecutor<'e> + Copy>(
+    exec: E,
+    space_id: &SpaceId,
+    from_ids: &[NodeId],
+    kind: Option<&EdgeKindKey>,
+) -> Result<Vec<Edge>, StorageError> {
+    if from_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    for chunk in from_ids.chunks(SQLITE_BATCH_CHUNK) {
+        let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new(
+            "SELECT from_id, kind, to_kind, to_id, props_json, rev, created_at_ms \
+             FROM edges WHERE space_id = ",
+        );
+        qb.push_bind(space_id.as_str());
+        if let Some(k) = kind {
+            qb.push(" AND kind = ");
+            qb.push_bind(k.as_str());
+        }
+        qb.push(" AND from_id IN (");
+        let mut sep = qb.separated(", ");
+        for id in chunk {
+            sep.push_bind(id.to_string());
+        }
+        sep.push_unseparated(")");
+        let rows = qb.build().fetch_all(exec).await.map_err(map_sqlx_err)?;
+        for r in &rows {
+            out.push(decode_edge(space_id, r)?);
+        }
+    }
+    Ok(out)
+}
+
+async fn exec_list_edges_out_batch_tx(
+    tx: &mut Transaction<'static, Sqlite>,
+    space_id: &SpaceId,
+    from_ids: &[NodeId],
+    kind: Option<&EdgeKindKey>,
+) -> Result<Vec<Edge>, StorageError> {
+    if from_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    for chunk in from_ids.chunks(SQLITE_BATCH_CHUNK) {
+        let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new(
+            "SELECT from_id, kind, to_kind, to_id, props_json, rev, created_at_ms \
+             FROM edges WHERE space_id = ",
+        );
+        qb.push_bind(space_id.as_str());
+        if let Some(k) = kind {
+            qb.push(" AND kind = ");
+            qb.push_bind(k.as_str());
+        }
+        qb.push(" AND from_id IN (");
+        let mut sep = qb.separated(", ");
+        for id in chunk {
+            sep.push_bind(id.to_string());
+        }
+        sep.push_unseparated(")");
+        let rows = qb.build().fetch_all(&mut **tx).await.map_err(map_sqlx_err)?;
+        for r in &rows {
+            out.push(decode_edge(space_id, r)?);
+        }
+    }
+    Ok(out)
+}
+
+async fn exec_list_edges_in_batch<'e, E: SqliteExecutor<'e> + Copy>(
+    exec: E,
+    space_id: &SpaceId,
+    to_endpoints: &[Endpoint],
+    kind: Option<&EdgeKindKey>,
+) -> Result<Vec<Edge>, StorageError> {
+    if to_endpoints.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut by_kind: HashMap<&'static str, Vec<String>> = HashMap::new();
+    for ep in to_endpoints {
+        by_kind
+            .entry(ep.to_kind_tag())
+            .or_default()
+            .push(ep.to_id_string());
+    }
+    let mut out = Vec::new();
+    for (to_kind, ids) in by_kind {
+        for chunk in ids.chunks(SQLITE_BATCH_CHUNK) {
+            let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new(
+                "SELECT from_id, kind, to_kind, to_id, props_json, rev, created_at_ms \
+                 FROM edges WHERE space_id = ",
+            );
+            qb.push_bind(space_id.as_str());
+            qb.push(" AND to_kind = ");
+            qb.push_bind(to_kind);
+            if let Some(k) = kind {
+                qb.push(" AND kind = ");
+                qb.push_bind(k.as_str());
+            }
+            qb.push(" AND to_id IN (");
+            let mut sep = qb.separated(", ");
+            for id in chunk {
+                sep.push_bind(id.as_str());
+            }
+            sep.push_unseparated(")");
+            let rows = qb.build().fetch_all(exec).await.map_err(map_sqlx_err)?;
+            for r in &rows {
+                out.push(decode_edge(space_id, r)?);
+            }
+        }
+    }
+    Ok(out)
+}
+
+async fn exec_list_edges_in_batch_tx(
+    tx: &mut Transaction<'static, Sqlite>,
+    space_id: &SpaceId,
+    to_endpoints: &[Endpoint],
+    kind: Option<&EdgeKindKey>,
+) -> Result<Vec<Edge>, StorageError> {
+    if to_endpoints.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut by_kind: HashMap<&'static str, Vec<String>> = HashMap::new();
+    for ep in to_endpoints {
+        by_kind
+            .entry(ep.to_kind_tag())
+            .or_default()
+            .push(ep.to_id_string());
+    }
+    let mut out = Vec::new();
+    for (to_kind, ids) in by_kind {
+        for chunk in ids.chunks(SQLITE_BATCH_CHUNK) {
+            let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new(
+                "SELECT from_id, kind, to_kind, to_id, props_json, rev, created_at_ms \
+                 FROM edges WHERE space_id = ",
+            );
+            qb.push_bind(space_id.as_str());
+            qb.push(" AND to_kind = ");
+            qb.push_bind(to_kind);
+            if let Some(k) = kind {
+                qb.push(" AND kind = ");
+                qb.push_bind(k.as_str());
+            }
+            qb.push(" AND to_id IN (");
+            let mut sep = qb.separated(", ");
+            for id in chunk {
+                sep.push_bind(id.as_str());
+            }
+            sep.push_unseparated(")");
+            let rows = qb.build().fetch_all(&mut **tx).await.map_err(map_sqlx_err)?;
+            for r in &rows {
+                out.push(decode_edge(space_id, r)?);
+            }
+        }
+    }
+    Ok(out)
+}
+
 async fn exec_get_plugin_state<'e, E: SqliteExecutor<'e>>(
     exec: E,
     space_id: &SpaceId,
@@ -706,6 +877,20 @@ impl StorageReader for SqlitePoolReader {
     ) -> Result<Vec<Edge>, StorageError> {
         exec_list_edges_in(&self.pool, &self.space_id, to, kind).await
     }
+    async fn list_edges_out_batch(
+        &self,
+        from_ids: &[NodeId],
+        kind: Option<&EdgeKindKey>,
+    ) -> Result<Vec<Edge>, StorageError> {
+        exec_list_edges_out_batch(&self.pool, &self.space_id, from_ids, kind).await
+    }
+    async fn list_edges_in_batch(
+        &self,
+        to_endpoints: &[Endpoint],
+        kind: Option<&EdgeKindKey>,
+    ) -> Result<Vec<Edge>, StorageError> {
+        exec_list_edges_in_batch(&self.pool, &self.space_id, to_endpoints, kind).await
+    }
     async fn get_plugin_state(
         &self,
         plugin_id: &PluginId,
@@ -745,16 +930,59 @@ impl StorageReader for SqlitePoolReader {
 #[async_trait]
 impl StorageReader for SqliteWalSnapshotReader {
     async fn space_meta(&self) -> Result<SpaceMeta, StorageError> {
-        let mut tx = self.tx.lock().await;
-        exec_space_meta(&mut **tx, &self.space_id).await
+        Ok(self.space_meta.clone())
     }
     async fn get_ontology(&self, version: u64) -> Result<Option<OntologyDocument>, StorageError> {
-        let mut tx = self.tx.lock().await;
-        exec_get_ontology(&mut **tx, &self.space_id, version).await
+        Ok(self
+            .get_ontology_arc(version)
+            .await?
+            .map(|arc| (*arc).clone()))
+    }
+    async fn get_ontology_arc(
+        &self,
+        version: u64,
+    ) -> Result<Option<Arc<OntologyDocument>>, StorageError> {
+        if let Some(cached) = self
+            .cache
+            .lock()
+            .expect("snapshot cache lock")
+            .ontologies
+            .get(&version)
+        {
+            return Ok(cached.clone());
+        }
+        let doc = {
+            let mut tx = self.tx.lock().await;
+            exec_get_ontology(&mut **tx, &self.space_id, version)
+                .await?
+                .map(Arc::new)
+        };
+        self.cache
+            .lock()
+            .expect("snapshot cache lock")
+            .ontologies
+            .insert(version, doc.clone());
+        Ok(doc)
     }
     async fn get_node(&self, id: NodeId) -> Result<Option<Node>, StorageError> {
-        let mut tx = self.tx.lock().await;
-        exec_get_node(&mut **tx, &self.space_id, id).await
+        if let Some(cached) = self
+            .cache
+            .lock()
+            .expect("snapshot cache lock")
+            .nodes
+            .get(&id)
+        {
+            return Ok(cached.clone());
+        }
+        let node = {
+            let mut tx = self.tx.lock().await;
+            exec_get_node(&mut **tx, &self.space_id, id).await?
+        };
+        let mut cache = self.cache.lock().expect("snapshot cache lock");
+        if cache.nodes.len() < SNAPSHOT_NODE_CACHE_LIMIT {
+            cache.nodes.insert(id, node.clone());
+        }
+        Ok(node)
     }
     async fn scan_nodes(
         &self,
@@ -807,6 +1035,22 @@ impl StorageReader for SqliteWalSnapshotReader {
     ) -> Result<Vec<Edge>, StorageError> {
         let mut tx = self.tx.lock().await;
         exec_list_edges_in(&mut **tx, &self.space_id, to, kind).await
+    }
+    async fn list_edges_out_batch(
+        &self,
+        from_ids: &[NodeId],
+        kind: Option<&EdgeKindKey>,
+    ) -> Result<Vec<Edge>, StorageError> {
+        let mut tx = self.tx.lock().await;
+        exec_list_edges_out_batch_tx(&mut tx, &self.space_id, from_ids, kind).await
+    }
+    async fn list_edges_in_batch(
+        &self,
+        to_endpoints: &[Endpoint],
+        kind: Option<&EdgeKindKey>,
+    ) -> Result<Vec<Edge>, StorageError> {
+        let mut tx = self.tx.lock().await;
+        exec_list_edges_in_batch_tx(&mut tx, &self.space_id, to_endpoints, kind).await
     }
     async fn get_plugin_state(
         &self,
@@ -967,20 +1211,17 @@ impl StorageDriver for SqliteStorageDriver {
         if self.wal_mode {
             let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
             // Issuing the first SELECT inside BEGIN DEFERRED pins SQLite's WAL read mark
-            // to this exact point-in-time snapshot.
-            let exists = sqlx::query("SELECT 1 FROM spaces WHERE space_id = ?1")
-                .bind(space_id.as_str())
-                .fetch_optional(&mut *tx)
-                .await
-                .map_err(map_sqlx_err)?;
-            if exists.is_none() {
+            // to this exact point-in-time snapshot and caches SpaceMeta for its lifetime.
+            let Some(space_meta) = fetch_space_meta_exec(&mut *tx, space_id).await? else {
                 return Err(StorageError::NotFound(format!(
                     "space '{space_id}' not found"
                 )));
-            }
+            };
             Ok(Box::new(SqliteWalSnapshotReader {
                 tx: Mutex::new(tx),
                 space_id: space_id.clone(),
+                space_meta,
+                cache: StdMutex::new(SnapshotReadCache::default()),
             }))
         } else {
             if fetch_space_meta(&self.pool, space_id).await?.is_none() {

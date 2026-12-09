@@ -134,6 +134,18 @@ export class Demo implements DemoTransport {
             ),
           ),
         };
+      case "edge.list_batch": {
+        const ids = new Set(Array.isArray(p.node_ids) ? p.node_ids : []);
+        return {
+          edges: structuredClone(
+            this.data.edges.filter(
+              (e) =>
+                (!p.kind || e.kind === p.kind) &&
+                ids.has(p.direction === "in" ? e.to.value : e.from),
+            ),
+          ),
+        };
+      }
       case "lease.list":
         return {
           leases: structuredClone(

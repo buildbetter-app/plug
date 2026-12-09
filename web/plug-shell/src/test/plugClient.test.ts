@@ -164,9 +164,9 @@ describe("same-origin Plug transport", () => {
                 ? p.params.cursor
                   ? { nodes: [n("b")] }
                   : { nodes: [n("a")], next_cursor: "next" }
-                : {
-                    edges:
-                      p.params.node_id === "a"
+                : p.method === "edge.list_batch"
+                  ? {
+                      edges: (p.params.node_ids as string[]).includes("a")
                         ? [
                             {
                               from: "a",
@@ -176,7 +176,20 @@ describe("same-origin Plug transport", () => {
                             },
                           ]
                         : [],
-                  };
+                    }
+                  : {
+                      edges:
+                        p.params.node_id === "a"
+                          ? [
+                              {
+                                from: "a",
+                                to: { kind: "local", value: "b" },
+                                kind: "blocks",
+                                props: {},
+                              },
+                            ]
+                          : [],
+                    };
         return success(result, p.id);
       }),
     );

@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use async_trait::async_trait;
 use bytes::Bytes;
 use compact_str::CompactString;
@@ -97,6 +99,13 @@ pub trait StorageReader: Send + Sync {
     async fn space_meta(&self) -> Result<SpaceMeta, StorageError>;
     async fn get_ontology(&self, version: u64) -> Result<Option<OntologyDocument>, StorageError>;
 
+    async fn get_ontology_arc(
+        &self,
+        version: u64,
+    ) -> Result<Option<Arc<OntologyDocument>>, StorageError> {
+        Ok(self.get_ontology(version).await?.map(Arc::new))
+    }
+
     async fn get_node(&self, id: NodeId) -> Result<Option<Node>, StorageError>;
     async fn scan_nodes(
         &self,
@@ -137,6 +146,30 @@ pub trait StorageReader: Send + Sync {
         to: &Endpoint,
         kind: Option<&EdgeKindKey>,
     ) -> Result<Vec<Edge>, StorageError>;
+
+    async fn list_edges_out_batch(
+        &self,
+        from_ids: &[NodeId],
+        kind: Option<&EdgeKindKey>,
+    ) -> Result<Vec<Edge>, StorageError> {
+        let mut out = Vec::new();
+        for &from in from_ids {
+            out.extend(self.list_edges_out(from, kind).await?);
+        }
+        Ok(out)
+    }
+
+    async fn list_edges_in_batch(
+        &self,
+        to_endpoints: &[Endpoint],
+        kind: Option<&EdgeKindKey>,
+    ) -> Result<Vec<Edge>, StorageError> {
+        let mut out = Vec::new();
+        for to in to_endpoints {
+            out.extend(self.list_edges_in(to, kind).await?);
+        }
+        Ok(out)
+    }
 
     async fn has_edge(
         &self,
