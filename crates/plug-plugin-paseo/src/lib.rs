@@ -68,7 +68,7 @@ impl PaseoAgent {
 pub struct ResponderResolution {
     /// "live" | "unreachable" | "unbound"
     pub status: String,
-    /// "task_assignee" | "obligation_creator" | "project_coordinator" | "none"
+    /// "task_owner" | "task_assignee" | "obligation_creator" | "project_coordinator" | "project_assignee" | "none"
     pub source: String,
     pub agent_node_id: Option<String>,
     pub paseo_agent_id: Option<String>,
@@ -286,7 +286,7 @@ async fn collect_candidates(
 
     // Helper: inspect an agent node ID and push if it carries a paseo_agent_id.
     let mut push_agent = |source: &'static str, node: Node| {
-        if !seen_nodes.insert(node.id) {
+        if node.node_type.as_str() != "agent" || !seen_nodes.insert(node.id) {
             return;
         }
         if let Some(pid) = field_str(&node, "paseo_agent_id") {
@@ -298,18 +298,19 @@ async fn collect_candidates(
         }
     };
 
-    // 1. Target task's `assigned_to` agent.
-    if let Some(tid) = target_id
-        && let Ok(edges) = kernel
-            .list_edges_out(actor, space, tid, Some(&EdgeKindKey::from("assigned_to")))
-            .await
-    {
-        for e in edges {
-            if let Endpoint::Local(aid) = e.to
-                && let Ok(node) = kernel.get_node(actor, space, aid).await
-                && node.node_type.as_str() == "agent"
+    if let Some(tid) = target_id {
+        for (kind, source) in [("owned_by", "task_owner"), ("assigned_to", "task_assignee")] {
+            if let Ok(edges) = kernel
+                .list_edges_out(actor, space, tid, Some(&kind.into()))
+                .await
             {
-                push_agent("task_assignee", node);
+                for edge in edges {
+                    if let Endpoint::Local(id) = edge.to
+                        && let Ok(node) = kernel.get_node(actor, space, id).await
+                    {
+                        push_agent(source, node);
+                    }
+                }
             }
         }
     }
@@ -349,6 +350,7 @@ async fn collect_candidates(
             .await
     {
         let mut visited_projects = HashSet::new();
+        let mut projects = Vec::new();
         let mut queue: VecDeque<NodeId> = proj_edges
             .into_iter()
             .filter_map(|e| match e.to {
@@ -360,6 +362,7 @@ async fn collect_candidates(
             if !visited_projects.insert(pid) {
                 continue;
             }
+            projects.push(pid);
             if let Ok(mgr_edges) = kernel
                 .list_edges_out(actor, space, pid, Some(&EdgeKindKey::from("agent_manager")))
                 .await
@@ -367,7 +370,6 @@ async fn collect_candidates(
                 for e in mgr_edges {
                     if let Endpoint::Local(aid) = e.to
                         && let Ok(node) = kernel.get_node(actor, space, aid).await
-                        && node.node_type.as_str() == "agent"
                     {
                         push_agent("project_coordinator", node);
                     }
@@ -385,6 +387,26 @@ async fn collect_candidates(
                 for e in parent_edges {
                     if let Endpoint::Local(parent_id) = e.to {
                         queue.push_back(parent_id);
+                    }
+                }
+            }
+        }
+
+        // An explicit manager anywhere in the project hierarchy takes precedence
+        // over agents assigned to work on a project.
+        for pid in projects {
+            if let Ok(edges) = kernel
+                .list_edges_in(
+                    actor,
+                    space,
+                    &Endpoint::Local(pid),
+                    Some(&"assigned_to".into()),
+                )
+                .await
+            {
+                for edge in edges {
+                    if let Ok(node) = kernel.get_node(actor, space, edge.from).await {
+                        push_agent("project_assignee", node);
                     }
                 }
             }
@@ -713,3 +735,6 @@ fn format_delivery_prompt(
     }
     lines.join("\n")
 }
+
+#[cfg(test)]
+mod tests;
