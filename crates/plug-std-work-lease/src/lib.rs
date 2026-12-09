@@ -1,11 +1,12 @@
 //! Transactional, per-space work leases. Claim selection and renewal run in the space sequencer.
 //! The state and scope filters compare the node's `state` and `scope_id` fields.
+//! `claim_next` also accepts an outgoing edge kind and/or local target, combined with those filters.
 //! A non-holder can release a lease with `force: true` and the boolean `admin` claim.
 //! Use [lease_for_commit] to resolve a successful `claim_next` while the lease is active.
 use async_trait::async_trait;
 use plug_model::{
-    ActorId, ApiError, Commit, Digest, ErrorCode, Node, NodeId, OntologyDocument, Precondition,
-    Revision, SpaceId, TraitDef, TypeKey,
+    ActorId, ApiError, Commit, Digest, EdgeKindKey, Endpoint, ErrorCode, Node, NodeId,
+    OntologyDocument, Precondition, Revision, SpaceId, TraitDef, TypeKey,
 };
 use plug_plugin_api::{
     ActionAvailability, ActorContext, GraphPlugin, GraphPluginManifest, MutationPhaseCtx,
@@ -194,6 +195,8 @@ enum Command {
         node_type: Option<TypeKey>,
         state: Option<String>,
         scope_id: Option<NodeId>,
+        edge_kind: Option<EdgeKindKey>,
+        edge_to: Option<NodeId>,
         #[serde(flatten)]
         options: ClaimOptions,
     },
@@ -306,6 +309,24 @@ async fn acquire(
     )
 }
 
+async fn matches_edge(
+    reader: &dyn StorageReader,
+    from: NodeId,
+    kind: Option<&EdgeKindKey>,
+    target: Option<NodeId>,
+) -> Result<bool, ApiError> {
+    match (kind, target) {
+        (None, None) => Ok(true),
+        (Some(kind), Some(id)) => Ok(reader.has_edge(from, kind, &Endpoint::Local(id)).await?),
+        (Some(kind), None) => Ok(!reader.list_edges_out(from, Some(kind)).await?.is_empty()),
+        (None, Some(id)) => Ok(reader
+            .list_edges_out(from, None)
+            .await?
+            .iter()
+            .any(|e| e.to == Endpoint::Local(id))),
+    }
+}
+
 async fn apply(ctx: &mut MutationPhaseCtx<'_>, cmd: Command) -> Result<(), ApiError> {
     match cmd {
         Command::Claim { node_id, options } => {
@@ -328,6 +349,8 @@ async fn apply(ctx: &mut MutationPhaseCtx<'_>, cmd: Command) -> Result<(), ApiEr
             node_type,
             state,
             scope_id,
+            edge_kind,
+            edge_to,
             options,
         } => {
             let scope = scope_id.map(|id| id.to_string());
@@ -356,6 +379,7 @@ async fn apply(ctx: &mut MutationPhaseCtx<'_>, cmd: Command) -> Result<(), ApiEr
                     };
                     if cfg.allows_state(&node)
                         && options.ttl_ms.is_none_or(|ttl| ttl <= cfg.max_ttl_ms)
+                        && matches_edge(ctx.reader, node.id, edge_kind.as_ref(), edge_to).await?
                         && get_lease(ctx.reader, node.id, ctx.now_ms).await?.is_none()
                     {
                         return acquire(ctx, node.id, cfg, options).await;
@@ -427,7 +451,7 @@ impl GraphPlugin for WorkLeasePlugin {
         let mut claim = json!({"agent_label":text,"worktree":text,"branch":text,"ttl_ms":ttl});
         let mut next = claim.clone();
         claim["node_id"] = text.clone();
-        for k in ["node_type", "state", "scope_id"] {
+        for k in ["node_type", "state", "scope_id", "edge_kind", "edge_to"] {
             next[k] = text.clone();
         }
         GraphPluginManifest {

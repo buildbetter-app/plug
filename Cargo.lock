@@ -1710,6 +1710,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "plug-ontology-bb"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "plug-kernel",
+ "plug-model",
+ "plug-plugin-api",
+ "plug-std",
+ "plug-std-surfaces",
+ "plug-store-sqlite",
+ "ring",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "plug-plugin-api"
 version = "0.1.0"
 dependencies = [

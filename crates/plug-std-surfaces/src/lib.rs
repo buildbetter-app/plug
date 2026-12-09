@@ -1,7 +1,7 @@
 //! Declarative views and opaque-origin UI bundles. Merge the manifest's default
 //! node and edge types into the Space ontology. Upsert replaces a surface's
 //! definition. Omit node_id to create one. Optional scope_id is a local
-//! surface_scope edge to a node composing std.scope.
+//! surface_scope edge to any local node. When a type composes std.scope, only scope nodes qualify.
 mod spec;
 use spec::Upsert;
 pub use spec::{DeclarativeSpec, SurfaceKind, ViewKind};
@@ -80,11 +80,17 @@ async fn validate_scope(
         .get_node(*id)
         .await?
         .ok_or_else(|| invalid("scope missing"))?;
-    if !doc.node_types.get(&scope.node_type).is_some_and(|ty| {
+    let composes_scope = |ty: &NodeTypeDef| {
         ty.compose
             .iter()
             .any(|u| u.trait_key.as_str() == "std.scope")
-    }) {
+    };
+    if doc.node_types.values().any(composes_scope)
+        && !doc
+            .node_types
+            .get(&scope.node_type)
+            .is_some_and(composes_scope)
+    {
         return Err(invalid("surface scope must compose std.scope"));
     }
     Ok(())
