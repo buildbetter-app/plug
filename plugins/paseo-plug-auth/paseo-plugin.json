@@ -1,0 +1,6 @@
+{
+  "id": "paseo-plug-auth",
+  "name": "Plug agent identity",
+  "description": "Issue and revoke scoped Plug credentials for Paseo agents.",
+  "requirements": { "paseo": ">=0.18.2" }
+}
