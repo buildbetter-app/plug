@@ -166,7 +166,7 @@ function Description({
   }
   const text = (rich && saved !== null ? saved : field(node, fieldKey)).trim();
   return (
-    <section className="grid gap-2.5">
+    <section className="grid min-w-0 grid-cols-1 gap-2.5">
       <div className="flex items-center gap-2">
         <SectionLabel>{humanize(fieldKey)}</SectionLabel>
         {!edit && (
@@ -253,18 +253,29 @@ function Description({
 }
 function Relations({ node }: { node: GraphNode }) {
   const { graph, client, run } = useWork();
-  const [kind, setKind] = useState("owned_by"),
-    [target, setTarget] = useState("");
   const allowed: Record<string, string[]> = {
     owned_by: ["human", "agent"],
     in_milestone: ["milestone"],
     blocks: ["task"],
+    parent_project: ["project"],
+    in_project: ["project"],
+    human_manager: ["human"],
+    agent_manager: ["agent"],
   };
-  const kinds = node.node_type === "task" ? Object.keys(allowed) : ["owned_by"];
+  const kinds =
+    node.node_type === "task"
+      ? ["owned_by", "in_milestone", "blocks"]
+      : node.node_type === "project"
+        ? ["parent_project", "human_manager", "agent_manager"]
+        : node.node_type === "milestone"
+          ? ["in_project"]
+          : ["owned_by"];
+  const [kind, setKind] = useState(kinds[0]),
+    [target, setTarget] = useState("");
   const current = related(graph, node, kind);
   const links = kinds.flatMap((k) => related(graph, node, k).map((n) => [k, n] as const));
   return (
-    <section className="grid gap-2.5">
+    <section className="grid min-w-0 grid-cols-1 gap-2.5">
       <SectionLabel>Relationships</SectionLabel>
       {links.length > 0 && (
         <ul className="grid gap-1">
@@ -380,7 +391,7 @@ function Threads({ node }: { node: GraphNode }) {
     return ok;
   };
   return (
-    <section className="grid gap-3">
+    <section className="grid min-w-0 grid-cols-1 gap-3">
       <div className="flex items-center gap-2">
         <SectionLabel>
           <MessageSquare />
@@ -413,7 +424,7 @@ function Threads({ node }: { node: GraphNode }) {
         const comments = discussion.data?.byThread.get(t.id) ?? [];
         const open = field(t, "status") === "open";
         return (
-          <div key={t.id} className="grid gap-2.5 rounded-lg border border-border bg-card p-3">
+          <div key={t.id} className="grid min-w-0 grid-cols-1 gap-2.5 rounded-lg border border-border bg-card p-3">
             <div className="flex items-center gap-2">
               <strong className="min-w-0 flex-1 truncate text-[13.5px] font-medium">
                 {field(t, "title") || "Thread"}
@@ -423,9 +434,9 @@ function Threads({ node }: { node: GraphNode }) {
               </Badge>
             </div>
             {comments.length > 0 && (
-              <ol className="grid gap-3" aria-label="Comments, newest first">
+              <ol className="grid min-w-0 grid-cols-1 gap-3" aria-label="Comments, newest first">
                 {comments.map((c) => (
-                  <li key={c.id} className="grid gap-1">
+                  <li key={c.id} className="grid min-w-0 grid-cols-1 gap-1">
                     <div className="flex items-center gap-2 text-xs text-muted-foreground">
                       <Avatar node={graph.byId.get(c.created_by ?? "")} />
                       <span className="font-medium text-foreground">{authorName(graph, c.created_by)}</span>
@@ -489,7 +500,7 @@ function Artifacts({ node }: { node: GraphNode }) {
   const [busy, setBusy] = useState(false);
   const files = related(graph, node, "attached_to", "in");
   return (
-    <section className="grid gap-2.5">
+    <section className="grid min-w-0 grid-cols-1 gap-2.5">
       <SectionLabel>
         <Paperclip />
         Attachments
@@ -572,7 +583,7 @@ export default function Detail({ node }: { node: GraphNode }) {
     | Record<string, Fields>
     | undefined;
   return (
-    <div className="grid gap-6">
+    <div className="grid min-w-0 w-full grid-cols-1 gap-6">
       {pending.map((o) => (
         <Callout key={o.id} tone="attention" icon={<Hand />} role="note">
           <strong className="font-semibold">Decision needed</strong>
@@ -591,12 +602,12 @@ export default function Detail({ node }: { node: GraphNode }) {
           )}
         </Callout>
       ))}
-      <header className="grid gap-2.5">
+      <header className="grid min-w-0 grid-cols-1 gap-2.5">
         <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground">
           <Ticket>{ticket(node)}</Ticket>
           <span>· {humanize(node.node_type)}</span>
           {indexedAliases(graph, node).map(([k, v]) => (
-            <span key={k}>
+            <span key={k} className="break-all">
               · {humanize(k)} {v}
             </span>
           ))}
@@ -605,7 +616,7 @@ export default function Detail({ node }: { node: GraphNode }) {
             {editing ? "Close fields" : "Edit fields"}
           </Button>
         </div>
-        <h2 className="text-[20px] leading-tight font-semibold tracking-[-0.015em] desk:text-[21px]">
+        <h2 className="break-words text-[20px] leading-tight font-semibold tracking-[-0.015em] desk:text-[21px]">
           {nameOf(node)}
         </h2>
         <div className="flex flex-wrap items-center gap-3">
@@ -619,7 +630,7 @@ export default function Detail({ node }: { node: GraphNode }) {
         </div>
       </header>
       {editing && (
-        <div className="rounded-lg border border-border bg-card p-4">
+        <div className="min-w-0 rounded-lg border border-border bg-card p-4">
           <SchemaForm node={node} type={node.node_type} done={() => setEditing(false)} />
         </div>
       )}
@@ -630,7 +641,7 @@ export default function Detail({ node }: { node: GraphNode }) {
         ("description" in (type?.fields_schema.properties ?? {}) || "description" in node.fields) && (
           <Description node={node} rich={false} fieldKey="description" />
         )}
-      {["task", "release"].includes(node.node_type) && <Relations node={node} />}
+      {["task", "release", "project", "milestone"].includes(node.node_type) && <Relations node={node} />}
       {traits.includes("std.claimable") && (
         <section className="grid gap-2.5">
           <SectionLabel>

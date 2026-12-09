@@ -26,7 +26,7 @@ import { PlugClient } from "./api/plugClient";
 import type { GraphNode, LiveStatus, Session, Spec } from "./api/types";
 import { AuthGate, PasskeyStepUp, type StepRequest } from "./components/AuthGate";
 import NewSurface from "./components/NewSurface";
-import { Empty, Principal } from "./components/UI";
+import { Empty, Principal, StatusIcon } from "./components/UI";
 import { CountBadge } from "./components/ui/badge";
 import { Button } from "./components/ui/button";
 import {
@@ -119,22 +119,157 @@ function GroupLabel({ children }: { children: React.ReactNode }) {
   );
 }
 
+const byName = (a: GraphNode, b: GraphNode) =>
+  nameOf(a).localeCompare(nameOf(b), undefined, { numeric: true, sensitivity: "base" });
+
 function ProjectTree({
   graph,
-  selected,
-  choose,
+  selectedProject,
+  selectedMilestone,
+  chooseProject,
+  chooseMilestone,
+  inspectNode,
   touch,
 }: {
   graph: Graph;
-  selected: string;
-  choose: (id: string) => void;
+  selectedProject: string;
+  selectedMilestone: string;
+  chooseProject: (id: string) => void;
+  chooseMilestone: (projectId: string, milestoneId: string) => void;
+  inspectNode: (node: GraphNode) => void;
   touch?: boolean;
 }) {
-  const [collapsed, setCollapsed] = useState<string[]>([]);
-  const projects = graph.nodes.filter((n) => n.node_type === "project");
+  // Explicit user overrides: projectId -> expanded boolean; "m:<projectId>" for milestone sub-group;
+  // "t:<milestoneId>" for tasks inside a milestone.
+  const [expanded, setExpanded] = useState<Record<string, boolean>>({});
+  const projects = useMemo(
+    () => graph.nodes.filter((n) => n.node_type === "project").sort(byName),
+    [graph],
+  );
+
+  // Auto-expand ancestors of the active project or milestone so the selected scope is visible.
+  const activeAncestors = useMemo(() => {
+    const set = new Set<string>();
+    const addParents = (startId: string) => {
+      let cur = graph.byId.get(startId);
+      while (cur) {
+        set.add(cur.id);
+        cur = related(graph, cur, "parent_project")[0];
+      }
+    };
+    if (selectedProject) addParents(selectedProject);
+    if (selectedMilestone) {
+      const m = graph.byId.get(selectedMilestone);
+      if (m) {
+        const owner = related(graph, m, "in_project").find((p) => p.node_type === "project");
+        if (owner) {
+          addParents(owner.id);
+          set.add("m:" + owner.id);
+        }
+      }
+    }
+    return set;
+  }, [graph, selectedProject, selectedMilestone]);
+
+  const toggle = (key: string, current: boolean) =>
+    setExpanded((prev) => ({ ...prev, [key]: !current }));
+
+  const renderMilestone = (projectId: string, m: GraphNode, depth: number) => {
+    const tasks = related(graph, m, "in_milestone", "in")
+      .filter((n) => n.node_type === "task")
+      .sort(byName);
+    const taskKey = "t:" + m.id;
+    const tasksOpen = expanded[taskKey] ?? false;
+    const isSelected = selectedMilestone === m.id;
+    return (
+      <div key={m.id}>
+        <div
+          className={cn(
+            "group flex items-center gap-1 rounded-md pr-1.5 transition-colors hover:bg-accent",
+            touch ? "min-h-11" : "h-8",
+            isSelected && "bg-accent",
+          )}
+          style={{ paddingLeft: 4 + depth * 14 }}
+        >
+          {tasks.length > 0 ? (
+            <button
+              type="button"
+              aria-label={"Expand milestone " + nameOf(m)}
+              aria-expanded={tasksOpen}
+              className="inline-flex size-6 shrink-0 items-center justify-center rounded text-muted-foreground hover:text-foreground"
+              onClick={() => toggle(taskKey, tasksOpen)}
+            >
+              {tasksOpen ? <ChevronDown className="size-3.5" /> : <ChevronRight className="size-3.5" />}
+            </button>
+          ) : (
+            <span className="inline-flex size-6 shrink-0 items-center justify-center text-muted-foreground">
+              <Flag className="size-3" />
+            </span>
+          )}
+          <button
+            type="button"
+            aria-current={isSelected ? "true" : undefined}
+            title={nameOf(m)}
+            className={cn(
+              "flex min-w-0 flex-1 items-center gap-1.5 truncate text-left font-medium",
+              touch ? "text-[14px]" : "text-[12.5px]",
+              isSelected ? "text-foreground" : "text-subtle-foreground group-hover:text-foreground",
+            )}
+            onClick={() => chooseMilestone(projectId, m.id)}
+          >
+            {tasks.length > 0 && <Flag className="size-3 shrink-0 text-muted-foreground" />}
+            <span className="min-w-0 flex-1 truncate">{nameOf(m)}</span>
+          </button>
+          {tasks.length > 0 && (
+            <span className="shrink-0 text-[11px] text-faint-foreground tabular-nums">
+              {tasks.length}
+            </span>
+          )}
+        </div>
+        {tasksOpen && tasks.length > 0 && (
+          <div className="grid gap-0.5 py-0.5">
+            {tasks.map((t) => (
+              <button
+                key={t.id}
+                type="button"
+                title={nameOf(t)}
+                onClick={() => inspectNode(t)}
+                className={cn(
+                  "flex w-full items-center gap-1.5 rounded-md pr-2 text-left text-muted-foreground transition-colors hover:bg-accent hover:text-foreground",
+                  touch ? "min-h-10 text-[13.5px]" : "h-7 text-[12px]",
+                )}
+                style={{ paddingLeft: 12 + (depth + 1) * 14 }}
+              >
+                <StatusIcon state={field(t, "state")} />
+                <span className="min-w-0 flex-1 truncate">{nameOf(t)}</span>
+              </button>
+            ))}
+          </div>
+        )}
+      </div>
+    );
+  };
+
   const render = (n: GraphNode, ancestors: string[], depth: number): React.ReactNode => {
     if (ancestors.includes(n.id)) return null;
-    const children = related(graph, n, "parent_project", "in");
+    const subprojects = related(graph, n, "parent_project", "in")
+      .filter((c) => c.node_type === "project")
+      .sort(byName);
+    const milestones = related(graph, n, "in_project", "in")
+      .filter((m) => m.node_type === "milestone")
+      .sort(byName);
+    const hasSubprojects = subprojects.length > 0;
+    const hasMilestones = milestones.length > 0;
+    const hasChildren = hasSubprojects || hasMilestones;
+
+    // Subproject trees default open so hierarchy is immediately visible;
+    // milestone-only projects default collapsed until expanded (or when selected).
+    const defaultOpen = hasSubprojects || activeAncestors.has(n.id);
+    const open = expanded[n.id] ?? defaultOpen;
+
+    const msGroupKey = "m:" + n.id;
+    const msGroupOpen = expanded[msGroupKey] ?? activeAncestors.has(msGroupKey);
+
     const managers = ["human_manager", "agent_manager"].flatMap((k) =>
       related(graph, n, k).map((m) => (
         <span
@@ -150,26 +285,25 @@ function ProjectTree({
         </span>
       )),
     );
-    const open = !collapsed.includes(n.id);
+
+    const isSelected = selectedProject === n.id && !selectedMilestone;
     return (
       <div key={n.id}>
         <div
           className={cn(
             "group flex items-center gap-1 rounded-md pr-1.5 transition-colors hover:bg-accent",
             touch ? "min-h-11" : "h-8",
-            selected === n.id && "bg-accent",
+            isSelected && "bg-accent",
           )}
-          style={{ paddingLeft: 4 + depth * 12 }}
+          style={{ paddingLeft: 4 + depth * 14 }}
         >
-          {children.length > 0 ? (
+          {hasChildren ? (
             <button
               type="button"
               aria-label={"Toggle " + nameOf(n)}
               aria-expanded={open}
               className="inline-flex size-6 shrink-0 items-center justify-center rounded text-muted-foreground hover:text-foreground"
-              onClick={() =>
-                setCollapsed(open ? [...collapsed, n.id] : collapsed.filter((id) => id !== n.id))
-              }
+              onClick={() => toggle(n.id, open)}
             >
               {open ? <ChevronDown className="size-3.5" /> : <ChevronRight className="size-3.5" />}
             </button>
@@ -180,19 +314,71 @@ function ProjectTree({
           )}
           <button
             type="button"
-            aria-current={selected === n.id ? "true" : undefined}
+            aria-current={isSelected ? "true" : undefined}
+            title={nameOf(n)}
             className={cn(
               "min-w-0 flex-1 truncate text-left font-medium",
               touch ? "text-[15px]" : "text-[13px]",
-              selected === n.id ? "text-foreground" : "text-subtle-foreground group-hover:text-foreground",
+              isSelected || selectedProject === n.id
+                ? "text-foreground"
+                : "text-subtle-foreground group-hover:text-foreground",
             )}
-            onClick={() => choose(n.id)}
+            onClick={() => chooseProject(n.id)}
           >
             {nameOf(n)}
           </button>
-          <span className="flex -space-x-1">{managers}</span>
+          {hasMilestones && !open && (
+            <button
+              type="button"
+              aria-label={"Show " + milestones.length + " milestones in " + nameOf(n)}
+              title={milestones.length + " milestone" + (milestones.length === 1 ? "" : "s")}
+              onClick={() => toggle(n.id, open)}
+              className="inline-flex shrink-0 items-center gap-0.5 rounded px-1 py-0.5 text-[10px] font-medium text-muted-foreground hover:bg-secondary hover:text-foreground tabular-nums"
+            >
+              <Flag className="size-2.5" />
+              {milestones.length}
+            </button>
+          )}
+          {managers.length > 0 && <span className="flex shrink-0 -space-x-1">{managers}</span>}
         </div>
-        {open && children.map((c) => render(c, [...ancestors, n.id], depth + 1))}
+        {open && hasChildren && (
+          <div>
+            {subprojects.map((c) => render(c, [...ancestors, n.id], depth + 1))}
+            {hasMilestones &&
+              (hasSubprojects ? (
+                <div>
+                  <button
+                    type="button"
+                    aria-label={"Toggle milestones in " + nameOf(n)}
+                    aria-expanded={msGroupOpen}
+                    onClick={() => toggle(msGroupKey, msGroupOpen)}
+                    className={cn(
+                      "flex w-full items-center gap-1 rounded-md pr-2 text-left text-muted-foreground transition-colors hover:bg-accent hover:text-foreground",
+                      touch ? "min-h-10 text-[13.5px]" : "h-7 text-[12px]",
+                    )}
+                    style={{ paddingLeft: 4 + (depth + 1) * 14 }}
+                  >
+                    <span className="inline-flex size-6 shrink-0 items-center justify-center">
+                      {msGroupOpen ? (
+                        <ChevronDown className="size-3" />
+                      ) : (
+                        <ChevronRight className="size-3" />
+                      )}
+                    </span>
+                    <Flag className="size-3 shrink-0" />
+                    <span className="min-w-0 flex-1 truncate font-medium">Milestones</span>
+                    <span className="text-[11px] text-faint-foreground tabular-nums">
+                      {milestones.length}
+                    </span>
+                  </button>
+                  {msGroupOpen &&
+                    milestones.map((m) => renderMilestone(n.id, m, depth + 2))}
+                </div>
+              ) : (
+                milestones.map((m) => renderMilestone(n.id, m, depth + 1))
+              ))}
+          </div>
+        )}
       </div>
     );
   };
@@ -201,7 +387,7 @@ function ProjectTree({
   return (
     <>
       {projects
-        .filter((n) => !related(graph, n, "parent_project").length)
+        .filter((n) => !related(graph, n, "parent_project").some((p) => p.node_type === "project"))
         .map((n) => render(n, [], 0))}
     </>
   );
@@ -471,7 +657,19 @@ function Shell({
   const projectNode = route.project ? graph?.byId.get(route.project) : undefined;
   const milestoneNode = route.milestone ? graph?.byId.get(route.milestone) : undefined;
   const surfaces = graph?.nodes.filter((n) => n.node_type === "_surface") ?? [];
-  const milestones = graph?.nodes.filter((n) => n.node_type === "milestone") ?? [];
+  const orphanMilestones = useMemo(
+    () =>
+      graph
+        ? graph.nodes
+            .filter(
+              (n) =>
+                n.node_type === "milestone" &&
+                !related(graph, n, "in_project").some((p) => p.node_type === "project"),
+            )
+            .sort(byName)
+        : [],
+    [graph],
+  );
   const title = viewTitle(view, surface);
   const detailNode = route.node ? graph?.byId.get(route.node) : undefined;
   const searchable = view?.name === "decisions" || view?.name === "work";
@@ -674,20 +872,28 @@ function Shell({
         <NavItem
           icon={<Layers />}
           label="All projects"
-          active={!route.project}
-          onClick={() => setScope({ milestone: route.milestone })}
+          active={!route.project && !route.milestone}
+          onClick={() => setScope({})}
         />
         {graph && (
           <ProjectTree
             graph={graph}
-            selected={route.project}
-            choose={(id) => setScope({ project: id, milestone: route.milestone })}
+            selectedProject={route.project}
+            selectedMilestone={route.milestone}
+            chooseProject={(id) => setScope({ project: id })}
+            chooseMilestone={(projectId, milestoneId) =>
+              setScope({
+                project: projectId,
+                milestone: route.milestone === milestoneId ? "" : milestoneId,
+              })
+            }
+            inspectNode={(n) => inspect(n)}
           />
         )}
-        {milestones.length > 0 && (
+        {orphanMilestones.length > 0 && (
           <>
             <GroupLabel>Milestones</GroupLabel>
-            {milestones.map((n) => (
+            {orphanMilestones.map((n) => (
               <NavItem
                 key={n.id}
                 icon={<Flag />}
@@ -904,18 +1110,29 @@ function Shell({
                     <NavItem
                       icon={<Layers />}
                       label="All projects"
-                      active={!route.project}
+                      active={!route.project && !route.milestone}
                       className="h-11 text-[15px]"
-                      onClick={() => setScope({ milestone: route.milestone })}
+                      onClick={() => setScope({})}
                     />
                     <ProjectTree
                       graph={work.graph}
                       touch
-                      selected={route.project}
-                      choose={(id) => setScope({ project: id, milestone: route.milestone })}
+                      selectedProject={route.project}
+                      selectedMilestone={route.milestone}
+                      chooseProject={(id) => setScope({ project: id })}
+                      chooseMilestone={(projectId, milestoneId) =>
+                        setScope({
+                          project: projectId,
+                          milestone: route.milestone === milestoneId ? "" : milestoneId,
+                        })
+                      }
+                      inspectNode={(n) => {
+                        setSheet("");
+                        inspect(n);
+                      }}
                     />
-                    {milestones.length > 0 && <GroupLabel>Milestones</GroupLabel>}
-                    {milestones.map((n) => (
+                    {orphanMilestones.length > 0 && <GroupLabel>Milestones</GroupLabel>}
+                    {orphanMilestones.map((n) => (
                       <NavItem
                         key={n.id}
                         icon={<Flag />}

@@ -215,6 +215,11 @@
 @layer base {
   * {
     border-color: var(--border);
+    scrollbar-width: none;
+    -ms-overflow-style: none;
+  }
+  *::-webkit-scrollbar {
+    display: none;
   }
   html,
   body,
@@ -270,9 +275,12 @@
 /* Rendered markdown for descriptions, prompts and comments. */
 @layer components {
   .markdown {
+    min-width: 0;
+    max-width: 100%;
     color: var(--subtle-foreground);
     line-height: 1.6;
     overflow-wrap: anywhere;
+    word-break: break-word;
   }
   .markdown > * + * {
     margin-top: 0.6em;
@@ -329,12 +337,18 @@
     border-radius: 4px;
     padding: 0.05em 0.3em;
     color: var(--foreground);
+    overflow-wrap: anywhere;
+    word-break: break-word;
   }
   .markdown :where(pre) {
+    max-width: 100%;
     background: var(--input);
     border: 1px solid var(--border);
     border-radius: 6px;
     padding: 0.75em 0.9em;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    word-break: break-word;
     overflow-x: auto;
     font-size: 0.85em;
     line-height: 1.5;
@@ -343,6 +357,7 @@
     background: none;
     border: 0;
     padding: 0;
+    white-space: inherit;
   }
   .markdown :where(blockquote) {
     border-left: 2px solid var(--border-strong);
@@ -355,6 +370,7 @@
   }
   .markdown :where(table) {
     display: block;
+    max-width: 100%;
     overflow-x: auto;
     border-collapse: collapse;
     font-size: 0.92em;

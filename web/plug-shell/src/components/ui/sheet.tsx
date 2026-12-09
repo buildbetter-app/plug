@@ -18,7 +18,7 @@ const sheetVariants = cva(
           "inset-x-0 bottom-0 max-h-[92dvh] rounded-t-xl border-t border-border pb-[env(safe-area-inset-bottom)] data-[state=open]:animate-sheet-up data-[state=closed]:animate-sheet-down",
         // Desktop: slide-over drawer from the right edge.
         right:
-          "inset-y-0 right-0 h-dvh w-full max-w-[min(640px,100vw)] border-l border-border pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)] data-[state=open]:animate-sheet-left data-[state=closed]:animate-sheet-right",
+          "inset-y-0 right-0 h-dvh w-full max-w-[min(720px,100vw)] overflow-hidden border-l border-border pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)] data-[state=open]:animate-sheet-left data-[state=closed]:animate-sheet-right",
       },
     },
     defaultVariants: { side: "right" },
@@ -68,7 +68,10 @@ export function SheetHeader({ className, ...props }: HTMLAttributes<HTMLDivEleme
 export function SheetBody({ className, ...props }: HTMLAttributes<HTMLDivElement>) {
   return (
     <div
-      className={cn("min-h-0 flex-1 overflow-y-auto overscroll-contain px-4 pb-4", className)}
+      className={cn(
+        "min-h-0 min-w-0 flex-1 overflow-x-hidden overflow-y-auto overscroll-contain px-4 pb-4",
+        className,
+      )}
       {...props}
     />
   );

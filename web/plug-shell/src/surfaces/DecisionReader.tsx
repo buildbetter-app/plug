@@ -741,9 +741,9 @@ export default function DecisionReader({
   return (
     <article
       aria-label={item.subject}
-      className={cn("flex min-h-full flex-col", focus ? "" : "mx-auto w-full max-w-[780px]")}
+      className={cn("flex min-h-full min-w-0 flex-col", focus ? "" : "mx-auto w-full max-w-[780px]")}
     >
-      <div className={cn("grid gap-6", focus ? "px-4 pt-4 pb-6" : "px-8 pt-7 pb-8")}>
+      <div className={cn("grid min-w-0 grid-cols-1 gap-6", focus ? "px-4 pt-4 pb-6" : "px-8 pt-7 pb-8")}>
         {closedBanner}
         {changed && (
           <Callout tone="attention" icon={<RefreshCw />} role="alert">
@@ -756,7 +756,7 @@ export default function DecisionReader({
           </Callout>
         )}
 
-        <header className="grid gap-3">
+        <header className="grid min-w-0 grid-cols-1 gap-3">
           <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1.5 text-xs text-muted-foreground">
             {item.project && (
               <Badge tone="project">{nameOf(item.project)}</Badge>

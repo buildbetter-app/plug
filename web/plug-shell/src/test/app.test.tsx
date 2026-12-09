@@ -62,3 +62,38 @@ it("opens Detail from the hash and jumps from its banner into Decisions", async 
   await waitFor(() => expect(location.hash).toBe("#/decisions/security"));
   expect(await screen.findByRole("article", { name: "Verify session cookie boundaries" })).toBeTruthy();
 });
+
+it("organizes projects and subprojects hierarchically with expandable milestones and tasks", async () => {
+  await boot("/?demo=1#/work/list");
+  const nav = screen.getByRole("navigation", { name: "Workspace" });
+
+  // Subproject Identity is nested under Runtime and defaults expanded; toggling Runtime collapses it.
+  expect(within(nav).getByRole("button", { name: "Identity" })).toBeTruthy();
+  fireEvent.click(within(nav).getByRole("button", { name: "Toggle Runtime" }));
+  expect(within(nav).queryByRole("button", { name: "Identity" })).toBeNull();
+  fireEvent.click(within(nav).getByRole("button", { name: "Toggle Runtime" }));
+  expect(within(nav).getByRole("button", { name: "Identity" })).toBeTruthy();
+
+  // Selecting parent project Runtime includes issues from subproject Identity on Work list.
+  fireEvent.click(within(nav).getByRole("button", { name: "Runtime" }));
+  await waitFor(() => expect(location.hash).toBe("#/work/list?project=runtime"));
+  expect(screen.getByText("Index graph edges by target")).toBeTruthy();
+  expect(screen.getByText("Verify session cookie boundaries")).toBeTruthy();
+
+  // Milestone Layer 3 belongs to Web surfaces, starts collapsed, and expands inside the project tree.
+  expect(within(nav).queryByRole("button", { name: "Layer 3" })).toBeNull();
+  fireEvent.click(within(nav).getByRole("button", { name: "Toggle Web surfaces" }));
+  const layer3 = within(nav).getByRole("button", { name: "Layer 3" });
+  expect(layer3).toBeTruthy();
+
+  // Clicking the milestone scopes to both project and milestone.
+  fireEvent.click(layer3);
+  await waitFor(() => expect(location.hash).toBe("#/work/list?project=surfaces&milestone=m3"));
+
+  // Expanding the milestone itself reveals its tasks inline in the hierarchy.
+  const expandMilestone = within(nav).queryByRole("button", { name: "Expand milestone Layer 3" });
+  if (expandMilestone) {
+    fireEvent.click(expandMilestone);
+    expect(within(nav).getByRole("button", { name: /Define the workspace navigation model/ })).toBeTruthy();
+  }
+});

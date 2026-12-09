@@ -12,7 +12,7 @@ import {
   X,
 } from "lucide-react";
 import type { GraphNode, Spec } from "../api/types";
-import { pendingByTarget } from "../decisions";
+import { pendingByTarget, projectFamily } from "../decisions";
 import { cn } from "../lib/utils";
 import {
   field,
@@ -236,12 +236,16 @@ export default function IssueViews({
     ["in_project", "in_milestone", "owned_by"].includes(k)
       ? (related(graph, n, k)[0]?.id ?? "")
       : field(n, k);
+  const family = useMemo(
+    () => (project ? projectFamily(graph, project) : null),
+    [graph, project],
+  );
   const terminalHidden = !showDone && !filters.state;
   const list = useMemo(() => {
     const q = query.toLowerCase();
     const out = all.filter(
       (n) =>
-        (!project || value(n, "in_project") === project) &&
+        (!family || family.has(value(n, "in_project"))) &&
         (!milestone || value(n, "in_milestone") === milestone) &&
         (!needsYou || pending.has(n.id)) &&
         (!terminalHidden || !isTerminal(graph, n)) &&
