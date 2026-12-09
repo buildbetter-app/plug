@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use plug_model::{ApiError, ErrorCode, NodeId, SpaceId};
+use plug_model::{ApiError, Edge, ErrorCode, Node, NodeId, SpaceId};
 use plug_plugin_api::{
     ActorContext, AuthenticationOutcome, AuthenticationPlugin, AuthenticationRequest,
     AuthorizationAction, AuthorizationDecision, AuthorizationPlugin, AuthorizationRequest,
@@ -174,4 +174,102 @@ pub async fn run_authorization_chain(
             "default-deny: no AuthorizationPlugin permitted this operation",
         ))
     }
+}
+
+pub async fn filter_authorized_read_nodes(
+    plugins: &[Arc<dyn AuthorizationPlugin>],
+    space_id: &SpaceId,
+    actor: &ActorContext,
+    nodes: &[Node],
+    reader: &dyn StorageReader,
+    now_ms: i64,
+) -> Result<Vec<bool>, ApiError> {
+    if nodes.is_empty() {
+        return Ok(Vec::new());
+    }
+    if enforce_actor_caveats(actor, space_id, now_ms).is_err() {
+        return Ok(vec![false; nodes.len()]);
+    }
+    if let Some(allowed_actions) = &actor.caveats.allowed_actions
+        && !allowed_actions
+            .iter()
+            .any(|a| a.as_str() == AuthorizationAction::ReadNode.action_name())
+    {
+        return Ok(vec![false; nodes.len()]);
+    }
+    let mut allowed = vec![false; nodes.len()];
+    let mut denied = vec![false; nodes.len()];
+    if let Some(allowed_targets) = &actor.caveats.allowed_targets {
+        for (i, n) in nodes.iter().enumerate() {
+            if !allowed_targets.contains(&n.id) {
+                denied[i] = true;
+            }
+        }
+    }
+    for plugin in plugins {
+        let decisions = plugin
+            .authorize_read_nodes_batch(space_id, actor, nodes, reader)
+            .await?;
+        for (i, dec) in decisions.into_iter().enumerate() {
+            match dec {
+                AuthorizationDecision::Deny { .. } => denied[i] = true,
+                AuthorizationDecision::Allow => allowed[i] = true,
+                AuthorizationDecision::Abstain => {}
+            }
+        }
+    }
+    Ok(allowed
+        .into_iter()
+        .zip(denied)
+        .map(|(a, d)| a && !d)
+        .collect())
+}
+
+pub async fn filter_authorized_read_edges(
+    plugins: &[Arc<dyn AuthorizationPlugin>],
+    space_id: &SpaceId,
+    actor: &ActorContext,
+    edges: &[Edge],
+    reader: &dyn StorageReader,
+    now_ms: i64,
+) -> Result<Vec<bool>, ApiError> {
+    if edges.is_empty() {
+        return Ok(Vec::new());
+    }
+    if enforce_actor_caveats(actor, space_id, now_ms).is_err() {
+        return Ok(vec![false; edges.len()]);
+    }
+    if let Some(allowed_actions) = &actor.caveats.allowed_actions
+        && !allowed_actions
+            .iter()
+            .any(|a| a.as_str() == AuthorizationAction::ReadEdge.action_name())
+    {
+        return Ok(vec![false; edges.len()]);
+    }
+    let mut allowed = vec![false; edges.len()];
+    let mut denied = vec![false; edges.len()];
+    if let Some(allowed_targets) = &actor.caveats.allowed_targets {
+        for (i, e) in edges.iter().enumerate() {
+            if !allowed_targets.contains(&e.from) {
+                denied[i] = true;
+            }
+        }
+    }
+    for plugin in plugins {
+        let decisions = plugin
+            .authorize_read_edges_batch(space_id, actor, edges, reader)
+            .await?;
+        for (i, dec) in decisions.into_iter().enumerate() {
+            match dec {
+                AuthorizationDecision::Deny { .. } => denied[i] = true,
+                AuthorizationDecision::Allow => allowed[i] = true,
+                AuthorizationDecision::Abstain => {}
+            }
+        }
+    }
+    Ok(allowed
+        .into_iter()
+        .zip(denied)
+        .map(|(a, d)| a && !d)
+        .collect())
 }

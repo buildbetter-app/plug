@@ -24,6 +24,8 @@ import { useWork } from "../workspace";
 
 export function ApprovalInbox() {
   const { graph, client, run, stepUp } = useWork();
+  const [limit, setLimit] = useState(25);
+  const [busyId, setBusyId] = useState<string | null>(null);
   const obligations = graph.nodes.filter(
     (n) => n.node_type === "_obligation" && n.fields.status === "pending",
   );
@@ -31,7 +33,7 @@ export function ApprovalInbox() {
     Record<string, Fields> | undefined;
   return (
     <div className="reviewList">
-      {obligations.map((n) => {
+      {obligations.slice(0, limit).map((n) => {
         const policy = field(n, "policy_key"),
           target = graph.byId.get(field(n, "target_node_id")),
           votes = (graph.incoming.get(n.id) ?? []).filter(
@@ -48,13 +50,19 @@ export function ApprovalInbox() {
             expected_epoch: Number(n.fields.epoch),
             outcome,
           };
-          const perform = (assertion?: Assertion) =>
-            client.command(
-              "std.obligations",
-              "obligation.attest",
-              params,
-              assertion,
-            );
+          const perform = async (assertion?: Assertion) => {
+            setBusyId(n.id);
+            try {
+              await client.command(
+                "std.obligations",
+                "obligation.attest",
+                params,
+                assertion,
+              );
+            } finally {
+              setBusyId(null);
+            }
+          };
           if (presence)
             stepUp({
               title: (outcome === "approve" ? "Approve " : "Veto ") + policy,
@@ -63,6 +71,7 @@ export function ApprovalInbox() {
             });
           else void run(perform);
         };
+        const busy = busyId === n.id;
         return (
           <article className="reviewCard" key={n.id}>
             <div className="sectionHead">
@@ -108,18 +117,27 @@ export function ApprovalInbox() {
                   Passkey required
                 </small>
               )}
-              <button onClick={() => vote("veto")}>
+              <button disabled={busy} onClick={() => vote("veto")}>
                 <X size={14} />
                 Veto
               </button>
-              <button className="primary" onClick={() => vote("approve")}>
+              <button
+                className="primary"
+                disabled={busy}
+                onClick={() => vote("approve")}
+              >
                 <Check size={14} />
-                Approve
+                {busy ? "Saving…" : "Approve"}
               </button>
             </div>
           </article>
         );
       })}
+      {obligations.length > limit && (
+        <button className="bare" onClick={() => setLimit((n) => n + 30)}>
+          Show more ({obligations.length - limit} remaining)
+        </button>
+      )}
       {!obligations.length && <Empty>All approvals are up to date</Empty>}
     </div>
   );

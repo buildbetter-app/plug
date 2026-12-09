@@ -354,48 +354,116 @@ function ThreadInput({
 }
 function Threads({ node }: { node: GraphNode }) {
   const { graph, client, run } = useWork();
+  const [loaded, setLoaded] = useState<{
+    threads: GraphNode[];
+    commentsByThread: Map<string, GraphNode[]>;
+  } | null>(null);
+  const [reloadTick, setReloadTick] = useState(0);
+
+  useEffect(() => {
+    if (client.demo) {
+      setLoaded(null);
+      return;
+    }
+    let active = true;
+    async function fetchDiscussion() {
+      try {
+        const { edges: discEdges } = await client.rpc("edge.list", {
+          node_id: node.id,
+          direction: "in",
+          kind: "discusses",
+        });
+        const threadIds = [...new Set(discEdges.map((e) => e.from))];
+        if (!threadIds.length) {
+          if (active)
+            setLoaded({ threads: [], commentsByThread: new Map() });
+          return;
+        }
+        const [threads, { edges: commentEdges }] = await Promise.all([
+          Promise.all(
+            threadIds.map((node_id) => client.rpc("node.get", { node_id })),
+          ),
+          client.rpc("edge.list_batch", {
+            node_ids: threadIds,
+            direction: "in",
+            kind: "in_thread",
+          }),
+        ]);
+        const commentIds = [...new Set(commentEdges.map((e) => e.from))];
+        const comments = await Promise.all(
+          commentIds.map((node_id) => client.rpc("node.get", { node_id })),
+        );
+        const byId = new Map(comments.map((c) => [c.id, c]));
+        const commentsByThread = new Map<string, GraphNode[]>();
+        for (const e of commentEdges) {
+          if (e.to.kind !== "local") continue;
+          const c = byId.get(e.from);
+          if (!c) continue;
+          const list = commentsByThread.get(e.to.value) ?? [];
+          list.push(c);
+          commentsByThread.set(e.to.value, list);
+        }
+        if (active) setLoaded({ threads, commentsByThread });
+      } catch {
+        // Keep existing graph threads if lazy fetch fails.
+      }
+    }
+    void fetchDiscussion();
+    return () => {
+      active = false;
+    };
+  }, [client, node.id, reloadTick, graph]);
+
+  const threads = loaded ? loaded.threads : related(graph, node, "discusses", "in");
+  const commentsFor = (t: GraphNode) =>
+    (loaded
+      ? (loaded.commentsByThread.get(t.id) ?? [])
+      : related(graph, t, "in_thread", "in")
+    ).sort((a, b) => (a.created_at_ms ?? 0) - (b.created_at_ms ?? 0));
+
   return (
     <section>
       <h3>
         <MessageSquare />
         Discussion
       </h3>
-      {related(graph, node, "discusses", "in").map((t) => (
+      {threads.map((t) => (
         <div className="thread" key={t.id}>
           <div className="sectionHead">
             <strong>{field(t, "title") || "Thread"}</strong>
             <small>{field(t, "status")}</small>
           </div>
-          {related(graph, t, "in_thread", "in")
-            .sort((a, b) => (a.created_at_ms ?? 0) - (b.created_at_ms ?? 0))
-            .map((c) => (
-              <div className="comment" key={c.id}>
-                <small>{c.created_by}</small>
-                <p>{field(c, "body")}</p>
-              </div>
-            ))}
+          {commentsFor(t).map((c) => (
+            <div className="comment" key={c.id}>
+              <small>{c.created_by}</small>
+              <p>{field(c, "body")}</p>
+            </div>
+          ))}
           {field(t, "status") === "open" && (
             <>
               <ThreadInput
                 label="Reply"
-                submit={(body) =>
-                  run(() =>
+                submit={async (body) => {
+                  const ok = await run(() =>
                     client.command("std.threads", "thread.reply", {
                       thread_id: t.id,
                       body,
                     }),
-                  )
-                }
+                  );
+                  if (ok) setReloadTick((v) => v + 1);
+                  return ok;
+                }}
               />
               <button
                 className="bare"
-                onClick={() =>
-                  void run(() =>
+                onClick={async () => {
+                  const ok = await run(() =>
                     client.command("std.threads", "thread.resolve", {
                       thread_id: t.id,
                     }),
-                  )
-                }
+                  );
+                  if (ok) setReloadTick((v) => v + 1);
+                }}
               >
                 Resolve thread
               </button>
@@ -405,14 +473,16 @@ function Threads({ node }: { node: GraphNode }) {
       ))}
       <ThreadInput
         label="Start thread"
-        submit={(initial_body) =>
-          run(() =>
+        submit={async (initial_body) => {
+          const ok = await run(() =>
             client.command("std.threads", "thread.open", {
               target_id: node.id,
               initial_body,
             }),
-          )
-        }
+          );
+          if (ok) setReloadTick((v) => v + 1);
+          return ok;
+        }}
       />
     </section>
   );

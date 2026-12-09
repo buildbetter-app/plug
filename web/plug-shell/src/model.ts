@@ -1,5 +1,6 @@
 import type {
   ChangeSet,
+  CommittedEntry,
   Edge,
   Fields,
   GraphNode,
@@ -149,6 +150,64 @@ export const apply = (client: PlugClient, ops: Op[], node?: GraphNode) => {
     idempotency_key: randomId(),
   });
 };
+const LAZY_NODE_TYPES = new Set(["comment", "thread"]);
+
+const edgeKey = (e: Edge) => `${e.from}\0${e.kind}\0${e.to.kind}\0${e.to.value}`;
+
+export function applyCommits(
+  graph: Graph,
+  entries: CommittedEntry[],
+  leases: Lease[],
+): Graph {
+  const byId = new Map(graph.byId);
+  const byEdge = new Map(graph.edges.map((e) => [edgeKey(e), e]));
+  for (const entry of entries) {
+    for (const diff of entry.node_diffs) {
+      if (diff.after == null) {
+        byId.delete(diff.node_id);
+      } else if (!LAZY_NODE_TYPES.has(diff.after.node_type)) {
+        byId.set(diff.node_id, diff.after);
+      }
+    }
+    for (const diff of entry.edge_diffs) {
+      if (diff.before) byEdge.delete(edgeKey(diff.before));
+      if (diff.after && byId.has(diff.after.from)) {
+        byEdge.set(edgeKey(diff.after), diff.after);
+      }
+    }
+  }
+  return graphOf(
+    Array.from(byId.values()),
+    Array.from(byEdge.values()),
+    leases,
+    graph.ontology,
+  );
+}
+
+async function queryTypePages(
+  client: PlugClient,
+  active: () => boolean,
+  nodeType?: string,
+): Promise<GraphNode[]> {
+  const out: GraphNode[] = [];
+  let cursor: unknown;
+  const seen = new Set<string>();
+  do {
+    if (!active()) throw new Error("Space closed");
+    const page = await client.rpc("node.query", {
+      ...(nodeType ? { node_type: nodeType } : {}),
+      limit: 2000,
+      ...(cursor == null ? {} : { cursor }),
+    });
+    out.push(...page.nodes);
+    cursor = page.next_cursor;
+    if (cursor != null && seen.has(JSON.stringify(cursor)))
+      throw new Error("Server returned a repeated query cursor");
+    if (cursor != null) seen.add(JSON.stringify(cursor));
+  } while (cursor != null);
+  return out;
+}
+
 export async function loadGraph(
   client: PlugClient,
   active: () => boolean = () => true,
@@ -157,21 +216,17 @@ export async function loadGraph(
     client.rpc("space.ontology", {}),
     client.rpc("lease.list", {}),
   ]);
-  const nodes: GraphNode[] = [];
-  let cursor: unknown;
-  const seen = new Set<string>();
-  do {
-    if (!active()) throw new Error("Space closed");
-    const page = await client.rpc("node.query", {
-      limit: 1000,
-      ...(cursor == null ? {} : { cursor }),
-    });
-    nodes.push(...page.nodes);
-    cursor = page.next_cursor;
-    if (cursor != null && seen.has(JSON.stringify(cursor)))
-      throw new Error("Server returned a repeated query cursor");
-    if (cursor != null) seen.add(JSON.stringify(cursor));
-  } while (cursor != null);
+  const declaredTypes = Object.keys(ontology.node_types ?? {});
+  let nodes: GraphNode[];
+  if (!client.demo && declaredTypes.length > 0) {
+    const eagerTypes = declaredTypes.filter((t) => !LAZY_NODE_TYPES.has(t));
+    const batches = await Promise.all(
+      eagerTypes.map((ty) => queryTypePages(client, active, ty)),
+    );
+    nodes = batches.flat();
+  } else {
+    nodes = await queryTypePages(client, active);
+  }
   const edges: Edge[] = [];
   if (nodes.length > 0) {
     const batchSize = 1000;

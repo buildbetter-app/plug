@@ -142,7 +142,9 @@ export default function IssueViews({ spec }: { spec: Spec }) {
   const [filters, setFilters] = useState<Record<string, string>>({}),
     [sort, setSort] = useState("natural"),
     [selected, setSelected] = useState<string>(),
-    [over, setOver] = useState("");
+    [over, setOver] = useState(""),
+    [colLimits, setColLimits] = useState<Record<string, number>>({}),
+    [tableLimit, setTableLimit] = useState(50);
   const search = useRef<HTMLInputElement>(null),
     rows = useRef(new Map<string, HTMLButtonElement>()),
     { move } = useTransition(spec);
@@ -163,29 +165,43 @@ export default function IssueViews({ spec }: { spec: Spec }) {
     ["in_project", "in_milestone", "owned_by"].includes(k)
       ? (related(graph, n, k)[0]?.id ?? "")
       : field(n, k);
-  const list = all.filter(
-    (n) =>
-      (!project || value(n, "in_project") === project) &&
-      (!milestone || value(n, "in_milestone") === milestone) &&
-      Object.entries(filters).every(([k, v]) => !v || value(n, k) === v) &&
-      (!query ||
-        (
-          n.id +
-          " " +
-          indexedAliases(graph, n)
-            .map(([, v]) => v)
-            .join(" ") +
-          " " +
-          nameOf(n)
-        )
-          .toLowerCase()
-          .includes(query.toLowerCase())),
-  );
-  if (sort === "priority")
-    list.sort(
-      (a, b) => Number(a.fields.priority ?? 5) - Number(b.fields.priority ?? 5),
+  const list = useMemo(() => {
+    const q = query.toLowerCase();
+    const out = all.filter(
+      (n) =>
+        (!project || value(n, "in_project") === project) &&
+        (!milestone || value(n, "in_milestone") === milestone) &&
+        Object.entries(filters).every(([k, v]) => !v || value(n, k) === v) &&
+        (!q ||
+          (
+            n.id +
+            " " +
+            indexedAliases(graph, n)
+              .map(([, v]) => v)
+              .join(" ") +
+            " " +
+            nameOf(n)
+          )
+            .toLowerCase()
+            .includes(q)),
     );
-  if (sort === "title") list.sort((a, b) => nameOf(a).localeCompare(nameOf(b)));
+    if (sort === "priority")
+      out.sort(
+        (a, b) => Number(a.fields.priority ?? 5) - Number(b.fields.priority ?? 5),
+      );
+    if (sort === "title") out.sort((a, b) => nameOf(a).localeCompare(nameOf(b)));
+    return out;
+  }, [all, filters, graph, milestone, project, query, sort]);
+  const byState = useMemo(() => {
+    const grouped = new Map<string, GraphNode[]>();
+    for (const n of list) {
+      const s = field(n, "state") || "unassigned";
+      const bucket = grouped.get(s);
+      if (bucket) bucket.push(n);
+      else grouped.set(s, [n]);
+    }
+    return grouped;
+  }, [list]);
   const selectedIndex = list.findIndex((n) => n.id === selected);
   useEffect(() => {
     const handle = (e: KeyboardEvent) => {
@@ -323,57 +339,62 @@ export default function IssueViews({ spec }: { spec: Spec }) {
       )}
       {mode === "board" ? (
         <div className="board">
-          {columns.map((state) => (
-            <section
-              className={"column " + (over === state ? "dragOver" : "")}
-              key={state}
-              aria-label={humanize(state)}
-              onDragOver={(e) => {
-                if (e.dataTransfer.types.includes("text/plug-node")) {
-                  e.preventDefault();
-                  setOver(state);
-                }
-              }}
-              onDragLeave={() => setOver("")}
-              onDrop={(e) => {
-                e.preventDefault();
-                setOver("");
-                const n = graph.byId.get(
-                  e.dataTransfer.getData("text/plug-node"),
-                );
-                if (n && field(n, "state") !== state) void move(n, state);
-              }}
-            >
-              <div className="columnHead">
-                <StatusIcon state={state} />
-                <h2>{humanize(state)}</h2>
-                <span className="count">
-                  {
-                    list.filter(
-                      (n) => (field(n, "state") || "unassigned") === state,
-                    ).length
+          {columns.map((state) => {
+            const items = byState.get(state) ?? [];
+            const cap = colLimits[state] ?? 30;
+            const visible = items.slice(0, cap);
+            return (
+              <section
+                className={"column " + (over === state ? "dragOver" : "")}
+                key={state}
+                aria-label={humanize(state)}
+                onDragOver={(e) => {
+                  if (e.dataTransfer.types.includes("text/plug-node")) {
+                    e.preventDefault();
+                    setOver(state);
                   }
-                </span>
-                {state === "open" && (
-                  <button
-                    className="icon"
-                    aria-label="Quick create issue"
-                    onClick={() => create(spec.node_type)}
-                  >
-                    <Plus size={15} />
-                  </button>
-                )}
-              </div>
-              {list
-                .filter((n) => (field(n, "state") || "unassigned") === state)
-                .map((n) => (
+                }}
+                onDragLeave={() => setOver("")}
+                onDrop={(e) => {
+                  e.preventDefault();
+                  setOver("");
+                  const n = graph.byId.get(
+                    e.dataTransfer.getData("text/plug-node"),
+                  );
+                  if (n && field(n, "state") !== state) void move(n, state);
+                }}
+              >
+                <div className="columnHead">
+                  <StatusIcon state={state} />
+                  <h2>{humanize(state)}</h2>
+                  <span className="count">{items.length}</span>
+                  {state === "open" && (
+                    <button
+                      className="icon"
+                      aria-label="Quick create issue"
+                      onClick={() => create(spec.node_type)}
+                    >
+                      <Plus size={15} />
+                    </button>
+                  )}
+                </div>
+                {visible.map((n) => (
                   <IssueCard key={n.id} node={n} spec={spec} />
                 ))}
-              {!list.some(
-                (n) => (field(n, "state") || "unassigned") === state,
-              ) && <p className="columnEmpty">No issues</p>}
-            </section>
-          ))}
+                {items.length > cap && (
+                  <button
+                    className="bare"
+                    onClick={() =>
+                      setColLimits({ ...colLimits, [state]: cap + 40 })
+                    }
+                  >
+                    Show more ({items.length - cap} remaining)
+                  </button>
+                )}
+                {!items.length && <p className="columnEmpty">No issues</p>}
+              </section>
+            );
+          })}
         </div>
       ) : (
         <div className="tableScroll">
@@ -395,7 +416,7 @@ export default function IssueViews({ spec }: { spec: Spec }) {
               </tr>
             </thead>
             <tbody>
-              {list.map((n) => (
+              {list.slice(0, tableLimit).map((n) => (
                 <tr key={n.id} className={selected === n.id ? "selected" : ""}>
                   <td>
                     <button
@@ -436,6 +457,14 @@ export default function IssueViews({ spec }: { spec: Spec }) {
               ))}
             </tbody>
           </table>
+          {list.length > tableLimit && (
+            <button
+              className="bare"
+              onClick={() => setTableLimit((n) => n + 60)}
+            >
+              Show more ({list.length - tableLimit} remaining)
+            </button>
+          )}
           {!list.length && <Empty>No matching issues</Empty>}
         </div>
       )}

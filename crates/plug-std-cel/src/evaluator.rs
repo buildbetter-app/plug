@@ -37,6 +37,8 @@ pub(crate) struct Expression {
     pub program: Program,
     uses_reader: bool,
     pub(crate) uses_resource: bool,
+    pub(crate) uses_node: bool,
+    pub(crate) uses_edge: bool,
 }
 
 const RESOURCE_VARS: [&str; 8] = [
@@ -66,10 +68,14 @@ pub(crate) fn compile(source: &str) -> Result<Arc<Expression>, ApiError> {
     let uses_resource = RESOURCE_VARS
         .iter()
         .any(|name| references.has_variable(name));
+    let uses_node = references.has_variable("node");
+    let uses_edge = references.has_variable("edge");
     let expression = Arc::new(Expression {
         program,
         uses_reader,
         uses_resource,
+        uses_node,
+        uses_edge,
     });
     let mut cache = PROGRAMS.lock().expect("program cache lock");
     if cache.len() >= 128 {

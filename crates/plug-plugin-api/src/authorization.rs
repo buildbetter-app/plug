@@ -100,6 +100,52 @@ pub trait AuthorizationPlugin: Send + Sync {
         req: &AuthorizationRequest<'_>,
     ) -> Result<AuthorizationDecision, ApiError>;
 
+    /// Batch authorization for `ReadNode` queries on a single snapshot.
+    /// Defaults to calling `authorize` per node.
+    async fn authorize_read_nodes_batch(
+        &self,
+        space_id: &SpaceId,
+        actor: &ActorContext,
+        nodes: &[Node],
+        reader: &dyn StorageReader,
+    ) -> Result<Vec<AuthorizationDecision>, ApiError> {
+        let mut out = Vec::with_capacity(nodes.len());
+        for node in nodes {
+            let req = AuthorizationRequest {
+                space_id,
+                actor,
+                action: AuthorizationAction::ReadNode,
+                resource: AuthorizationResource::Node(node),
+                reader,
+            };
+            out.push(self.authorize(&req).await?);
+        }
+        Ok(out)
+    }
+
+    /// Batch authorization for `ReadEdge` listings on a single snapshot.
+    /// Defaults to calling `authorize` per edge.
+    async fn authorize_read_edges_batch(
+        &self,
+        space_id: &SpaceId,
+        actor: &ActorContext,
+        edges: &[Edge],
+        reader: &dyn StorageReader,
+    ) -> Result<Vec<AuthorizationDecision>, ApiError> {
+        let mut out = Vec::with_capacity(edges.len());
+        for edge in edges {
+            let req = AuthorizationRequest {
+                space_id,
+                actor,
+                action: AuthorizationAction::ReadEdge,
+                resource: AuthorizationResource::Edge(edge),
+                reader,
+            };
+            out.push(self.authorize(&req).await?);
+        }
+        Ok(out)
+    }
+
     fn query_filter_pushdown(&self, _actor: &ActorContext) -> Option<QueryPredicate> {
         None
     }

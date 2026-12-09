@@ -40,6 +40,7 @@ import Modal from "./components/Modal";
 import NewSurface from "./components/NewSurface";
 import { Principal } from "./components/UI";
 import {
+  applyCommits,
   field,
   loadGraph,
   nameOf,
@@ -173,7 +174,9 @@ function Shell({
       pending = false,
       stop: (() => void) | undefined,
       timer: ReturnType<typeof setTimeout> | undefined,
-      initialized = false;
+      initialized = false,
+      loadedGraph: Graph | null = null,
+      loadedRev = 0;
     async function sync() {
       if (!active) return;
       if (running) {
@@ -185,6 +188,7 @@ function Shell({
         if (!initialized) {
           const meta = await client.rpc("space.meta", {});
           if (!active) return;
+          loadedRev = meta.head_rev;
           setRevision(meta.head_rev);
           stop = client.events(
             meta.head_rev,
@@ -198,8 +202,42 @@ function Shell({
           );
           initialized = true;
         }
+        if (!client.demo && loadedGraph && loadedRev > 0) {
+          try {
+            const [{ entries }, { leases }] = await Promise.all([
+              client.rpc("history.list", { after_rev: loadedRev, limit: 100 }),
+              client.rpc("lease.list", {}),
+            ]);
+            if (!active) return;
+            const canPatch =
+              entries.length < 100 &&
+              entries.every(
+                (e) =>
+                  !e.redacted &&
+                  e.ontology_rev === loadedGraph!.ontology.version,
+              );
+            if (canPatch) {
+              if (entries.length > 0) {
+                loadedRev = entries[entries.length - 1].rev;
+                setRevision(loadedRev);
+              }
+              loadedGraph = applyCommits(loadedGraph, entries, leases);
+              setGraph(loadedGraph);
+              return;
+            }
+          } catch {
+            // Fall through to full snapshot load if incremental history fails.
+          }
+        }
+        const metaBefore = await client.rpc("space.meta", {});
+        if (!active) return;
         const snapshot = await loadGraph(client, () => active);
-        if (active) setGraph(snapshot);
+        if (active) {
+          loadedGraph = snapshot;
+          loadedRev = metaBefore.head_rev;
+          setRevision(metaBefore.head_rev);
+          setGraph(snapshot);
+        }
       } catch (e) {
         if (active) setError(e instanceof Error ? e.message : String(e));
       } finally {

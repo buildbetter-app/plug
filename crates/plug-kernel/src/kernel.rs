@@ -18,7 +18,10 @@ use plug_plugin_api::{
 };
 use tokio::sync::Mutex as AsyncMutex;
 
-use crate::auth::{run_authentication_chain, run_authorization_chain};
+use crate::auth::{
+    filter_authorized_read_edges, filter_authorized_read_nodes, run_authentication_chain,
+    run_authorization_chain,
+};
 use crate::compiler::CompiledOntology;
 use crate::limits::*;
 use crate::overlay::OverlayReader;
@@ -289,25 +292,20 @@ impl Kernel {
         let reader = self.storage.snapshot(space_id).await?;
         let edges = reader.list_edges_out(from, kind).await?;
         let now_ms = self.clock.now_ms();
-        let mut allowed = Vec::with_capacity(edges.len());
-        for edge in edges {
-            if run_authorization_chain(
-                &self.authorization_plugins,
-                space_id,
-                actor,
-                AuthorizationAction::ReadEdge,
-                AuthorizationResource::Edge(&edge),
-                reader.as_ref(),
-                now_ms,
-                false,
-            )
-            .await
-            .is_ok()
-            {
-                allowed.push(edge);
-            }
-        }
-        Ok(allowed)
+        let mask = filter_authorized_read_edges(
+            &self.authorization_plugins,
+            space_id,
+            actor,
+            &edges,
+            reader.as_ref(),
+            now_ms,
+        )
+        .await?;
+        Ok(edges
+            .into_iter()
+            .zip(mask)
+            .filter_map(|(edge, ok)| ok.then_some(edge))
+            .collect())
     }
 
     pub async fn list_edges_in(
@@ -320,25 +318,20 @@ impl Kernel {
         let reader = self.storage.snapshot(space_id).await?;
         let edges = reader.list_edges_in(to, kind).await?;
         let now_ms = self.clock.now_ms();
-        let mut allowed = Vec::with_capacity(edges.len());
-        for edge in edges {
-            if run_authorization_chain(
-                &self.authorization_plugins,
-                space_id,
-                actor,
-                AuthorizationAction::ReadEdge,
-                AuthorizationResource::Edge(&edge),
-                reader.as_ref(),
-                now_ms,
-                false,
-            )
-            .await
-            .is_ok()
-            {
-                allowed.push(edge);
-            }
-        }
-        Ok(allowed)
+        let mask = filter_authorized_read_edges(
+            &self.authorization_plugins,
+            space_id,
+            actor,
+            &edges,
+            reader.as_ref(),
+            now_ms,
+        )
+        .await?;
+        Ok(edges
+            .into_iter()
+            .zip(mask)
+            .filter_map(|(edge, ok)| ok.then_some(edge))
+            .collect())
     }
 
     pub async fn list_edges_out_batch(
@@ -360,25 +353,20 @@ impl Kernel {
         let reader = self.storage.snapshot(space_id).await?;
         let edges = reader.list_edges_out_batch(&deduped, kind).await?;
         let now_ms = self.clock.now_ms();
-        let mut allowed = Vec::with_capacity(edges.len());
-        for edge in edges {
-            if run_authorization_chain(
-                &self.authorization_plugins,
-                space_id,
-                actor,
-                AuthorizationAction::ReadEdge,
-                AuthorizationResource::Edge(&edge),
-                reader.as_ref(),
-                now_ms,
-                false,
-            )
-            .await
-            .is_ok()
-            {
-                allowed.push(edge);
-            }
-        }
-        Ok(allowed)
+        let mask = filter_authorized_read_edges(
+            &self.authorization_plugins,
+            space_id,
+            actor,
+            &edges,
+            reader.as_ref(),
+            now_ms,
+        )
+        .await?;
+        Ok(edges
+            .into_iter()
+            .zip(mask)
+            .filter_map(|(edge, ok)| ok.then_some(edge))
+            .collect())
     }
 
     pub async fn list_edges_in_batch(
@@ -400,25 +388,20 @@ impl Kernel {
         let reader = self.storage.snapshot(space_id).await?;
         let edges = reader.list_edges_in_batch(&deduped, kind).await?;
         let now_ms = self.clock.now_ms();
-        let mut allowed = Vec::with_capacity(edges.len());
-        for edge in edges {
-            if run_authorization_chain(
-                &self.authorization_plugins,
-                space_id,
-                actor,
-                AuthorizationAction::ReadEdge,
-                AuthorizationResource::Edge(&edge),
-                reader.as_ref(),
-                now_ms,
-                false,
-            )
-            .await
-            .is_ok()
-            {
-                allowed.push(edge);
-            }
-        }
-        Ok(allowed)
+        let mask = filter_authorized_read_edges(
+            &self.authorization_plugins,
+            space_id,
+            actor,
+            &edges,
+            reader.as_ref(),
+            now_ms,
+        )
+        .await?;
+        Ok(edges
+            .into_iter()
+            .zip(mask)
+            .filter_map(|(edge, ok)| ok.then_some(edge))
+            .collect())
     }
 
     /// Bounded, authorization-filtered query with index support and `MAX_QUERY_SCAN_ROWS` yield.
@@ -524,21 +507,19 @@ impl Kernel {
                 .scan_nodes(req.node_type.as_ref(), after_id, MAX_QUERY_SCAN_ROWS + 1)
                 .await?;
             let has_more_in_db = rows.len() > MAX_QUERY_SCAN_ROWS;
-            for node in rows.into_iter().take(MAX_QUERY_SCAN_ROWS) {
+            let bounded: Vec<Node> = rows.into_iter().take(MAX_QUERY_SCAN_ROWS).collect();
+            let auth_mask = filter_authorized_read_nodes(
+                &self.authorization_plugins,
+                space_id,
+                actor,
+                &bounded,
+                reader.as_ref(),
+                now_ms,
+            )
+            .await?;
+            for (node, ok) in bounded.into_iter().zip(auth_mask) {
                 scanned += 1;
                 let id = node.id;
-                let ok = run_authorization_chain(
-                    &self.authorization_plugins,
-                    space_id,
-                    actor,
-                    AuthorizationAction::ReadNode,
-                    AuthorizationResource::Node(&node),
-                    reader.as_ref(),
-                    now_ms,
-                    false,
-                )
-                .await
-                .is_ok();
                 if ok {
                     count += 1;
                     if !req.count_only {

@@ -170,6 +170,7 @@ export interface CommittedEntry {
   actor_id: string;
   ontology_rev: number;
   timestamp_ms: number;
+  redacted?: boolean;
   node_diffs: {
     node_id: string;
     before: GraphNode | null;

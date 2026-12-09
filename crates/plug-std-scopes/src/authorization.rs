@@ -78,7 +78,7 @@ impl ScopesOverlayAuthorizationPlugin {
         let meta = req.reader.space_meta().await?;
         let doc = req
             .reader
-            .get_ontology(meta.ontology_rev)
+            .get_ontology_arc(meta.ontology_rev)
             .await?
             .ok_or_else(|| violation("missing scope ontology"))?;
         let policy = self.scopes.policy(&doc)?;
@@ -168,5 +168,119 @@ impl AuthorizationPlugin for ScopesOverlayAuthorizationPlugin {
                 reason: "scope overlay evaluation failed".into(),
                 policy_id: None,
             }))
+    }
+
+    async fn authorize_read_nodes_batch(
+        &self,
+        space_id: &SpaceId,
+        actor: &ActorContext,
+        nodes: &[Node],
+        reader: &dyn StorageReader,
+    ) -> Result<Vec<AuthorizationDecision>, ApiError> {
+        if nodes.is_empty() {
+            return Ok(Vec::new());
+        }
+        let meta = reader.space_meta().await?;
+        let Some(doc) = reader.get_ontology_arc(meta.ontology_rev).await? else {
+            return Ok(vec![
+                AuthorizationDecision::Deny {
+                    reason: "scope overlay evaluation failed".into(),
+                    policy_id: None,
+                };
+                nodes.len()
+            ]);
+        };
+        let policy = match self.scopes.policy(&doc) {
+            Ok(p) => p,
+            Err(_) => {
+                return Ok(vec![
+                    AuthorizationDecision::Deny {
+                        reason: "scope overlay evaluation failed".into(),
+                        policy_id: None,
+                    };
+                    nodes.len()
+                ]);
+            }
+        };
+        if policy.overlays.values().all(|o| o.forbid_rules.is_empty()) {
+            return Ok(vec![AuthorizationDecision::Abstain; nodes.len()]);
+        }
+        let view = ScopeView {
+            policy: &policy,
+            reader,
+            doc: &doc,
+            actor,
+            space: space_id,
+            now: self.clock.now_ms(),
+            eval: self.scopes.evaluator.as_deref(),
+        };
+        let mut out = Vec::with_capacity(nodes.len());
+        for node in nodes {
+            let req = AuthorizationRequest {
+                space_id,
+                actor,
+                action: AuthorizationAction::ReadNode,
+                resource: AuthorizationResource::Node(node),
+                reader,
+            };
+            out.push(
+                self.for_node(&view, &req, node)
+                    .await
+                    .unwrap_or_else(|_| AuthorizationDecision::Deny {
+                        reason: "scope overlay evaluation failed".into(),
+                        policy_id: None,
+                    }),
+            );
+        }
+        Ok(out)
+    }
+
+    async fn authorize_read_edges_batch(
+        &self,
+        space_id: &SpaceId,
+        actor: &ActorContext,
+        edges: &[Edge],
+        reader: &dyn StorageReader,
+    ) -> Result<Vec<AuthorizationDecision>, ApiError> {
+        if edges.is_empty() {
+            return Ok(Vec::new());
+        }
+        let meta = reader.space_meta().await?;
+        let Some(doc) = reader.get_ontology_arc(meta.ontology_rev).await? else {
+            return Ok(vec![
+                AuthorizationDecision::Deny {
+                    reason: "scope overlay evaluation failed".into(),
+                    policy_id: None,
+                };
+                edges.len()
+            ]);
+        };
+        let policy = match self.scopes.policy(&doc) {
+            Ok(p) => p,
+            Err(_) => {
+                return Ok(vec![
+                    AuthorizationDecision::Deny {
+                        reason: "scope overlay evaluation failed".into(),
+                        policy_id: None,
+                    };
+                    edges.len()
+                ]);
+            }
+        };
+        if policy.overlays.values().all(|o| o.forbid_rules.is_empty()) {
+            return Ok(vec![AuthorizationDecision::Abstain; edges.len()]);
+        }
+        let mut out = Vec::with_capacity(edges.len());
+        for edge in edges {
+            let req = AuthorizationRequest {
+                space_id,
+                actor,
+                action: AuthorizationAction::ReadEdge,
+                resource: AuthorizationResource::Edge(edge),
+                reader,
+            };
+            out.push(self.authorize(&req).await?);
+        }
+        Ok(out)
     }
 }

@@ -2,10 +2,10 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use plug_model::{ApiError, ErrorCode, OntologyDocument};
+use plug_model::{ApiError, Edge, ErrorCode, Node, OntologyDocument, SpaceId};
 use plug_plugin_api::{
-    AuthorizationAction, AuthorizationDecision, AuthorizationPlugin, AuthorizationRequest,
-    AuthorizationResource, Clock, ExprEvaluator, SystemClock,
+    ActorContext, AuthorizationAction, AuthorizationDecision, AuthorizationPlugin,
+    AuthorizationRequest, AuthorizationResource, Clock, ExprEvaluator, StorageReader, SystemClock,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -202,5 +202,297 @@ impl AuthorizationPlugin for CelAuthorizationPlugin {
             }
         }
         Ok(decision)
+    }
+
+    async fn authorize_read_nodes_batch(
+        &self,
+        space_id: &SpaceId,
+        actor: &ActorContext,
+        nodes: &[Node],
+        reader: &dyn StorageReader,
+    ) -> Result<Vec<AuthorizationDecision>, ApiError> {
+        if nodes.is_empty() {
+            return Ok(Vec::new());
+        }
+        let meta = reader.space_meta().await?;
+        let ontology = reader
+            .get_ontology_arc(meta.ontology_rev)
+            .await?
+            .ok_or_else(|| {
+                ApiError::new(
+                    ErrorCode::AuthorizationUnavailable,
+                    "active ontology missing from snapshot",
+                )
+            })?;
+        let active = policies(&ontology)?;
+        let rules = active.as_deref().unwrap_or(&self.fallback);
+        if rules.is_empty() {
+            return Ok(vec![AuthorizationDecision::Abstain; nodes.len()]);
+        }
+
+        let base_bindings: BTreeMap<String, cel::Value> = BTreeMap::from([
+            ("action".into(), AuthorizationAction::ReadNode.action_name().into()),
+            ("actor".into(), from_json(&json!(actor))),
+            ("now_ms".into(), self.clock.now_ms().into()),
+            ("space_id".into(), space_id.as_str().into()),
+            ("changed_fields".into(), from_json(&json!([]))),
+            ("old_node".into(), cel::Value::Null),
+            ("new_node".into(), cel::Value::Null),
+            ("before".into(), cel::Value::Null),
+            ("after".into(), cel::Value::Null),
+            ("edge".into(), cel::Value::Null),
+            ("command".into(), cel::Value::Null),
+            ("node".into(), cel::Value::Null),
+        ]);
+
+        let mut invariant_allow = false;
+        let mut per_item_rules = Vec::new();
+        let mut has_item_forbid = false;
+
+        for rule in rules {
+            match compile(&rule.when) {
+                Ok(compiled) if !compiled.uses_node => {
+                    if rule.effect == PolicyEffect::Permit && invariant_allow {
+                        continue;
+                    }
+                    let matches = CelEvaluator
+                        .eval_compiled_bool(&rule.when, compiled, base_bindings.clone(), reader)
+                        .await;
+                    match (rule.effect, matches) {
+                        (PolicyEffect::Forbid, Ok(true) | Err(_)) => {
+                            return Ok(vec![
+                                AuthorizationDecision::Deny {
+                                    reason: format!("access denied by policy '{}'", rule.id),
+                                    policy_id: Some(rule.id.as_str().into()),
+                                };
+                                nodes.len()
+                            ]);
+                        }
+                        (PolicyEffect::Permit, Ok(true)) => invariant_allow = true,
+                        _ => {}
+                    }
+                }
+                Ok(compiled) => {
+                    if rule.effect == PolicyEffect::Forbid {
+                        has_item_forbid = true;
+                    }
+                    per_item_rules.push((rule, Ok(compiled)));
+                }
+                Err(err) => {
+                    if rule.effect == PolicyEffect::Forbid {
+                        return Ok(vec![
+                            AuthorizationDecision::Deny {
+                                reason: format!("access denied by policy '{}'", rule.id),
+                                policy_id: Some(rule.id.as_str().into()),
+                            };
+                            nodes.len()
+                        ]);
+                    }
+                    per_item_rules.push((rule, Err(err)));
+                }
+            }
+        }
+
+        if invariant_allow && !has_item_forbid {
+            return Ok(vec![AuthorizationDecision::Allow; nodes.len()]);
+        }
+
+        let mut out = Vec::with_capacity(nodes.len());
+        for node in nodes {
+            let mut item_bindings = base_bindings.clone();
+            item_bindings.insert("node".into(), from_json(&node_value(node)));
+            let mut decision = if invariant_allow {
+                AuthorizationDecision::Allow
+            } else {
+                AuthorizationDecision::Abstain
+            };
+            for (rule, compiled) in &per_item_rules {
+                if rule.effect == PolicyEffect::Permit
+                    && matches!(decision, AuthorizationDecision::Allow)
+                {
+                    if !has_item_forbid {
+                        break;
+                    }
+                    continue;
+                }
+                let matches = match compiled {
+                    Ok(c) => {
+                        CelEvaluator
+                            .eval_compiled_bool(
+                                &rule.when,
+                                Arc::clone(c),
+                                item_bindings.clone(),
+                                reader,
+                            )
+                            .await
+                    }
+                    Err(e) => Err(e.clone()),
+                };
+                match (rule.effect, matches) {
+                    (PolicyEffect::Forbid, Ok(true) | Err(_)) => {
+                        decision = AuthorizationDecision::Deny {
+                            reason: format!("access denied by policy '{}'", rule.id),
+                            policy_id: Some(rule.id.as_str().into()),
+                        };
+                        break;
+                    }
+                    (PolicyEffect::Permit, Ok(true)) => {
+                        decision = AuthorizationDecision::Allow;
+                        if !has_item_forbid {
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            out.push(decision);
+        }
+        Ok(out)
+    }
+
+    async fn authorize_read_edges_batch(
+        &self,
+        space_id: &SpaceId,
+        actor: &ActorContext,
+        edges: &[Edge],
+        reader: &dyn StorageReader,
+    ) -> Result<Vec<AuthorizationDecision>, ApiError> {
+        if edges.is_empty() {
+            return Ok(Vec::new());
+        }
+        let meta = reader.space_meta().await?;
+        let ontology = reader
+            .get_ontology_arc(meta.ontology_rev)
+            .await?
+            .ok_or_else(|| {
+                ApiError::new(
+                    ErrorCode::AuthorizationUnavailable,
+                    "active ontology missing from snapshot",
+                )
+            })?;
+        let active = policies(&ontology)?;
+        let rules = active.as_deref().unwrap_or(&self.fallback);
+        if rules.is_empty() {
+            return Ok(vec![AuthorizationDecision::Abstain; edges.len()]);
+        }
+
+        let base_bindings: BTreeMap<String, cel::Value> = BTreeMap::from([
+            ("action".into(), AuthorizationAction::ReadEdge.action_name().into()),
+            ("actor".into(), from_json(&json!(actor))),
+            ("now_ms".into(), self.clock.now_ms().into()),
+            ("space_id".into(), space_id.as_str().into()),
+            ("changed_fields".into(), from_json(&json!([]))),
+            ("old_node".into(), cel::Value::Null),
+            ("new_node".into(), cel::Value::Null),
+            ("before".into(), cel::Value::Null),
+            ("after".into(), cel::Value::Null),
+            ("node".into(), cel::Value::Null),
+            ("command".into(), cel::Value::Null),
+            ("edge".into(), cel::Value::Null),
+        ]);
+
+        let mut invariant_allow = false;
+        let mut per_item_rules = Vec::new();
+        let mut has_item_forbid = false;
+
+        for rule in rules {
+            match compile(&rule.when) {
+                Ok(compiled) if !compiled.uses_edge => {
+                    if rule.effect == PolicyEffect::Permit && invariant_allow {
+                        continue;
+                    }
+                    let matches = CelEvaluator
+                        .eval_compiled_bool(&rule.when, compiled, base_bindings.clone(), reader)
+                        .await;
+                    match (rule.effect, matches) {
+                        (PolicyEffect::Forbid, Ok(true) | Err(_)) => {
+                            return Ok(vec![
+                                AuthorizationDecision::Deny {
+                                    reason: format!("access denied by policy '{}'", rule.id),
+                                    policy_id: Some(rule.id.as_str().into()),
+                                };
+                                edges.len()
+                            ]);
+                        }
+                        (PolicyEffect::Permit, Ok(true)) => invariant_allow = true,
+                        _ => {}
+                    }
+                }
+                Ok(compiled) => {
+                    if rule.effect == PolicyEffect::Forbid {
+                        has_item_forbid = true;
+                    }
+                    per_item_rules.push((rule, Ok(compiled)));
+                }
+                Err(err) => {
+                    if rule.effect == PolicyEffect::Forbid {
+                        return Ok(vec![
+                            AuthorizationDecision::Deny {
+                                reason: format!("access denied by policy '{}'", rule.id),
+                                policy_id: Some(rule.id.as_str().into()),
+                            };
+                            edges.len()
+                        ]);
+                    }
+                    per_item_rules.push((rule, Err(err)));
+                }
+            }
+        }
+
+        if invariant_allow && !has_item_forbid {
+            return Ok(vec![AuthorizationDecision::Allow; edges.len()]);
+        }
+
+        let mut out = Vec::with_capacity(edges.len());
+        for edge in edges {
+            let mut item_bindings = base_bindings.clone();
+            item_bindings.insert("edge".into(), from_json(&json!(edge)));
+            let mut decision = if invariant_allow {
+                AuthorizationDecision::Allow
+            } else {
+                AuthorizationDecision::Abstain
+            };
+            for (rule, compiled) in &per_item_rules {
+                if rule.effect == PolicyEffect::Permit
+                    && matches!(decision, AuthorizationDecision::Allow)
+                {
+                    if !has_item_forbid {
+                        break;
+                    }
+                    continue;
+                }
+                let matches = match compiled {
+                    Ok(c) => {
+                        CelEvaluator
+                            .eval_compiled_bool(
+                                &rule.when,
+                                Arc::clone(c),
+                                item_bindings.clone(),
+                                reader,
+                            )
+                            .await
+                    }
+                    Err(e) => Err(e.clone()),
+                };
+                match (rule.effect, matches) {
+                    (PolicyEffect::Forbid, Ok(true) | Err(_)) => {
+                        decision = AuthorizationDecision::Deny {
+                            reason: format!("access denied by policy '{}'", rule.id),
+                            policy_id: Some(rule.id.as_str().into()),
+                        };
+                        break;
+                    }
+                    (PolicyEffect::Permit, Ok(true)) => {
+                        decision = AuthorizationDecision::Allow;
+                        if !has_item_forbid {
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            out.push(decision);
+        }
+        Ok(out)
     }
 }
