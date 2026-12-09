@@ -19,6 +19,7 @@ members = [
     "crates/plug-std-surfaces",
     "crates/plug-std-crdt",
     "crates/plug-std",
+    "crates/plug-net",
 ]
 
 [workspace.package]
