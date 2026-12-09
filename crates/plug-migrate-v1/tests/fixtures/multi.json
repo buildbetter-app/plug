@@ -1,0 +1,196 @@
+{
+  "projects": [
+    {
+      "scope": "project/proj-infrastructure",
+      "name": "Infrastructure",
+      "description": "Infra"
+    },
+    {
+      "scope": "project/proj-eks-upgrade-a",
+      "name": "EKS upgrade"
+    }
+  ],
+  "items": [
+    {
+      "id": "m1",
+      "type": "milestone",
+      "status": "closed",
+      "project_scope": "project/proj-infrastructure",
+      "title": "M1",
+      "description": "migration complete"
+    },
+    {
+      "id": "m2",
+      "type": "milestone",
+      "status": "in_progress",
+      "project_scope": "project/proj-eks-upgrade-a",
+      "title": "M2"
+    },
+    {
+      "id": "m3",
+      "type": "milestone",
+      "status": "cancelled",
+      "project_scope": "project/proj-eks-upgrade-a",
+      "title": "M3"
+    },
+    {
+      "id": "m4",
+      "type": "milestone",
+      "status": "open",
+      "project_scope": "project/proj-infrastructure",
+      "title": "M4"
+    },
+    {
+      "id": "a",
+      "type": "task",
+      "status": "open",
+      "project_scope": "project/proj-infrastructure",
+      "title": "A",
+      "priority": -3,
+      "labels": [
+        "ops"
+      ],
+      "description": "Δ\ntext",
+      "assignee": "unmapped-user",
+      "metadata": {
+        "custom": [
+          null,
+          1
+        ]
+      },
+      "x_new": {
+        "nested": [
+          1,
+          2
+        ]
+      },
+      "links": [
+        {
+          "from": "a",
+          "to": "b",
+          "kind": "blocks"
+        },
+        {
+          "from": "a",
+          "to": "m1",
+          "kind": "in_milestone"
+        },
+        {
+          "from": "a",
+          "to": "m2",
+          "kind": "parent-child"
+        },
+        {
+          "from": "a",
+          "to": "missing",
+          "kind": "related"
+        }
+      ],
+      "comments": [
+        {
+          "author": "late",
+          "body": "again",
+          "created_at": "2026-12-01T08:00:00-04:00"
+        },
+        {
+          "author": "early",
+          "body": "first",
+          "created_at": "2026-12-01T10:00:00Z"
+        },
+        {
+          "author": "late",
+          "body": "again",
+          "created_at": "2026-12-01T12:00:00Z"
+        }
+      ]
+    },
+    {
+      "id": "b",
+      "type": "issue",
+      "status": "in_progress",
+      "project_scope": "project/proj-eks-upgrade-a",
+      "title": "B",
+      "links": [
+        {
+          "from": "b",
+          "to": "c",
+          "kind": "blocks"
+        },
+        {
+          "from": "a",
+          "to": "b",
+          "kind": "blocks"
+        }
+      ]
+    },
+    {
+      "id": "c",
+      "type": "bug",
+      "status": "blocked",
+      "project_scope": "project/proj-eks-upgrade-a",
+      "title": "C",
+      "links": [
+        {
+          "from": "c",
+          "to": "a",
+          "kind": "blocks"
+        }
+      ]
+    },
+    {
+      "id": "d",
+      "type": "decision",
+      "status": "deferred",
+      "project_scope": "project/proj-infrastructure",
+      "title": "D",
+      "metadata": {
+        "human_approval": true
+      }
+    },
+    {
+      "id": "e",
+      "type": "epic",
+      "status": "pinned",
+      "project_scope": "project/proj-infrastructure",
+      "title": "E"
+    },
+    {
+      "id": "f",
+      "type": "spike",
+      "status": "closed",
+      "project_scope": "project/proj-infrastructure",
+      "title": "F"
+    },
+    {
+      "id": "g",
+      "type": "chore",
+      "status": "cancelled",
+      "project_scope": "project/proj-eks-upgrade-a",
+      "title": "G"
+    },
+    {
+      "id": "h",
+      "type": "molecule",
+      "status": "hooked",
+      "project_scope": "project/proj-infrastructure",
+      "title": "H",
+      "priority": 9,
+      "labels": [
+        "existing"
+      ]
+    }
+  ],
+  "gates": [
+    {
+      "id": "gate",
+      "type": "gate",
+      "project_scope": "project/proj-infrastructure",
+      "status": "open",
+      "title": "GATE [prod release]",
+      "policy_key": "prod_release_go"
+    }
+  ],
+  "producer": {
+    "unknown": true
+  }
+}

@@ -1,0 +1,22 @@
+[package]
+name = "plug-migrate-v1"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow = "1"
+chrono = { version = "0.4", default-features = false, features = ["std"] }
+clap = { version = "4", features = ["derive"] }
+plug-kernel.workspace = true
+plug-model.workspace = true
+plug-plugin-api.workspace = true
+plug-std = { path = "../plug-std" }
+plug-store-sqlite = { path = "../plug-store-sqlite" }
+plug-store-postgres = { path = "../plug-store-postgres" }
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
+serde.workspace = true
+serde_json = { workspace = true, features = ["arbitrary_precision"] }
+sqlx = { workspace = true, features = ["postgres"] }
+tempfile = "3"
+tokio.workspace = true
