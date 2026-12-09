@@ -20,6 +20,7 @@ members = [
     "crates/plug-std-crdt",
     "crates/plug-std",
     "crates/plug-ontology-bb",
+    "crates/plug-net",
 ]
 
 [workspace.package]

@@ -1,0 +1,30 @@
+[package]
+name = "plug-net"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+async-stream = "0.3"
+async-trait.workspace = true
+axum = "0.8"
+base64 = "0.22"
+clap = { version = "4", features = ["derive", "env"] }
+jsonwebtoken = "9.3"
+lol_html = "2"
+plug-kernel.workspace = true
+plug-model.workspace = true
+plug-plugin-api.workspace = true
+plug-std = { path = "../plug-std" }
+plug-store-postgres = { path = "../plug-store-postgres" }
+plug-store-sqlite = { path = "../plug-store-sqlite" }
+ring = "0.17"
+serde.workspace = true
+serde_json.workspace = true
+tempfile = "3"
+tokio = { workspace = true, features = ["net", "signal"] }
+tower-http = { version = "0.6", features = ["fs"] }
+
+[dev-dependencies]
+reqwest = { version = "0.13", default-features = false, features = ["json", "stream", "rustls"] }
+tokio = { workspace = true, features = ["io-util", "process"] }
