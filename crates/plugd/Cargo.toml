@@ -1,0 +1,27 @@
+[package]
+name = "plugd"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+axum = "0.8"
+base64 = "0.22"
+clap = { version = "4", features = ["derive", "env"] }
+jsonwebtoken = "9.3"
+plug-model.workspace = true
+plug-net = { path = "../plug-net" }
+plug-plugin-api.workspace = true
+plug-plugin-editorial-guard = { path = "../plug-plugin-editorial-guard" }
+plug-plugin-paseo = { path = "../plug-plugin-paseo" }
+plug-std = { path = "../plug-std" }
+plug-store-postgres = { path = "../plug-store-postgres" }
+plug-store-sqlite = { path = "../plug-store-sqlite" }
+serde.workspace = true
+serde_json.workspace = true
+tempfile = "3"
+tokio = { workspace = true, features = ["net", "signal"] }
+
+[dev-dependencies]
+reqwest = { version = "0.13", default-features = false, features = ["json", "stream", "rustls"] }
+tokio = { workspace = true, features = ["io-util", "process"] }

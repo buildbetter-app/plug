@@ -101,8 +101,9 @@ export class PlugClient {
     if (!response.ok)
       throw new PlugError(
         data.error?.message ?? data.message ?? response.statusText,
-        data.error?.code ?? "http_error",
+        data.error?.code ?? data.code ?? "http_error",
         response.status,
+        data,
       );
     return data;
   }
@@ -200,6 +201,10 @@ export class PlugClient {
       { assertion, create_session: true },
     );
   }
+  plugins() {
+    return this.demo ? Promise.resolve({ plugins: [] as string[] }) :
+      this.json<{ plugins: string[] }>(this.base + "/plugins", undefined, AbortSignal.timeout(6000));
+  }
   paseoAgents() {
     if (this.demo)
       return Promise.resolve<{ available: boolean; agents: PaseoAgentInfo[]; error?: string }>({
@@ -207,7 +212,7 @@ export class PlugClient {
         agents: [],
       });
     return this.json<{ available: boolean; agents: PaseoAgentInfo[]; error?: string }>(
-      this.base + "/paseo/agents",
+      this.base + "/plugins/paseo.bridge/agents",
       undefined,
       AbortSignal.timeout(10000),
     );
@@ -226,7 +231,7 @@ export class PlugClient {
         live_agents: [],
       });
     return this.json<PaseoRouteInfo>(
-      this.base + "/paseo/route/" + encodeURIComponent(obligationId),
+      this.base + "/plugins/paseo.bridge/route/" + encodeURIComponent(obligationId),
       undefined,
       AbortSignal.timeout(10000),
     );
@@ -235,7 +240,7 @@ export class PlugClient {
     if (this.demo)
       return Promise.reject(new PlugError("Paseo delivery is disabled in demo mode", "demo"));
     return this.json<{ receipt: PaseoDeliveryReceipt }>(
-      this.base + "/paseo/deliver",
+      this.base + "/plugins/paseo.bridge/deliver",
       payload,
       AbortSignal.timeout(20000),
     );
@@ -246,7 +251,7 @@ export class PlugClient {
         new PlugError("Explain requires a live Plug server with an LLM endpoint.", "demo"),
       );
     return this.json<DecisionExplanation>(
-      this.base + "/decisions/" + encodeURIComponent(obligationId) + "/explain",
+      this.base + "/plugins/editorial.guard/explain/" + encodeURIComponent(obligationId),
       { refresh },
       AbortSignal.timeout(30000),
     );
@@ -262,7 +267,7 @@ export class PlugClient {
         markdown: "",
       });
     return this.json<PolicyGuide>(
-      this.base + "/policy/guide",
+      this.base + "/plugins/editorial.guard/guide",
       undefined,
       AbortSignal.timeout(10000),
     );

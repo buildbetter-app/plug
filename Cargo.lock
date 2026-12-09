@@ -2158,14 +2158,12 @@ dependencies = [
  "async-trait",
  "axum",
  "base64 0.22.1",
- "clap",
  "jsonwebtoken",
  "lol_html",
  "plug-kernel",
  "plug-model",
  "plug-plugin-api",
  "plug-std",
- "plug-store-postgres",
  "plug-store-sqlite",
  "reqwest",
  "ring",
@@ -2174,7 +2172,6 @@ dependencies = [
  "tempfile",
  "tokio",
  "tower-http",
- "ulid",
 ]
 
 [[package]]
@@ -2205,6 +2202,35 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror",
+]
+
+[[package]]
+name = "plug-plugin-editorial-guard"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "plug-kernel",
+ "plug-model",
+ "plug-net",
+ "plug-plugin-api",
+ "reqwest",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "plug-plugin-paseo"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "plug-kernel",
+ "plug-model",
+ "plug-net",
+ "plug-plugin-api",
+ "serde",
+ "serde_json",
+ "tokio",
+ "ulid",
 ]
 
 [[package]]
@@ -2455,6 +2481,29 @@ dependencies = [
  "sqlx",
  "tokio",
  "ulid",
+]
+
+[[package]]
+name = "plugd"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "base64 0.22.1",
+ "clap",
+ "jsonwebtoken",
+ "plug-model",
+ "plug-net",
+ "plug-plugin-api",
+ "plug-plugin-editorial-guard",
+ "plug-plugin-paseo",
+ "plug-std",
+ "plug-store-postgres",
+ "plug-store-sqlite",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]

@@ -224,7 +224,23 @@ impl Server {
                 ))
             }
             "auth.whoami" => self.who(space, actor).await,
-            "policy.guide" => Ok(llm::policy_guide_payload(self, space).await),
+            "plugin.query" => {
+                let plugin_id: String = field(params, "plugin_id")?;
+                let name: String = field(params, "name")?;
+                let query_params = params
+                    .get("params")
+                    .filter(|p| p.is_object())
+                    .ok_or_else(|| invalid("plugin query params must be an object"))?;
+                self.extension(&plugin_id)?
+                    .query(PluginQueryContext {
+                        space_id: space,
+                        actor,
+                        kernel,
+                        name: &name,
+                        params: query_params,
+                    })
+                    .await
+            }
             "node.get" => Ok(json!(
                 kernel
                     .get_node(actor, space, field(params, "node_id")?)

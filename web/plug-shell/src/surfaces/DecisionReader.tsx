@@ -1,9 +1,10 @@
+import { useEditorialExplanation } from "../plugins/editorialGuard";
+import { usePaseoDelivery } from "../plugins/paseoBridge";
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 import {
   ArrowRight,
   Ban,
   Bot,
-  CheckCircle2,
   CircleAlert,
   ExternalLink,
   Fingerprint,
@@ -12,22 +13,16 @@ import {
   Lock,
   MessageSquareText,
   MoreHorizontal,
-  Radio,
   RefreshCw,
-  Send,
   ShieldCheck,
-  Sparkles,
   X,
 } from "lucide-react";
 import type {
   Assertion,
   Attestation,
-  DecisionExplanation,
   Fields,
   FieldSchema,
   ObjectSchema,
-  PaseoDeliveryReceipt,
-  PaseoRouteInfo,
 } from "../api/types";
 import {
   buildResponsePayload,
@@ -544,94 +539,14 @@ export default function DecisionReader({
   const [askText, setAskText] = useState("");
   const [askBusy, setAskBusy] = useState(false);
   const [askError, setAskError] = useState("");
-  const [paseoRoute, setPaseoRoute] = useState<PaseoRouteInfo | null>(null);
-  const [paseoLoading, setPaseoLoading] = useState(false);
-  const [selectedPaseoId, setSelectedPaseoId] = useState<string>("");
-  const [paseoManual, setPaseoManual] = useState(false);
-  const [receipts, setReceipts] = useState<PaseoDeliveryReceipt[]>([]);
-  const [explain, setExplain] = useState<DecisionExplanation | null>(null);
-  const [explainBusy, setExplainBusy] = useState(false);
-  const [explainError, setExplainError] = useState("");
+  const delivery = usePaseoDelivery(n.id, target?.id, readOnly);
+  const explanation = useEditorialExplanation(n.id, Boolean(item.prompt));
   const votes = votesOn(graph, n);
   const conflicting = new Set(votes.map((v) => String(v.props.outcome))).size > 1;
   const priorEpoch = votes.some((v) => Number(v.props.epoch) < epoch);
   const [auditOpen, setAuditOpen] = useState(conflicting || priorEpoch);
 
   const discussion = useDiscussion(client, target?.id, target ? target.rev + ":" + epoch : epoch);
-
-  const loadPaseoRoute = useRef<() => void>(() => {});
-  loadPaseoRoute.current = () => {
-    if (client.demo) return;
-    setPaseoLoading(true);
-    client
-      .paseoRoute(n.id)
-      .then((info) => {
-        setPaseoRoute(info);
-        setReceipts(info.deliveries ?? []);
-        setSelectedPaseoId((cur) => {
-          if (paseoManual) return cur;
-          if (info.resolution.status === "live" && info.resolution.paseo_agent_id) {
-            return info.resolution.paseo_agent_id;
-          }
-          return cur;
-        });
-      })
-      .catch(() => {
-        setPaseoRoute(null);
-      })
-      .finally(() => setPaseoLoading(false));
-  };
-
-  useEffect(() => {
-    setPaseoManual(false);
-    setSelectedPaseoId("");
-    setReceipts([]);
-    setExplain(null);
-    setExplainError("");
-    loadPaseoRoute.current();
-  }, [n.id]);
-
-  async function requestExplain(forceRefresh = false) {
-    if (explainBusy) return;
-    setExplainBusy(true);
-    setExplainError("");
-    try {
-      const res = await client.explainDecision(n.id, forceRefresh);
-      setExplain(res);
-    } catch (e) {
-      setExplainError(errorText(e));
-    } finally {
-      setExplainBusy(false);
-    }
-  }
-
-  const selectedPaseoAgent = useMemo(() => {
-    if (!selectedPaseoId || !paseoRoute) return undefined;
-    return paseoRoute.live_agents.find((a) => a.id === selectedPaseoId);
-  }, [selectedPaseoId, paseoRoute]);
-
-  async function maybeDeliverPaseo(
-    eventKind: "decision_attested" | "ask_agent",
-    opts: { decisionLabel?: string; response?: Fields; note?: string; question?: string },
-  ): Promise<{ delivered: boolean; agentName?: string; error?: string }> {
-    if (!selectedPaseoId || !target || client.demo) return { delivered: false };
-    try {
-      const { receipt } = await client.paseoDeliver({
-        paseo_agent_id: selectedPaseoId,
-        event_kind: eventKind,
-        obligation_id: n.id,
-        target_node_id: target.id,
-        decision_label: opts.decisionLabel,
-        response: opts.response,
-        note: opts.note,
-        question: opts.question,
-      });
-      setReceipts((prev) => [receipt, ...prev.filter((r) => r.id !== receipt.id)]);
-      return { delivered: true, agentName: receipt.agent_name };
-    } catch (e) {
-      return { delivered: false, error: errorText(e) };
-    }
-  }
 
   /* Change guard: reset the unsent answer if the decision moves under us. */
   const fingerprint = useMemo(
@@ -754,16 +669,11 @@ export default function DecisionReader({
         destructive: outcome === "veto",
         perform: async (assertion) => {
           await attest(assertion);
-          const delivery = await maybeDeliverPaseo("decision_attested", {
+          const fullLabel = await delivery.notify(label, "decision_attested", {
             decisionLabel: label,
             response,
             note: trimmed || undefined,
           });
-          const fullLabel = delivery.delivered
-            ? `${label} · notified ${delivery.agentName} in Paseo`
-            : delivery.error
-              ? `${label} (Plug saved; Paseo notify failed: ${delivery.error})`
-              : label;
           onRecorded(n.id, fullLabel);
         },
       });
@@ -772,16 +682,11 @@ export default function DecisionReader({
     setBusy(true);
     attest()
       .then(async () => {
-        const delivery = await maybeDeliverPaseo("decision_attested", {
+        const fullLabel = await delivery.notify(label, "decision_attested", {
           decisionLabel: label,
           response,
           note: trimmed || undefined,
         });
-        const fullLabel = delivery.delivered
-          ? `${label} · notified ${delivery.agentName} in Paseo`
-          : delivery.error
-            ? `${label} (Plug saved; Paseo notify failed: ${delivery.error})`
-            : label;
         onRecorded(n.id, fullLabel);
         refresh?.();
       })
@@ -796,16 +701,10 @@ export default function DecisionReader({
     setAskError("");
     try {
       await postComment(client, target.id, body, discussion.data?.threads);
-      const delivery = await maybeDeliverPaseo("ask_agent", { question: body });
+      const message = await delivery.notify("Question posted to " + ticket(target), "ask_agent", { question: body });
       setAskText("");
       setAskOpen(false);
-      onNotice?.(
-        delivery.delivered
-          ? `Question posted to ${ticket(target)} & sent to ${delivery.agentName} in Paseo`
-          : delivery.error
-            ? `Question posted to ${ticket(target)} (Paseo notify failed: ${delivery.error})`
-            : "Question posted to " + ticket(target),
-      );
+      onNotice?.(message);
       discussion.reload();
     } catch (e) {
       setAskError(errorText(e));
@@ -907,102 +806,13 @@ export default function DecisionReader({
                   <Bot className="size-3.5" />
                   Decision brief
                 </span>
-                {!client.demo && (
-                  <Button
-                    variant="ghost"
-                    size="xs"
-                    disabled={explainBusy}
-                    onClick={() => void requestExplain(Boolean(explain))}
-                  >
-                    <Sparkles className={cn("size-3.5", explainBusy && "animate-pulse")} />
-                    {explainBusy ? "Explaining…" : explain ? "Refresh summary" : "Explain for me"}
-                  </Button>
-                )}
+                {explanation.button}
               </div>
               <Markdown className="text-[15px] text-foreground desk:text-[14.5px]">{item.prompt}</Markdown>
             </div>
           )}
-          {!item.prompt && !client.demo && (
-            <div className="flex items-center">
-              <Button
-                variant="outline"
-                size="xs"
-                disabled={explainBusy}
-                onClick={() => void requestExplain(Boolean(explain))}
-              >
-                <Sparkles className={cn("size-3.5", explainBusy && "animate-pulse")} />
-                {explainBusy ? "Explaining…" : explain ? "Refresh plain-English summary" : "Explain for me (zero context)"}
-              </Button>
-            </div>
-          )}
-          {explainError && (
-            <Callout tone="info" icon={<Info />} role="note">
-              <span className="text-[13px] text-subtle-foreground">{explainError}</span>
-            </Callout>
-          )}
-          {explain && (
-            <div className="grid gap-3 rounded-lg border border-border bg-card/80 px-4 py-3.5">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <span className="flex items-center gap-1.5 text-[11px] font-semibold tracking-[0.06em] text-muted-foreground uppercase">
-                  <Sparkles className="size-3.5 text-attention" />
-                  Plain-English brief
-                </span>
-                <span className="text-[11px] text-muted-foreground">
-                  {explain.model}
-                  {explain.cached ? " · cached" : ""}
-                </span>
-              </div>
-              <p className="text-[14.5px] leading-relaxed text-foreground">{explain.summary}</p>
-              {explain.why_now && (
-                <div className="grid gap-0.5 text-[13.5px]">
-                  <span className="text-[11px] font-semibold tracking-[0.05em] text-muted-foreground uppercase">
-                    Why now
-                  </span>
-                  <p className="text-subtle-foreground">{explain.why_now}</p>
-                </div>
-              )}
-              {explain.options.length > 0 && (
-                <div className="grid gap-1.5 text-[13.5px]">
-                  <span className="text-[11px] font-semibold tracking-[0.05em] text-muted-foreground uppercase">
-                    Options & tradeoffs
-                  </span>
-                  <ul className="grid gap-1.5">
-                    {explain.options.map((opt, idx) => (
-                      <li key={idx} className="rounded-md border border-border/70 bg-background/60 px-3 py-2">
-                        <span className="font-medium text-foreground">{opt.label}</span>
-                        {opt.tradeoff && (
-                          <span className="text-subtle-foreground"> — {opt.tradeoff}</span>
-                        )}
-                      </li>
-                    ))}
-                  </ul>
-                </div>
-              )}
-              {explain.recommendation && (
-                <p className="text-[13.5px] text-subtle-foreground">
-                  <strong className="font-medium text-foreground">Recommendation:</strong>{" "}
-                  {explain.recommendation}
-                </p>
-              )}
-              {explain.references_decoded.length > 0 && (
-                <div className="grid gap-1 text-[12.5px]">
-                  <span className="text-[11px] font-semibold tracking-[0.05em] text-muted-foreground uppercase">
-                    Decoded references
-                  </span>
-                  <ul className="grid gap-1">
-                    {explain.references_decoded.map((r, idx) => (
-                      <li key={idx} className="flex flex-wrap items-baseline gap-2">
-                        <code className="rounded bg-muted px-1.5 py-0.5 font-mono text-[11.5px] text-foreground">
-                          {r.ref_id}
-                        </code>
-                        <span className="text-subtle-foreground">{r.meaning}</span>
-                      </li>
-                    ))}
-                  </ul>
-                </div>
-              )}
-            </div>
-          )}
+          {!item.prompt && explanation.button}
+          {explanation.summary}
         </header>
 
         <TargetContext item={item} />
@@ -1118,105 +928,7 @@ export default function DecisionReader({
           </section>
         )}
 
-        {!client.demo && paseoRoute && (
-          <section
-            aria-label="Paseo agent routing"
-            className="grid gap-2.5 rounded-lg border border-border bg-card px-3.5 py-3"
-          >
-            <div className="flex flex-wrap items-center gap-2">
-              <span className="flex items-center gap-1.5 text-[11px] font-semibold tracking-[0.06em] text-muted-foreground uppercase">
-                <Radio className="size-3.5" />
-                Paseo delivery
-              </span>
-              {selectedPaseoAgent ? (
-                <Badge tone="success" size="sm">
-                  Will notify {selectedPaseoAgent.name || selectedPaseoAgent.shortId} ({selectedPaseoAgent.status})
-                </Badge>
-              ) : paseoRoute.resolution.status === "unreachable" ? (
-                <Badge tone="warning" size="sm">
-                  Bound agent offline ({paseoRoute.resolution.agent_name})
-                </Badge>
-              ) : (
-                <Badge tone="outline" size="sm">
-                  Plug only — no Paseo agent selected
-                </Badge>
-              )}
-              <Button
-                variant="ghost"
-                size="icon-sm"
-                className="ml-auto size-7"
-                aria-label="Refresh Paseo agents"
-                disabled={paseoLoading}
-                onClick={() => loadPaseoRoute.current()}
-              >
-                <RefreshCw className={cn("size-3.5", paseoLoading && "animate-spin")} />
-              </Button>
-            </div>
-            {paseoRoute.available ? (
-              <div className="flex flex-wrap items-center gap-2 text-[13px]">
-                <label
-                  htmlFor={n.id + "-paseo-target"}
-                  className="text-muted-foreground"
-                >
-                  Notify on action:
-                </label>
-                <select
-                  id={n.id + "-paseo-target"}
-                  value={selectedPaseoId}
-                  onChange={(e) => {
-                    setPaseoManual(true);
-                    setSelectedPaseoId(e.target.value);
-                  }}
-                  className="min-w-0 flex-1 rounded-md border border-border bg-background px-2.5 py-1.5 text-[13px] text-foreground focus:border-ring focus:outline-none"
-                >
-                  <option value="">Record in Plug only (don't message Paseo)</option>
-                  {paseoRoute.live_agents.map((a) => (
-                    <option key={a.id} value={a.id}>
-                      {(a.name || a.shortId) +
-                        " · " +
-                        a.status +
-                        (a.provider ? " · " + a.provider : "")}
-                    </option>
-                  ))}
-                </select>
-              </div>
-            ) : (
-              <p className="text-[12.5px] text-muted-foreground">
-                Paseo bridge unavailable{paseoRoute.error ? ": " + paseoRoute.error : "."} Decisions will still be recorded in Plug.
-              </p>
-            )}
-            {selectedPaseoAgent ? (
-              <p className="text-[12px] text-muted-foreground">
-                Clicking {readOnly ? "Ask agent" : "Confirm, Veto, or Ask agent"} will queue a live message to{" "}
-                <span className="font-medium text-foreground">
-                  {selectedPaseoAgent.name || selectedPaseoAgent.shortId}
-                </span>{" "}
-                in Paseo ({selectedPaseoAgent.cwd || selectedPaseoAgent.workspaceId || selectedPaseoAgent.shortId}).
-              </p>
-            ) : (
-              <p className="text-[12px] text-muted-foreground">
-                {paseoRoute.resolution.reason}
-              </p>
-            )}
-            {receipts.length > 0 && (
-              <ul className="grid gap-1 border-t border-border/70 pt-2 text-[12px]">
-                {receipts.slice(0, 3).map((r) => (
-                  <li key={r.id} className="flex flex-wrap items-center gap-1.5 text-subtle-foreground">
-                    {r.status === "sent" ? (
-                      <CheckCircle2 className="size-3.5 shrink-0 text-success" />
-                    ) : (
-                      <CircleAlert className="size-3.5 shrink-0 text-destructive" />
-                    )}
-                    <Send className="size-3 shrink-0 text-muted-foreground" />
-                    <span className="font-medium text-foreground">{r.agent_name}</span>
-                    <span>· {r.status === "sent" ? "queued in Paseo" : r.error ?? "failed"}</span>
-                    <span className="text-muted-foreground">· {relTime(r.delivered_at_ms)}</span>
-                  </li>
-                ))}
-              </ul>
-            )}
-          </section>
-        )}
+        {delivery.panel}
 
         <AuditTrail item={item} open={auditOpen} onOpenChange={setAuditOpen} />
       </div>

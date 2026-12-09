@@ -1,17 +1,18 @@
-use crate::llm::{GuardMode, LlmService, WritingRubric, effective_rubrics};
+mod llm;
 use async_trait::async_trait;
+pub use llm::{GuardMode, LlmPolicyConfig, OpenAiEndpointConfig, WritingRubric};
+use llm::{LlmService, effective_rubrics};
+use plug_model::ErrorCode;
 use plug_model::{ApiError, Digest, NodeId};
+use plug_net::{PluginExtension, PluginQueryContext, PluginRequestContext};
 use plug_plugin_api::{
     AuthorizationAction, AuthorizationDecision, AuthorizationPlugin, AuthorizationRequest,
     AuthorizationResource,
 };
 use serde_json::{Value, json};
-use std::{
-    collections::HashMap,
-    sync::{Arc, Mutex},
-};
+use std::{collections::HashSet, sync::Mutex};
 
-const POLICY_ID: &str = "std.editorial_guard";
+pub const PLUGIN_ID: &str = "editorial.guard";
 const MAX_PASS_CACHE: usize = 512;
 
 /// Out-of-lock (`is_in_process_safe() == false`) natural-language policy enforcement plugin.
@@ -21,29 +22,27 @@ const MAX_PASS_CACHE: usize = 512;
 ///    `invoke_plugin_command` authorization.
 /// 2. Evaluates targeted writes against natural-language criteria using the configured
 ///    **decision endpoint**.
-/// 3. If (and only if) the decision endpoint fails, calls the **feedback LLM** (e.g. a
+/// 3. When a candidate fails the rubric, calls the **feedback LLM** (e.g. a
 ///    small fast model like Haiku or Luna) to generate sharp, actionable rewrite feedback
 ///    for the writing agent.
 pub struct EditorialGuardPlugin {
-    llm: Arc<LlmService>,
-    pass_cache: Mutex<HashMap<String, bool>>,
+    llm: LlmService,
+    pass_cache: Mutex<HashSet<String>>,
 }
 
 impl EditorialGuardPlugin {
-    pub fn new(llm: Arc<LlmService>) -> Self {
-        Self {
-            llm,
-            pass_cache: Mutex::new(HashMap::new()),
-        }
+    pub fn new(config: LlmPolicyConfig) -> Result<Self, ApiError> {
+        Ok(Self {
+            llm: LlmService::new(config)?,
+            pass_cache: Mutex::new(HashSet::new()),
+        })
     }
 
     fn is_cached_pass(&self, key: &str) -> bool {
         self.pass_cache
             .lock()
             .expect("editorial pass cache")
-            .get(key)
-            .copied()
-            .unwrap_or(false)
+            .contains(key)
     }
 
     fn remember_pass(&self, key: String) {
@@ -51,7 +50,7 @@ impl EditorialGuardPlugin {
         if guard.len() >= MAX_PASS_CACHE {
             guard.clear();
         }
-        guard.insert(key, true);
+        guard.insert(key);
     }
 }
 
@@ -153,7 +152,9 @@ async fn extract_candidate(
         }
         (
             AuthorizationAction::CreateNode | AuthorizationAction::PatchNode { .. },
-            AuthorizationResource::NodeMutation { after: Some(node), .. },
+            AuthorizationResource::NodeMutation {
+                after: Some(node), ..
+            },
         ) => {
             let rubric = rubrics
                 .iter()
@@ -176,7 +177,7 @@ async fn extract_candidate(
 #[async_trait]
 impl AuthorizationPlugin for EditorialGuardPlugin {
     fn id(&self) -> &str {
-        POLICY_ID
+        PLUGIN_ID
     }
 
     /// Runs OUTSIDE the Commit Sequencer write lock so LLM calls never block other commits.
@@ -222,7 +223,12 @@ impl AuthorizationPlugin for EditorialGuardPlugin {
         };
 
         let ont = match req.reader.space_meta().await {
-            Ok(meta) => req.reader.get_ontology(meta.ontology_rev).await.ok().flatten(),
+            Ok(meta) => req
+                .reader
+                .get_ontology(meta.ontology_rev)
+                .await
+                .ok()
+                .flatten(),
             Err(_) => None,
         };
         let rubrics = effective_rubrics(&self.llm.config, ont.as_ref());
@@ -231,8 +237,8 @@ impl AuthorizationPlugin for EditorialGuardPlugin {
         };
 
         let cache_input = json!({
-            "rubric_id": candidate.rubric.id,
-            "criteria": candidate.rubric.criteria,
+            "space": req.space_id,
+            "rubric": candidate.rubric,
             "payload": candidate.payload,
         });
         let cache_key = Digest::of_bytes(
@@ -315,12 +321,12 @@ Set pass=true ONLY if every criterion is satisfied. Do not invent extra criteria
                         "plug editorial_guard: decision endpoint error (fail_open={}): {err}",
                         self.llm.config.fail_open
                     );
-                    if self.llm.config.fail_open {
+                    if self.llm.config.fail_open || self.llm.config.mode == GuardMode::Warn {
                         return Ok(AuthorizationDecision::Abstain);
                     }
                     return Ok(AuthorizationDecision::Deny {
                         reason: format!("Writing policy decision gate unavailable: {err}"),
-                        policy_id: Some(POLICY_ID.into()),
+                        policy_id: Some(PLUGIN_ID.into()),
                     });
                 }
             }
@@ -372,7 +378,7 @@ Return ONLY a JSON object:\n\
         };
 
         let reason = format!(
-            "Writing policy '{}' failed:\n- {}\n\nFeedback: {}\n\nFetch active writing rules anytime via GET /v1/spaces/{}/policy/guide.",
+            "Writing policy '{}' failed:\n- {}\n\nFeedback: {}\n\nFetch active writing rules anytime via GET /v1/spaces/{}/plugins/{PLUGIN_ID}/guide.",
             candidate.rubric.title,
             failed_criteria.join("\n- "),
             feedback_text,
@@ -382,7 +388,7 @@ Return ONLY a JSON object:\n\
         match self.llm.config.mode {
             GuardMode::Enforce => Ok(AuthorizationDecision::Deny {
                 reason,
-                policy_id: Some(POLICY_ID.into()),
+                policy_id: Some(PLUGIN_ID.into()),
             }),
             GuardMode::Warn => {
                 eprintln!(
@@ -392,6 +398,61 @@ Return ONLY a JSON object:\n\
                 Ok(AuthorizationDecision::Abstain)
             }
             GuardMode::Disabled => Ok(AuthorizationDecision::Abstain),
+        }
+    }
+}
+
+#[derive(serde::Deserialize, Default)]
+struct ExplainRequest {
+    #[serde(default)]
+    refresh: bool,
+}
+
+#[async_trait]
+impl PluginExtension for EditorialGuardPlugin {
+    fn plugin_id(&self) -> &str {
+        PLUGIN_ID
+    }
+
+    async fn http(&self, ctx: PluginRequestContext<'_>) -> Result<Value, ApiError> {
+        let path: Vec<_> = ctx.path.split('/').collect();
+        match (ctx.method.as_str(), path.as_slice()) {
+            ("GET", ["guide"]) => Ok(self
+                .llm
+                .policy_guide_payload(ctx.kernel, ctx.space_id)
+                .await),
+            ("POST", ["explain", id]) => {
+                let body: ExplainRequest = if ctx.body.is_empty() {
+                    ExplainRequest::default()
+                } else {
+                    serde_json::from_slice(&ctx.body).map_err(|e| {
+                        ApiError::new(
+                            ErrorCode::InvalidRequest,
+                            format!("invalid explain request: {e}"),
+                        )
+                    })?
+                };
+                self.llm
+                    .explain_decision(
+                        ctx.kernel,
+                        ctx.actor,
+                        ctx.space_id,
+                        id.parse()?,
+                        body.refresh,
+                    )
+                    .await
+            }
+            _ => Err(ApiError::new(ErrorCode::NotFound, "unknown plugin route")),
+        }
+    }
+
+    async fn query(&self, ctx: PluginQueryContext<'_>) -> Result<Value, ApiError> {
+        match ctx.name {
+            "guide" => Ok(self
+                .llm
+                .policy_guide_payload(ctx.kernel, ctx.space_id)
+                .await),
+            _ => Err(ApiError::new(ErrorCode::NotFound, "unknown plugin query")),
         }
     }
 }

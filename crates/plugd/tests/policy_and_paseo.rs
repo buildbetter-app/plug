@@ -1,18 +1,13 @@
-#[allow(dead_code)]
 mod common;
 
 use axum::{Json, Router, extract::State, routing::post};
-use common::*;
+use common::launch;
 use plug_model::OntologyDocument;
-use plug_net::{
-    Config,
-    llm::{GuardMode, LlmPolicyConfig, OpenAiEndpointConfig},
-    paseo::PaseoConfig,
+use plug_std::{
+    merge_ontology_fragment, merge_plugin_defaults, obligations, surfaces::SurfacesPlugin,
 };
-use plug_std::{merge_ontology_fragment, merge_plugin_defaults, obligations, surfaces::SurfacesPlugin};
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeMap,
     fs,
     os::unix::fs::PermissionsExt,
     sync::{
@@ -74,6 +69,68 @@ fn decision_ontology() -> OntologyDocument {
     merge_ontology_fragment(&mut doc, obligations::default_ontology_fragment());
     merge_plugin_defaults(&mut doc, &SurfacesPlugin::default());
     doc
+}
+
+struct Fixture {
+    _daemon: tokio::process::Child,
+    base: String,
+    client: reqwest::Client,
+}
+
+impl Fixture {
+    async fn start(dir: &std::path::Path, extra_args: &[&str]) -> Self {
+        fs::write(
+            dir.join("ontology.json"),
+            serde_json::to_vec(&decision_ontology()).unwrap(),
+        )
+        .unwrap();
+        let (_daemon, base) = launch(dir, extra_args).await;
+        Self {
+            _daemon,
+            base,
+            client: reqwest::Client::new(),
+        }
+    }
+    fn url(&self, suffix: &str) -> String {
+        format!("{}/v1/spaces/daemon-test/{suffix}", self.base)
+    }
+    fn request(&self, method: &str, params: Value) -> reqwest::RequestBuilder {
+        self.client
+            .post(self.url("rpc"))
+            .header("Plug-RPC", "1")
+            .json(&json!({"jsonrpc":"2.0","id":1,"method":method,"params":params}))
+    }
+    async fn rpc(&self, method: &str, params: Value) -> Value {
+        success(self.request(method, params)).await
+    }
+    fn command(&self, plugin_id: &str, name: &str, params: Value) -> reqwest::RequestBuilder {
+        self.request(
+            "plugin.command",
+            json!({ "plugin_id":plugin_id,"name":name,"params":params }),
+        )
+    }
+    async fn create_node(&self, ty: &str, fields: Value) -> Value {
+        self.rpc(
+            "tx.apply",
+            json!({"changeset":{"ops":[{"op":"create_node","node_type":ty,"fields":fields}]}}),
+        )
+        .await["results"][0]["node_id"]
+            .clone()
+    }
+}
+
+async fn success(request: reqwest::RequestBuilder) -> Value {
+    let envelope: Value = request
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(envelope.get("error"), None);
+    envelope["result"].clone()
 }
 
 struct MockState {
@@ -166,44 +223,37 @@ async fn two_stage_decision_gate_feedback_llm_explain_and_guide() {
     });
     let (mock_base, mock_handle) = start_mock_openai(mock_state.clone()).await;
 
-    let llm_cfg = LlmPolicyConfig {
-        endpoint: None,
-        decision_endpoint: Some(OpenAiEndpointConfig {
-            base_url: format!("{mock_base}/decision/v1"),
-            api_key: "sk-secret-decision-key".into(),
-            model: "decision-judge-v1".into(),
-            timeout_ms: 5_000,
-            extra_headers: BTreeMap::new(),
-        }),
-        feedback_endpoint: Some(OpenAiEndpointConfig {
-            base_url: format!("{mock_base}/feedback/v1"),
-            api_key: "sk-secret-feedback-key".into(),
-            model: "luna-mini".into(),
-            timeout_ms: 5_000,
-            extra_headers: BTreeMap::new(),
-        }),
-        mode: GuardMode::Enforce,
-        fail_open: true,
-        rubrics: Vec::new(),
-    };
-
-    let mut f = Fixture::start(Config {
-        allow_anonymous_loopback: true,
-        paseo: PaseoConfig {
-            enabled: false,
-            bin: None,
-        },
-        llm: llm_cfg,
-        ..Default::default()
-    })
+    let tmp = tempfile::tempdir().unwrap();
+    let config = tmp.path().join("policy.json");
+    fs::write(&config, serde_json::to_vec(&json!({
+        "decision_endpoint": {"base_url":format!("{mock_base}/decision/v1"),"model":"decision-judge-v1","api_key":"sk-secret-decision-key"},
+        "feedback_endpoint": {"base_url":format!("{mock_base}/feedback/v1"),"model":"luna-mini","api_key":"sk-secret-feedback-key"}
+    })).unwrap()).unwrap();
+    let f = Fixture::start(
+        tmp.path(),
+        &[
+            "--allow-anonymous-loopback",
+            "--no-paseo",
+            "--llm-config",
+            config.to_str().unwrap(),
+        ],
+    )
     .await;
-    f.doc = decision_ontology();
-    f.create().await;
+    let plugins: Value = f
+        .client
+        .get(f.url("plugins"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(plugins, json!({"plugins":["editorial.guard"]}));
 
     // 1. Policy guide returns active rubrics & never leaks API keys.
     let guide: Value = f
         .client
-        .get(f.url("policy/guide"))
+        .get(f.url("plugins/editorial.guard/guide"))
         .send()
         .await
         .unwrap()
@@ -214,14 +264,24 @@ async fn two_stage_decision_gate_feedback_llm_explain_and_guide() {
     assert_eq!(guide["configured"], true);
     assert_eq!(guide["decision_model"], "decision-judge-v1");
     assert_eq!(guide["feedback_model"], "luna-mini");
-    assert!(guide["markdown"].as_str().unwrap().contains("Zero-Context Executive Decision Brief"));
+    assert!(
+        guide["markdown"]
+            .as_str()
+            .unwrap()
+            .contains("Zero-Context Executive Decision Brief")
+    );
     let guide_text = guide.to_string();
     assert!(!guide_text.contains("sk-secret-decision-key"));
     assert!(!guide_text.contains("sk-secret-feedback-key"));
 
-    // Also reachable over JSON-RPC `policy.guide`
-    let rpc_guide = f.rpc("policy.guide", json!({})).await;
-    assert_eq!(rpc_guide["decision_model"], "decision-judge-v1");
+    // The read-only RPC returns the same guide as HTTP.
+    let rpc_guide = f
+        .rpc(
+            "plugin.query",
+            json!({"plugin_id":"editorial.guard","name":"guide","params":{}}),
+        )
+        .await;
+    assert_eq!(rpc_guide, guide);
 
     let task_id = f
         .create_node(
@@ -247,7 +307,10 @@ async fn two_stage_decision_gate_feedback_llm_explain_and_guide() {
     let err: Value = rejected.json().await.unwrap();
     assert_eq!(err["error"]["data"]["code"], "forbidden");
     let msg = err["error"]["message"].as_str().unwrap();
-    assert!(msg.contains("ENG-999"), "expected failed criterion in error: {msg}");
+    assert!(
+        msg.contains("ENG-999"),
+        "expected failed criterion in error: {msg}"
+    );
     assert!(
         msg.contains("Suggested opening:"),
         "expected feedback LLM rewrite hint in error: {msg}"
@@ -266,7 +329,10 @@ async fn two_stage_decision_gate_feedback_llm_explain_and_guide() {
         }),
     ))
     .await;
-    let obligation_id = opened["results"][0]["node_id"].as_str().unwrap().to_string();
+    let obligation_id = opened["results"][0]["node_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
     assert_eq!(mock_state.decision_calls.load(Ordering::SeqCst), 2);
     assert_eq!(
         mock_state.feedback_calls.load(Ordering::SeqCst),
@@ -277,7 +343,7 @@ async fn two_stage_decision_gate_feedback_llm_explain_and_guide() {
     // 4. Explain with zero context hits feedback LLM, returns decoded brief, and caches on 2nd call.
     let exp1: Value = f
         .client
-        .post(f.url(&format!("decisions/{obligation_id}/explain")))
+        .post(f.url(&format!("plugins/editorial.guard/explain/{obligation_id}")))
         .header("Plug-RPC", "1")
         .json(&json!({}))
         .send()
@@ -288,13 +354,18 @@ async fn two_stage_decision_gate_feedback_llm_explain_and_guide() {
         .unwrap();
     assert_eq!(exp1["cached"], false);
     assert_eq!(exp1["model"], "luna-mini");
-    assert!(exp1["summary"].as_str().unwrap().contains("connection pool"));
+    assert!(
+        exp1["summary"]
+            .as_str()
+            .unwrap()
+            .contains("connection pool")
+    );
     assert_eq!(exp1["references_decoded"][0]["ref_id"], "PR #404");
     assert_eq!(mock_state.explain_calls.load(Ordering::SeqCst), 1);
 
     let exp2: Value = f
         .client
-        .post(f.url(&format!("decisions/{obligation_id}/explain")))
+        .post(f.url(&format!("plugins/editorial.guard/explain/{obligation_id}")))
         .header("Plug-RPC", "1")
         .json(&json!({}))
         .send()
@@ -308,7 +379,7 @@ async fn two_stage_decision_gate_feedback_llm_explain_and_guide() {
 
     let exp3: Value = f
         .client
-        .post(f.url(&format!("decisions/{obligation_id}/explain")))
+        .post(f.url(&format!("plugins/editorial.guard/explain/{obligation_id}")))
         .header("Plug-RPC", "1")
         .json(&json!({"refresh": true}))
         .send()
@@ -374,22 +445,43 @@ exit 1
     perms.set_mode(0o755);
     fs::set_permissions(&fake_paseo, perms).unwrap();
 
-    let mut f = Fixture::start(Config {
-        allow_anonymous_loopback: true,
-        paseo: PaseoConfig {
-            enabled: true,
-            bin: Some(fake_paseo),
-        },
-        ..Default::default()
-    })
+    let f = Fixture::start(
+        tmp.path(),
+        &[
+            "--allow-anonymous-loopback",
+            "--no-editorial-guard",
+            "--paseo-bin",
+            fake_paseo.to_str().unwrap(),
+        ],
+    )
     .await;
-    f.doc = decision_ontology();
-    f.create().await;
+
+    let plugins: Value = f
+        .client
+        .get(f.url("plugins"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(plugins, json!({"plugins":["paseo.bridge"]}));
+    assert_eq!(
+        f.client
+            .get(f.url("plugins/editorial.guard/guide"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        404
+    );
 
     // Create DevOps (root) -> Infrastructure (child) -> task -> assigned to offline worker,
     // while DevOps has live coordinator agent_manager!
     let ops = f.create_node("project", json!({"name": "DevOps"})).await;
-    let infra = f.create_node("project", json!({"name": "Infrastructure"})).await;
+    let infra = f
+        .create_node("project", json!({"name": "Infrastructure"}))
+        .await;
     let offline_agent = f
         .create_node(
             "agent",
@@ -436,7 +528,7 @@ exit 1
     // Route should detect primary worker is offline and fall back up parent_project to DevOps Coordinator!
     let route: Value = f
         .client
-        .get(f.url(&format!("paseo/route/{oid}")))
+        .get(f.url(&format!("plugins/paseo.bridge/route/{oid}")))
         .send()
         .await
         .unwrap()
@@ -449,10 +541,25 @@ exit 1
     assert_eq!(route["resolution"]["paseo_agent_id"], "paseo-coord-live");
     assert_eq!(route["resolution"]["agent_name"], "DevOps Coordinator");
 
+    assert_eq!(
+        f.rpc(
+            "plugin.query",
+            json!({"plugin_id":"paseo.bridge","name":"route","params":{"obligation_id":oid}})
+        )
+        .await,
+        route
+    );
+    let agents = f
+        .rpc(
+            "plugin.query",
+            json!({"plugin_id":"paseo.bridge","name":"agents","params":{}}),
+        )
+        .await;
+    assert_eq!(agents["agents"].as_array().unwrap().len(), 2);
     // Attempting to deliver to the closed agent must fail cleanly (409/412).
     let bad_deliver = f
         .client
-        .post(f.url("paseo/deliver"))
+        .post(f.url("plugins/paseo.bridge/deliver"))
         .header("Plug-RPC", "1")
         .json(&json!({
             "paseo_agent_id": "paseo-worker-offline",
@@ -469,7 +576,7 @@ exit 1
     // Delivering to the live coordinator succeeds and records a receipt!
     let delivered: Value = f
         .client
-        .post(f.url("paseo/deliver"))
+        .post(f.url("plugins/paseo.bridge/deliver"))
         .header("Plug-RPC", "1")
         .json(&json!({
             "paseo_agent_id": "paseo-coord-live",
@@ -496,7 +603,7 @@ exit 1
     // Subsequent route query shows the recorded receipt!
     let route_after: Value = f
         .client
-        .get(f.url(&format!("paseo/route/{oid}")))
+        .get(f.url(&format!("plugins/paseo.bridge/route/{oid}")))
         .send()
         .await
         .unwrap()

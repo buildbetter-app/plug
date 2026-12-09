@@ -68,7 +68,7 @@ it("organizes projects and subprojects hierarchically with expandable milestones
   const nav = screen.getByRole("navigation", { name: "Workspace" });
 
   // Subproject Identity is nested under Runtime and defaults expanded; toggling Runtime collapses it.
-  expect(within(nav).getByRole("button", { name: "Identity" })).toBeTruthy();
+  expect(await within(nav).findByRole("button", { name: "Identity" })).toBeTruthy();
   fireEvent.click(within(nav).getByRole("button", { name: "Toggle Runtime" }));
   expect(within(nav).queryByRole("button", { name: "Identity" })).toBeNull();
   fireEvent.click(within(nav).getByRole("button", { name: "Toggle Runtime" }));

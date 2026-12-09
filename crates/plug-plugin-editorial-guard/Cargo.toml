@@ -1,0 +1,15 @@
+[package]
+name = "plug-plugin-editorial-guard"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+plug-kernel.workspace = true
+plug-model.workspace = true
+plug-net = { path = "../plug-net" }
+plug-plugin-api.workspace = true
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
+serde.workspace = true
+serde_json.workspace = true

@@ -1,5 +1,6 @@
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
+import { PlugError } from "../api/plugClient";
 import type { Edge } from "../api/types";
 import {
   decisionItems,
@@ -64,6 +65,33 @@ describe("queue model", () => {
 });
 
 describe("Decisions view", () => {
+  it("shows extension controls only after discovery and quietly handles a missing mount", async () => {
+    const w = await demoWork();
+    const missing = new PlugError("plugin not registered", "not_found", 404);
+    const route = vi.spyOn(w.client, "paseoRoute").mockResolvedValue({
+      available: true, resolution: { status: "unbound", source: "none", fallback_used: false, reason: "Unbound" },
+      deliveries: [], live_agents: [],
+    });
+    const explain = vi.spyOn(w.client, "explainDecision").mockRejectedValue(missing);
+    const { rerenderWork } = renderWork(w, <Decisions />);
+    const r = await reader(REDIS);
+    expect(route).not.toHaveBeenCalled();
+    expect(within(r).queryByLabelText("Paseo agent routing")).toBeNull();
+    expect(within(r).queryByRole("button", { name: /Explain for me/ })).toBeNull();
+
+    rerenderWork({ ...w, plugins: ["paseo.bridge", "editorial.guard"] });
+    expect(await within(r).findByLabelText("Paseo agent routing")).toBeTruthy();
+    route.mockRejectedValueOnce(missing);
+    fireEvent.click(within(r).getByRole("button", { name: "Refresh Paseo agents" }));
+    fireEvent.click(within(r).getByRole("button", { name: /Explain for me/ }));
+    await waitFor(() => {
+      expect(within(r).queryByLabelText("Paseo agent routing")).toBeNull();
+      expect(within(r).queryByRole("button", { name: /Explain for me/ })).toBeNull();
+    });
+    expect(explain).toHaveBeenCalledTimes(1);
+    expect(screen.queryByText("plugin not registered")).toBeNull();
+  });
+
   it("lands on the most urgent decision and shows its context without a drawer", async () => {
     const w = await demoWork();
     renderWork(w, <Decisions />);

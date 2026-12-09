@@ -81,8 +81,11 @@ pub enum Command {
     /// Open obligations and record attestations.
     #[command(subcommand)]
     Obligation(Obligation),
-    /// Inspect proactive writing policies and rubrics enforced on this space.
+    /// Discover extensions and run read-only plugin queries.
     #[command(subcommand)]
+    Plugin(Plugin),
+    // Compatibility spelling for clients that already use "policy guide".
+    #[command(subcommand, hide = true)]
     Policy(Policy),
     /// Plan and apply ontology changes.
     #[command(subcommand)]
@@ -116,6 +119,16 @@ pub enum Command {
 
 fn parse_json(s: &str) -> Result<Value, String> {
     serde_json::from_str(s).map_err(|e| e.to_string())
+}
+#[derive(Subcommand)]
+pub enum Plugin {
+    List,
+    Query {
+        plugin_id: String,
+        name: String,
+        #[arg(long, value_parser=parse_json, default_value="{}")]
+        params: Value,
+    },
 }
 #[derive(Subcommand)]
 pub enum Policy {

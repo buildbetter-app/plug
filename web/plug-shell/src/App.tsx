@@ -449,6 +449,7 @@ function Shell({
   const [graph, setGraph] = useState<Graph | null>(null),
     [status, setStatus] = useState<LiveStatus>("Connecting"),
     [error, setError] = useState(""),
+    [plugins, setPlugins] = useState<string[]>([]),
     [spaces, setSpaces] = useState<string[]>([client.space]);
   const [modal, setModal] = useState<"" | "surface" | "create">(""),
     [newType, setNewType] = useState("task"),
@@ -574,6 +575,11 @@ function Shell({
     }
     refresh.current = schedule;
     void sync();
+    client.plugins().then(({ plugins }) => {
+      if (active) setPlugins(plugins);
+    }).catch(() => {
+      if (active) setPlugins([]);
+    });
     client
       .spaces()
       .then((data) => {
@@ -693,6 +699,7 @@ function Shell({
         client,
         graph,
         session,
+        plugins,
         project: activeProject,
         milestone: activeMilestone,
         run,
@@ -1217,7 +1224,7 @@ function Shell({
 export default function App() {
   const query = new URLSearchParams(location.search);
   const [discovered, setDiscovered] = useState<string[]>([]);
-  const [space, setSpace] = useState(query.get("space") || "buildbetter-eng"),
+  const [space, setSpace] = useState(query.get("space") || ""),
     [demo, setDemo] = useState(query.get("demo") === "1"),
     [client, setClient] = useState<PlugClient | null>(null),
     [failure, setFailure] = useState("");
@@ -1229,10 +1236,11 @@ export default function App() {
     async function connect() {
       if (demo) {
         const { Demo } = await import("./api/demo");
-        if (active) setClient(new PlugClient(space, new Demo()));
+        const id = space || "demo";
+        if (active) setClient(new PlugClient(id, new Demo(id)));
         return;
       }
-      let id = space;
+      let id = space || "default";
       try {
         const res = await fetch("/healthz", {
           credentials: "same-origin",

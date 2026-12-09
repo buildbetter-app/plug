@@ -6,6 +6,7 @@ import type { StepRequest } from "./components/AuthGate";
 export interface Work {
   client: PlugClient;
   graph: Graph;
+  plugins: readonly string[];
   session: Session;
   /** Active workspace scope (project / milestone IDs, or ""). */
   project: string;

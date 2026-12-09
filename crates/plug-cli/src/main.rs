@@ -21,13 +21,8 @@ struct Cli {
         global = true
     )]
     server: String,
-    #[arg(
-        long,
-        env = "PLUG_SPACE",
-        default_value = "buildbetter-eng",
-        global = true
-    )]
-    space: String,
+    #[arg(long, env = "PLUG_SPACE", global = true)]
+    space: Option<String>,
     /// Bearer credential (env: PLUG_TOKEN).
     #[arg(long, global = true, conflicts_with = "token_file")]
     token: Option<String>,
@@ -67,7 +62,14 @@ impl Cli {
                 Err(error) => return Err(error.into()),
             },
         };
-        let mut client = PlugClient::new(&self.server, &self.space, token)?;
+        let mut client = PlugClient::new(
+            &self.server,
+            self.space.as_deref().unwrap_or("discovery"),
+            token,
+        )?;
+        if self.space.is_none() && !matches!(self.command, Command::Health) {
+            client.select_only_space().await?;
+        }
         if let Some(key) = self.idempotency_key {
             client = client.with_idempotency_key(key);
         }

@@ -267,7 +267,7 @@ export interface RpcMethods {
   "crdt.snapshot": [{ node_id: string; field: string }, { snapshot: number[] }];
   "rail.plan": [{ candidate_ontology: Ontology }, Plan];
   "rail.apply": [{ plan: Plan; idempotency_key?: string }, Commit];
-  "policy.guide": [{}, PolicyGuide];
+  "plugin.query": [{ plugin_id: string; name: string; params: Fields }, unknown];
 }
 export interface PaseoAgentInfo {
   id: string;

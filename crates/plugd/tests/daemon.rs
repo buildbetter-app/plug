@@ -1,45 +1,13 @@
+mod common;
+use common::launch;
 use reqwest::{Client, StatusCode};
 use serde_json::{Value, json};
-use std::{
-    fs, net::SocketAddr, os::unix::fs::PermissionsExt, path::Path, process::Stdio, time::Duration,
-};
+use std::{fs, os::unix::fs::PermissionsExt, time::Duration};
 use tokio::{
-    io::{AsyncBufReadExt, BufReader},
     process::{Child, Command},
     time::timeout,
 };
 
-async fn launch(dir: &Path) -> (Child, String) {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_plugd"))
-        .env_clear()
-        .env("PLUG_LISTEN", "127.0.0.1:0")
-        .env("PLUG_SQLITE", dir.join("plug.db"))
-        .arg("--bootstrap-space")
-        .arg("daemon-test")
-        .arg("--bootstrap-ontology")
-        .arg(dir.join("ontology.json"))
-        .arg("--bootstrap-admin-token-file")
-        .arg(dir.join("admin.key"))
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .unwrap();
-    let mut stderr = BufReader::new(child.stderr.take().unwrap()).lines();
-    let ready = timeout(Duration::from_secs(20), stderr.next_line())
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
-    let addr: SocketAddr = ready
-        .strip_prefix("plugd listening on ")
-        .unwrap_or_else(|| panic!("unexpected startup message: {ready}"))
-        .parse()
-        .unwrap();
-    assert!(addr.ip().is_loopback() && addr.port() != 0);
-    (child, format!("http://{addr}"))
-}
 async fn shutdown(mut child: Child, signal: &str) {
     let status = Command::new("kill")
         .args([signal, &child.id().unwrap().to_string()])
@@ -64,7 +32,7 @@ async fn bootstrap_admin_is_private_durable_and_shutdown_drains_live_sse() {
         r#"{"format":"plug.ontology/2","version":1}"#,
     )
     .unwrap();
-    let (child, url) = launch(dir.path()).await;
+    let (child, url) = launch(dir.path(), &[]).await;
     let path = dir.path().join("admin.key");
     assert_eq!(
         fs::metadata(&path).unwrap().permissions().mode() & 0o777,
@@ -101,7 +69,7 @@ async fn bootstrap_admin_is_private_durable_and_shutdown_drains_live_sse() {
     shutdown(child, "-TERM").await;
     assert!(events.chunk().await.unwrap().is_none());
 
-    let (child, url) = launch(dir.path()).await;
+    let (child, url) = launch(dir.path(), &[]).await;
     assert!(
         contents == fs::read_to_string(path).unwrap(),
         "restart replaced bootstrap credential"

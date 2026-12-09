@@ -6,7 +6,7 @@ use std::{fs, process::Command};
 use support::*;
 
 fn client(m: &Mock) -> PlugClient {
-    PlugClient::new(&m.url, "buildbetter-eng", Some("secret".into())).unwrap()
+    PlugClient::new(&m.url, "test-space", Some("secret".into())).unwrap()
 }
 fn error(retry: bool) -> Value {
     json!({"code":"write_conflict","message":"busy","hint":"read again","retryable":retry,"retry_after_ms":1,"details":{"rev":7}})
@@ -52,7 +52,7 @@ async fn read_retries_503_without_credentials_and_stops_after_three_attempts() {
         .map(|_| Reply::Raw(503, "text/plain", b"maintenance".to_vec()))
         .collect();
     let m = Mock::new(replies).await;
-    let c = PlugClient::new(&m.url, "buildbetter-eng", None).unwrap();
+    let c = PlugClient::new(&m.url, "test-space", None).unwrap();
     assert!(matches!(c.space_meta().await,Err(ClientError::Http(s)) if s.as_u16()==503));
     let calls = m.finish();
     assert_eq!(calls.len(), 3);
@@ -109,7 +109,7 @@ async fn rpc_read_helpers_preserve_opaque_values_and_optional_fields() {
         ("node.query",json!({"node_type":"task","index_name":"idx","index_prefix":[0,255],"cursor":{"key":"abc"},"limit":7,"count_only":true})),
         ("node.actions",json!({"node_id":TASK})),("edge.list",json!({"node_id":TASK,"direction":"out"})),
         ("history.list",json!({"after_rev":1,"limit":5})),("crdt.snapshot",json!({"node_id":TASK,"field":"description"})),
-        ("lease.get",json!({"node_id":TASK})),("space.create",json!({"space_id":"buildbetter-eng","ontology":{"format":2},"bootstrap":{"changeset":{"ops":[]}}}))
+        ("lease.get",json!({"node_id":TASK})),("space.create",json!({"space_id":"test-space","ontology":{"format":2},"bootstrap":{"changeset":{"ops":[]}}}))
     ]) {call.rpc(method,params);}
 }
 
@@ -131,7 +131,7 @@ async fn blob_download_transports_raw_bytes() {
     assert_eq!(calls[0].method, "GET");
     assert_eq!(
         calls[0].path,
-        format!("/v1/spaces/buildbetter-eng/blobs/{digest}")
+        format!("/v1/spaces/test-space/blobs/{digest}")
     );
     assert_eq!(calls[0].headers["plug-rpc"], "1");
 }
@@ -514,7 +514,7 @@ async fn upload_attach_and_surface_bundle_use_exact_bytes_and_receipt() {
     ]);
     let calls = m.finish();
     for i in [0, 2] {
-        assert_eq!(calls[i].path, "/v1/spaces/buildbetter-eng/blobs");
+        assert_eq!(calls[i].path, "/v1/spaces/test-space/blobs");
         assert_eq!(calls[i].method, "POST");
         assert_eq!(calls[i].headers["content-type"], "application/octet-stream");
         assert_eq!(calls[i].headers["plug-rpc"], "1");
@@ -641,7 +641,7 @@ async fn events_snapshot_at_head_and_follow_fragmented_sse_as_ndjson() {
     calls[1].rpc("history.list", json!({"after_rev":7,"limit":100}));
     assert_eq!(
         calls[2].path,
-        "/v1/spaces/buildbetter-eng/events?after_rev=8"
+        "/v1/spaces/test-space/events?after_rev=8"
     );
     assert_eq!(calls[2].headers["accept"], "text/event-stream");
 }
@@ -879,7 +879,7 @@ async fn global_output_key_and_dry_run_environment_fallbacks() {
         .env("PLUG_SERVER", &m.url)
         .env_remove("PLUG_TOKEN")
         .env_remove("PLUG_TOKEN_FILE")
-        .env_remove("PLUG_SPACE")
+        .env("PLUG_SPACE", "test-space")
         .env("PLUG_JSON", "1")
         .env("PLUG_IDEMPOTENCY_KEY", "stable-env")
         .env("PLUG_DRY_RUN", "true")
@@ -903,4 +903,37 @@ async fn global_output_key_and_dry_run_environment_fallbacks() {
         json!({"node_id":TASK,"ttl_ms":100}),
         true,
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn extension_discovery_and_read_only_queries() {
+    let m = Mock::new(vec![
+        Reply::Raw(200, "application/json", br#"{"plugins":["sample"]}"#.to_vec()),
+        ok(json!(42)),
+        ok(json!({"mode":"warn"})),
+    ]).await;
+    assert_eq!(m.json(&["plugin", "list"]), json!({"plugins":["sample"]}));
+    assert_eq!(m.json(&["plugin","query","sample","count","--params",r#"{"label":"open"}"#]), json!(42));
+    assert_eq!(m.json(&["policy","guide"]), json!({"mode":"warn"}));
+    let calls = m.finish();
+    assert_eq!(calls[0].method, "GET");
+    assert_eq!(calls[0].path, "/v1/spaces/test-space/plugins");
+    calls[1].rpc("plugin.query", json!({"plugin_id":"sample","name":"count","params":{"label":"open"}}));
+    calls[2].rpc("plugin.query", json!({"plugin_id":"editorial.guard","name":"guide","params":{}}));
+}
+
+#[tokio::test]
+async fn implicit_space_requires_exactly_one_visible_space() {
+    let m = Mock::new(vec![
+        Reply::Raw(200, "application/json", br#"{"spaces":[{"space_id":"inventory"}]}"#.to_vec()),
+        ok(json!({"head_rev":1})),
+        Reply::Raw(200, "application/json", br#"{"spaces":[{"space_id":"one"},{"space_id":"two"}]}"#.to_vec()),
+    ]).await;
+    let mut client = client(&m);
+    client.select_only_space().await.unwrap();
+    client.space_meta().await.unwrap();
+    assert!(client.select_only_space().await.is_err());
+    let calls = m.finish();
+    assert_eq!(calls[0].path, "/v1/spaces");
+    assert_eq!(calls[1].path, "/v1/spaces/inventory/rpc");
 }

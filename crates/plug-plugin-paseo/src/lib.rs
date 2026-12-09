@@ -1,8 +1,10 @@
-use super::*;
-use plug_kernel::QueryRequest;
-use plug_model::{EdgeKindKey, Endpoint, Node, NodeId, TypeKey};
-use plug_plugin_api::{Clock, SystemClock};
+use async_trait::async_trait;
+use plug_kernel::{Kernel, QueryRequest};
+use plug_model::{ApiError, EdgeKindKey, Endpoint, ErrorCode, Node, NodeId, SpaceId, TypeKey};
+use plug_net::{PluginExtension, PluginQueryContext, PluginRequestContext};
+use plug_plugin_api::{ActorContext, Clock, SystemClock};
 use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, HashSet, VecDeque},
     path::PathBuf,
@@ -11,6 +13,8 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::process::Command;
+
+pub const PLUGIN_ID: &str = "paseo.bridge";
 
 const CACHE_TTL: Duration = Duration::from_secs(5);
 const LIST_TIMEOUT: Duration = Duration::from_secs(10);
@@ -56,10 +60,7 @@ pub struct PaseoAgent {
 
 impl PaseoAgent {
     pub fn is_reachable(&self) -> bool {
-        matches!(
-            self.status.as_str(),
-            "idle" | "running" | "initializing"
-        )
+        matches!(self.status.as_str(), "idle" | "running" | "initializing")
     }
 }
 
@@ -274,8 +275,8 @@ struct CandidateBinding {
 }
 
 async fn collect_candidates(
-    app: &Server,
-    actor: &plug_plugin_api::ActorContext,
+    kernel: &Kernel,
+    actor: &ActorContext,
     space: &SpaceId,
     obligation: &Node,
     target_id: Option<NodeId>,
@@ -299,14 +300,13 @@ async fn collect_candidates(
 
     // 1. Target task's `assigned_to` agent.
     if let Some(tid) = target_id
-        && let Ok(edges) = app
-            .kernel
+        && let Ok(edges) = kernel
             .list_edges_out(actor, space, tid, Some(&EdgeKindKey::from("assigned_to")))
             .await
     {
         for e in edges {
             if let Endpoint::Local(aid) = e.to
-                && let Ok(node) = app.kernel.get_node(actor, space, aid).await
+                && let Ok(node) = kernel.get_node(actor, space, aid).await
                 && node.node_type.as_str() == "agent"
             {
                 push_agent("task_assignee", node);
@@ -315,8 +315,10 @@ async fn collect_candidates(
     }
 
     // 2. Obligation creator matching an `agent` node (by actor id or principal node id).
-    if let Ok(page) = app
-        .kernel
+    let creator = obligation.created_by.as_str();
+    let subject = creator.rsplit(':').next().unwrap_or(creator);
+    let mut cursor = None;
+    while let Ok(page) = kernel
         .query_nodes(
             actor,
             space,
@@ -324,28 +326,25 @@ async fn collect_candidates(
                 node_type: Some(TypeKey::from("agent")),
                 index_name: None,
                 index_prefix: Vec::new(),
-                cursor: None,
+                cursor,
                 limit: 200,
                 count_only: false,
             },
         )
         .await
     {
-        let creator = obligation.created_by.as_str();
         for node in page.nodes {
-            if node.id.to_string() == creator
-                || creator.ends_with(&format!(":{}", node.id))
-                || field_str(&node, "paseo_agent_id").is_some_and(|pid| creator.contains(pid))
-            {
+            if node.id.as_str() == subject || field_str(&node, "paseo_agent_id") == Some(subject) {
                 push_agent("obligation_creator", node);
             }
         }
+        let Some(next) = page.next_cursor else { break };
+        cursor = Some(next);
     }
 
     // 3. Target's project (and parent_project ancestors) `agent_manager` coordinator.
     if let Some(tid) = target_id
-        && let Ok(proj_edges) = app
-            .kernel
+        && let Ok(proj_edges) = kernel
             .list_edges_out(actor, space, tid, Some(&EdgeKindKey::from("in_project")))
             .await
     {
@@ -361,23 +360,26 @@ async fn collect_candidates(
             if !visited_projects.insert(pid) {
                 continue;
             }
-            if let Ok(mgr_edges) = app
-                .kernel
+            if let Ok(mgr_edges) = kernel
                 .list_edges_out(actor, space, pid, Some(&EdgeKindKey::from("agent_manager")))
                 .await
             {
                 for e in mgr_edges {
                     if let Endpoint::Local(aid) = e.to
-                        && let Ok(node) = app.kernel.get_node(actor, space, aid).await
+                        && let Ok(node) = kernel.get_node(actor, space, aid).await
                         && node.node_type.as_str() == "agent"
                     {
                         push_agent("project_coordinator", node);
                     }
                 }
             }
-            if let Ok(parent_edges) = app
-                .kernel
-                .list_edges_out(actor, space, pid, Some(&EdgeKindKey::from("parent_project")))
+            if let Ok(parent_edges) = kernel
+                .list_edges_out(
+                    actor,
+                    space,
+                    pid,
+                    Some(&EdgeKindKey::from("parent_project")),
+                )
                 .await
             {
                 for e in parent_edges {
@@ -478,77 +480,176 @@ fn resolve_from_candidates(
     }
 }
 
-pub(super) async fn agents(
-    State(app): State<App>,
-    Path(space_raw): Path<String>,
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    headers: HeaderMap,
-) -> Result<Json<Value>, HttpError> {
-    let space = SpaceId::parse(space_raw)?;
-    let _actor = app.actor(&space, peer, &headers).await?;
-    if !app.paseo.is_configured() {
-        return Ok(Json(json!({
-            "available": false,
-            "agents": [],
-            "error": "Paseo CLI not configured"
-        })));
+#[async_trait]
+impl PluginExtension for PaseoBridge {
+    fn plugin_id(&self) -> &str {
+        PLUGIN_ID
     }
-    match app.paseo.list_agents(false).await {
-        Ok(agents) => Ok(Json(json!({
-            "available": true,
-            "agents": agents
-        }))),
-        Err(err) => Ok(Json(json!({
-            "available": false,
-            "agents": [],
-            "error": err
-        }))),
+
+    async fn http(&self, ctx: PluginRequestContext<'_>) -> Result<Value, ApiError> {
+        let path: Vec<_> = ctx.path.split('/').collect();
+        match (ctx.method.as_str(), path.as_slice()) {
+            ("GET", ["agents"]) => Ok(self.agents().await),
+            ("GET", ["route", id]) => {
+                self.route_decision(ctx.kernel, ctx.actor, ctx.space_id, id.parse()?)
+                    .await
+            }
+            ("POST", ["deliver"]) => {
+                let body = serde_json::from_slice(&ctx.body).map_err(|e| {
+                    ApiError::new(
+                        ErrorCode::InvalidRequest,
+                        format!("invalid delivery request: {e}"),
+                    )
+                })?;
+                self.deliver(ctx.kernel, ctx.actor, ctx.space_id, body)
+                    .await
+            }
+            _ => Err(ApiError::new(ErrorCode::NotFound, "unknown plugin route")),
+        }
+    }
+
+    async fn query(&self, ctx: PluginQueryContext<'_>) -> Result<Value, ApiError> {
+        match ctx.name {
+            "agents" => Ok(self.agents().await),
+            "route" => {
+                let id = ctx.params["obligation_id"].as_str().ok_or_else(|| {
+                    ApiError::new(ErrorCode::InvalidRequest, "expected obligation_id")
+                })?;
+                self.route_decision(ctx.kernel, ctx.actor, ctx.space_id, id.parse()?)
+                    .await
+            }
+            _ => Err(ApiError::new(ErrorCode::NotFound, "unknown plugin query")),
+        }
     }
 }
 
-pub(super) async fn route_decision(
-    State(app): State<App>,
-    Path((space_raw, obligation_raw)): Path<(String, String)>,
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    headers: HeaderMap,
-) -> Result<Json<Value>, HttpError> {
-    let space = SpaceId::parse(space_raw)?;
-    let actor = app.actor(&space, peer, &headers).await?;
-    let obligation_id: NodeId = obligation_raw.parse()?;
-    let obligation = app
-        .kernel
-        .get_node(&actor, &space, obligation_id)
-        .await?;
-    let target_id = field_str(&obligation, "target_node_id")
-        .and_then(|s| s.parse::<NodeId>().ok());
-    let candidates = collect_candidates(&app, &actor, &space, &obligation, target_id).await;
+impl PaseoBridge {
+    async fn agents(&self) -> Value {
+        match self.list_agents(false).await {
+            Ok(agents) => json!({"available": true, "agents": agents}),
+            Err(error) => json!({"available": false, "agents": [], "error": error}),
+        }
+    }
 
-    let (available, live_agents, error) = match app.paseo.list_agents(false).await {
-        Ok(list) => (true, list, None),
-        Err(err) => (false, Vec::new(), Some(err)),
-    };
-    let resolution = resolve_from_candidates(&candidates, &live_agents);
-    let deliveries = app.paseo.receipts_for(
-        &space,
-        Some(&obligation_id.to_string()),
-        target_id.as_ref().map(|t| t.to_string()).as_deref(),
-    );
-    let active_agents: Vec<&PaseoAgent> = live_agents
-        .iter()
-        .filter(|a| a.is_reachable() && !a.background)
-        .collect();
+    async fn route_decision(
+        &self,
+        kernel: &Kernel,
+        actor: &ActorContext,
+        space: &SpaceId,
+        obligation_id: NodeId,
+    ) -> Result<Value, ApiError> {
+        let obligation = kernel.get_node(actor, space, obligation_id).await?;
+        let target_id =
+            field_str(&obligation, "target_node_id").and_then(|s| s.parse::<NodeId>().ok());
+        let candidates = collect_candidates(kernel, actor, space, &obligation, target_id).await;
 
-    Ok(Json(json!({
-        "available": available,
-        "error": error,
-        "resolution": resolution,
-        "deliveries": deliveries,
-        "live_agents": active_agents,
-    })))
+        let (available, live_agents, error) = match self.list_agents(false).await {
+            Ok(list) => (true, list, None),
+            Err(err) => (false, Vec::new(), Some(err)),
+        };
+        let resolution = resolve_from_candidates(&candidates, &live_agents);
+        let deliveries = self.receipts_for(
+            space,
+            Some(&obligation_id.to_string()),
+            target_id.as_ref().map(|t| t.to_string()).as_deref(),
+        );
+        let active_agents: Vec<&PaseoAgent> = live_agents
+            .iter()
+            .filter(|a| a.is_reachable() && !a.background)
+            .collect();
+
+        Ok(json!({
+            "available": available,
+            "error": error,
+            "resolution": resolution,
+            "deliveries": deliveries,
+            "live_agents": active_agents,
+        }))
+    }
+
+    async fn deliver(
+        &self,
+        kernel: &Kernel,
+        actor: &ActorContext,
+        space: &SpaceId,
+        body: DeliverRequest,
+    ) -> Result<Value, ApiError> {
+        let target_id: NodeId = body.target_node_id.parse()?;
+        let target = kernel.get_node(actor, space, target_id).await?;
+        let target_title = field_str(&target, "title")
+            .or_else(|| field_str(&target, "name"))
+            .unwrap_or("Untitled");
+
+        let live_agents = self
+            .list_agents(true)
+            .await
+            .map_err(|e| ApiError::new(ErrorCode::InternalError, e))?;
+        let agent = live_agents
+            .iter()
+            .find(|a| a.id == body.paseo_agent_id)
+            .ok_or_else(|| ApiError::new(ErrorCode::NotFound, "Paseo agent not found"))?;
+        if !agent.is_reachable() {
+            return Err(ApiError::new(
+                ErrorCode::PreconditionFailed,
+                format!(
+                    "Paseo agent '{}' is currently '{}' and cannot accept prompts",
+                    agent.name, agent.status
+                ),
+            ));
+        }
+
+        let prompt = format_delivery_prompt(
+            space,
+            &actor.id.to_string(),
+            &body,
+            target_title,
+            target.rev.0,
+        );
+        let now_ms = SystemClock.now_ms();
+        let receipt_id = ulid::Ulid::new().to_string();
+        let preview: String = prompt.chars().take(180).collect();
+
+        let (status, error, paseo_result) = match self.send_prompt(&agent.id, &prompt).await {
+            Ok(val) => ("sent".to_string(), None, Some(val)),
+            Err(err) => ("failed".to_string(), Some(err), None),
+        };
+
+        let receipt = DeliveryReceipt {
+            id: receipt_id,
+            space_id: space.to_string(),
+            obligation_id: body.obligation_id.clone(),
+            target_node_id: target_id.to_string(),
+            paseo_agent_id: agent.id.clone(),
+            agent_name: if agent.name.is_empty() {
+                agent.short_id.clone()
+            } else {
+                agent.name.clone()
+            },
+            event_kind: body.event_kind.clone(),
+            status: status.clone(),
+            delivered_at_ms: now_ms,
+            message_preview: preview,
+            error: error.clone(),
+        };
+        self.record_receipt(receipt.clone());
+
+        if status == "failed" {
+            return Err(ApiError::new(
+                ErrorCode::InternalError,
+                error.unwrap_or_else(|| "failed to deliver to Paseo agent".into()),
+            )
+            .with_details(json!({ "receipt": receipt })));
+        }
+
+        Ok(json!({
+            "receipt": receipt,
+            "paseo": paseo_result
+        }))
+    }
 }
 
 #[derive(Deserialize)]
-pub(super) struct DeliverRequest {
+struct DeliverRequest {
     paseo_agent_id: String,
     event_kind: String,
     obligation_id: Option<String>,
@@ -557,97 +658,6 @@ pub(super) struct DeliverRequest {
     response: Option<Value>,
     note: Option<String>,
     question: Option<String>,
-}
-
-pub(super) async fn deliver(
-    State(app): State<App>,
-    Path(space_raw): Path<String>,
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    headers: HeaderMap,
-    Json(body): Json<DeliverRequest>,
-) -> Result<Json<Value>, HttpError> {
-    if auth::one(&headers, "plug-rpc")? != Some("1") {
-        return Err(ApiError::new(ErrorCode::Forbidden, "Plug-RPC: 1 required").into());
-    }
-    let space = SpaceId::parse(space_raw)?;
-    let actor = app.actor(&space, peer, &headers).await?;
-    let target_id: NodeId = body.target_node_id.parse()?;
-    let target = app
-        .kernel
-        .get_node(&actor, &space, target_id)
-        .await?;
-    let target_title = field_str(&target, "title")
-        .or_else(|| field_str(&target, "name"))
-        .unwrap_or("Untitled");
-
-    let live_agents = app
-        .paseo
-        .list_agents(true)
-        .await
-        .map_err(|e| ApiError::new(ErrorCode::InternalError, e))?;
-    let agent = live_agents
-        .iter()
-        .find(|a| a.id == body.paseo_agent_id)
-        .ok_or_else(|| missing("Paseo agent not found"))?;
-    if !agent.is_reachable() {
-        return Err(ApiError::new(
-            ErrorCode::PreconditionFailed,
-            format!(
-                "Paseo agent '{}' is currently '{}' and cannot accept prompts",
-                agent.name, agent.status
-            ),
-        )
-        .into());
-    }
-
-    let prompt = format_delivery_prompt(
-        &space,
-        &actor.id.to_string(),
-        &body,
-        target_title,
-        target.rev.0,
-    );
-    let now_ms = SystemClock.now_ms();
-    let receipt_id = ulid::Ulid::new().to_string();
-    let preview: String = prompt.chars().take(180).collect();
-
-    let (status, error, paseo_result) = match app.paseo.send_prompt(&agent.id, &prompt).await {
-        Ok(val) => ("sent".to_string(), None, Some(val)),
-        Err(err) => ("failed".to_string(), Some(err), None),
-    };
-
-    let receipt = DeliveryReceipt {
-        id: receipt_id,
-        space_id: space.to_string(),
-        obligation_id: body.obligation_id.clone(),
-        target_node_id: target_id.to_string(),
-        paseo_agent_id: agent.id.clone(),
-        agent_name: if agent.name.is_empty() {
-            agent.short_id.clone()
-        } else {
-            agent.name.clone()
-        },
-        event_kind: body.event_kind.clone(),
-        status: status.clone(),
-        delivered_at_ms: now_ms,
-        message_preview: preview,
-        error: error.clone(),
-    };
-    app.paseo.record_receipt(receipt.clone());
-
-    if status == "failed" {
-        return Err(ApiError::new(
-            ErrorCode::InternalError,
-            error.unwrap_or_else(|| "failed to deliver to Paseo agent".into()),
-        )
-        .with_details(json!({ "receipt": receipt }))
-        .into());
-    }
-
-    Ok(Json(json!({
-        "receipt": receipt,
-        "paseo": paseo_result
-    })))
 }
 
 fn format_delivery_prompt(
@@ -678,10 +688,7 @@ fn format_delivery_prompt(
             );
         }
         _ => {
-            let label = req
-                .decision_label
-                .as_deref()
-                .unwrap_or("Decision recorded");
+            let label = req.decision_label.as_deref().unwrap_or("Decision recorded");
             lines.push(format!(
                 "[Plug Decision] {actor_id} recorded \"{label}\" on {} (\"{}\", space {}, rev {}):",
                 req.target_node_id, target_title, space, target_rev

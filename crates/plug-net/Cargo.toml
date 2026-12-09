@@ -9,23 +9,20 @@ async-stream = "0.3"
 async-trait.workspace = true
 axum = "0.8"
 base64 = "0.22"
-clap = { version = "4", features = ["derive", "env"] }
-jsonwebtoken = "9.3"
 lol_html = "2"
 plug-kernel.workspace = true
 plug-model.workspace = true
 plug-plugin-api.workspace = true
 plug-std = { path = "../plug-std" }
-plug-store-postgres = { path = "../plug-store-postgres" }
-plug-store-sqlite = { path = "../plug-store-sqlite" }
-reqwest = { version = "0.13", default-features = false, features = ["json", "stream", "rustls"] }
 ring = "0.17"
 serde.workspace = true
 serde_json.workspace = true
-tempfile = "3"
-tokio = { workspace = true, features = ["net", "process", "signal"] }
+tokio.workspace = true
 tower-http = { version = "0.6", features = ["fs"] }
-ulid.workspace = true
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["io-util", "process"] }
+jsonwebtoken = "9.3"
+plug-store-sqlite = { path = "../plug-store-sqlite" }
+reqwest = { version = "0.13", default-features = false, features = ["json", "stream", "rustls"] }
+tempfile = "3"
+tokio = { workspace = true, features = ["net"] }

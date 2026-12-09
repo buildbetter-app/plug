@@ -14,6 +14,7 @@ import type {
 } from "./types";
 
 export class Demo implements DemoTransport {
+  constructor(private readonly space = "demo") {}
   private data = seed();
   private listeners = new Set<(rev: number) => void>();
   private blobs = new Map<string, Blob>();
@@ -108,7 +109,7 @@ export class Demo implements DemoTransport {
     switch (method) {
       case "space.meta":
         return {
-          space_id: "buildbetter-eng",
+          space_id: this.space,
           head_rev: this.rev,
           ontology_rev: this.data.ontology.version,
         };

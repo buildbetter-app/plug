@@ -131,6 +131,7 @@ impl PlugClient {
         let safe = matches!(
             method,
             "space.meta"
+                | "plugin.query"
                 | "space.ontology"
                 | "auth.whoami"
                 | "node.get"
@@ -200,6 +201,36 @@ impl PlugClient {
             Reply::Http(r) => Ok(r),
             Reply::Json(_) => unreachable!(),
         }
+    }
+
+    /// Resolve an omitted CLI space only when the credential identifies exactly one choice.
+    pub async fn select_only_space(&mut self) -> Result<()> {
+        #[derive(Deserialize)]
+        struct Space {
+            space_id: SpaceId,
+        }
+        #[derive(Deserialize)]
+        struct Discovery {
+            spaces: Vec<Space>,
+        }
+
+        let mut url = self.base.clone();
+        url.path_segments_mut()
+            .unwrap()
+            .pop_if_empty()
+            .extend(["v1", "spaces"]);
+        let result: Discovery = self
+            .http(self.request(Method::GET, url), true)
+            .await?
+            .json()
+            .await?;
+        let [space] = result.spaces.as_slice() else {
+            return Err(ClientError::Input(
+                "Select a space with --space or PLUG_SPACE".into(),
+            ));
+        };
+        self.space = space.space_id.clone();
+        Ok(())
     }
 
     pub async fn health(&self) -> Result<Value> {
@@ -300,6 +331,19 @@ impl PlugClient {
         self.rpc("tx.apply", json!({"changeset":changeset,"dry_run":dry_run}))
             .await
     }
+    pub async fn plugins(&self) -> Result<Value> {
+        let req = self.request(Method::GET, self.space_url("plugins"));
+        Ok(self.http(req, true).await?.json().await?)
+    }
+
+    pub async fn plugin_query(&self, plugin_id: &str, name: &str, params: Value) -> Result<Value> {
+        self.rpc(
+            "plugin.query",
+            json!({"plugin_id":plugin_id,"name":name,"params":params}),
+        )
+        .await
+    }
+
     pub async fn plugin_command(
         &self,
         plugin_id: &str,

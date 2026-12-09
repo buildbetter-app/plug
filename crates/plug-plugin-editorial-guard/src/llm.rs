@@ -1,6 +1,11 @@
-use super::*;
-use plug_model::{EdgeKindKey, Endpoint, Node, NodeId, OntologyDocument};
+use crate::PLUGIN_ID;
+use plug_kernel::Kernel;
+use plug_model::{
+    ApiError, Digest, EdgeKindKey, Endpoint, ErrorCode, Node, NodeId, OntologyDocument, SpaceId,
+};
+use plug_plugin_api::ActorContext;
 use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     fmt,
@@ -135,7 +140,7 @@ pub fn effective_rubrics(
     ontology: Option<&OntologyDocument>,
 ) -> Vec<WritingRubric> {
     if let Some(ont) = ontology
-        && let Some(plugin_cfg) = ont.plugins.get(&plug_model::PluginId::from("std.editorial_guard"))
+        && let Some(plugin_cfg) = ont.plugins.get(&plug_model::PluginId::from(PLUGIN_ID))
         && let Some(val) = plugin_cfg.get("rubrics")
         && let Ok(parsed) = serde_json::from_value::<Vec<WritingRubric>>(val.clone())
         && !parsed.is_empty()
@@ -152,11 +157,14 @@ pub fn render_proactive_markdown(rubrics: &[WritingRubric], mode: GuardMode) -> 
     let mut lines = Vec::new();
     lines.push("# Plug Writing Policy Guide".to_string());
     lines.push(String::new());
-    lines.push(format!("Enforcement mode: `{}`", match mode {
-        GuardMode::Enforce => "enforce",
-        GuardMode::Warn => "warn",
-        GuardMode::Disabled => "disabled",
-    }));
+    lines.push(format!(
+        "Enforcement mode: `{}`",
+        match mode {
+            GuardMode::Enforce => "enforce",
+            GuardMode::Warn => "warn",
+            GuardMode::Disabled => "disabled",
+        }
+    ));
     lines.push(String::new());
     for r in rubrics {
         lines.push(format!("## {} (`{}`)", r.title, r.id));
@@ -235,7 +243,9 @@ impl LlmService {
         let http = reqwest::Client::builder()
             .user_agent("plugd/2.0.0")
             .build()
-            .map_err(|e| ApiError::new(ErrorCode::InternalError, format!("HTTP client error: {e}")))?;
+            .map_err(|e| {
+                ApiError::new(ErrorCode::InternalError, format!("HTTP client error: {e}"))
+            })?;
         Ok(Self {
             config,
             http,
@@ -249,7 +259,10 @@ impl LlmService {
         system_prompt: &str,
         user_prompt: &str,
     ) -> Result<Value, String> {
-        let url = format!("{}/chat/completions", endpoint.base_url.trim_end_matches('/'));
+        let url = format!(
+            "{}/chat/completions",
+            endpoint.base_url.trim_end_matches('/')
+        );
         let timeout = Duration::from_millis(endpoint.timeout_ms.max(1_000));
 
         let body_with_format = json!({
@@ -318,7 +331,10 @@ impl LlmService {
             .header("Content-Type", "application/json")
             .json(body);
         if !endpoint.api_key.trim().is_empty() {
-            req = req.header("Authorization", format!("Bearer {}", endpoint.api_key.trim()));
+            req = req.header(
+                "Authorization",
+                format!("Bearer {}", endpoint.api_key.trim()),
+            );
         }
         for (k, v) in &endpoint.extra_headers {
             req = req.header(k.as_str(), v.as_str());
@@ -361,7 +377,11 @@ fn truncate(s: &str, max: usize) -> String {
 }
 
 fn extract_message_content(envelope: &Value) -> Option<String> {
-    let msg = envelope.get("choices")?.as_array()?.first()?.get("message")?;
+    let msg = envelope
+        .get("choices")?
+        .as_array()?
+        .first()?
+        .get("message")?;
     if let Some(s) = msg.get("content").and_then(|v| v.as_str()) {
         return Some(s.to_string());
     }
@@ -398,26 +418,16 @@ pub fn parse_embedded_json(raw: &str) -> Result<Value, String> {
     ))
 }
 
-#[derive(Deserialize, Default)]
-pub(super) struct ExplainRequest {
-    #[serde(default)]
-    refresh: bool,
-}
-
-pub(super) async fn explain_decision(
-    State(app): State<App>,
-    Path((space_raw, obligation_raw)): Path<(String, String)>,
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    headers: HeaderMap,
-    body: Option<Json<ExplainRequest>>,
-) -> Result<Json<Value>, HttpError> {
-    if auth::one(&headers, "plug-rpc")? != Some("1") {
-        return Err(ApiError::new(ErrorCode::Forbidden, "Plug-RPC: 1 required").into());
-    }
-    let space = SpaceId::parse(space_raw)?;
-    let actor = app.actor(&space, peer, &headers).await?;
-    let endpoint = app
-        .llm
+impl LlmService {
+    pub(super) async fn explain_decision(
+        &self,
+        kernel: &Kernel,
+        actor: &ActorContext,
+        space: &SpaceId,
+        obligation_id: NodeId,
+        refresh: bool,
+    ) -> Result<Value, ApiError> {
+        let endpoint = self
         .config
         .effective_feedback_endpoint()
         .ok_or_else(|| {
@@ -428,171 +438,167 @@ pub(super) async fn explain_decision(
         })?
         .clone();
 
-    let obligation_id: NodeId = obligation_raw.parse()?;
-    let obligation = app
-        .kernel
-        .get_node(&actor, &space, obligation_id)
-        .await?;
-    let target_id = obligation
-        .fields
-        .get("target_node_id")
-        .and_then(|v| v.as_str())
-        .and_then(|s| s.parse::<NodeId>().ok());
-    let target = match target_id {
-        Some(tid) => app.kernel.get_node(&actor, &space, tid).await.ok(),
-        None => None,
-    };
+        let obligation = kernel.get_node(actor, space, obligation_id).await?;
+        let target_id = obligation
+            .fields
+            .get("target_node_id")
+            .and_then(|v| v.as_str())
+            .and_then(|s| s.parse::<NodeId>().ok());
+        let target = match target_id {
+            Some(tid) => kernel.get_node(actor, space, tid).await.ok(),
+            None => None,
+        };
 
-    // Gather project lineage, blockers, and recent thread comments.
-    let mut project_path = Vec::new();
-    let mut blockers = Vec::new();
-    let mut blocks = Vec::new();
-    let mut comments = Vec::new();
-    let mut latest_comment_rev = 0u64;
+        // Gather project lineage, blockers, and recent thread comments.
+        let mut project_path = Vec::new();
+        let mut blockers = Vec::new();
+        let mut blocks = Vec::new();
+        let mut comments = Vec::new();
 
-    if let Some(t) = &target {
-        // Project chain
-        if let Ok(edges) = app
-            .kernel
-            .list_edges_out(&actor, &space, t.id, Some(&EdgeKindKey::from("in_project")))
-            .await
-        {
-            let mut cur = edges.into_iter().find_map(|e| match e.to {
-                Endpoint::Local(id) => Some(id),
-                _ => None,
-            });
-            let mut seen = HashSet::new();
-            while let Some(pid) = cur {
-                if !seen.insert(pid) {
-                    break;
-                }
-                if let Ok(pnode) = app.kernel.get_node(&actor, &space, pid).await {
-                    if let Some(name) = pnode.fields.get("name").and_then(|v| v.as_str()) {
-                        project_path.push(name.to_string());
+        if let Some(t) = &target {
+            // Project chain
+            if let Ok(edges) = kernel
+                .list_edges_out(actor, space, t.id, Some(&EdgeKindKey::from("in_project")))
+                .await
+            {
+                let mut cur = edges.into_iter().find_map(|e| match e.to {
+                    Endpoint::Local(id) => Some(id),
+                    _ => None,
+                });
+                let mut seen = HashSet::new();
+                while let Some(pid) = cur {
+                    if !seen.insert(pid) {
+                        break;
                     }
-                    cur = app
-                        .kernel
-                        .list_edges_out(
-                            &actor,
-                            &space,
-                            pid,
-                            Some(&EdgeKindKey::from("parent_project")),
+                    if let Ok(pnode) = kernel.get_node(actor, space, pid).await {
+                        if let Some(name) = pnode.fields.get("name").and_then(|v| v.as_str()) {
+                            project_path.push(name.to_string());
+                        }
+                        cur = kernel
+                            .list_edges_out(
+                                actor,
+                                space,
+                                pid,
+                                Some(&EdgeKindKey::from("parent_project")),
+                            )
+                            .await
+                            .ok()
+                            .and_then(|es| {
+                                es.into_iter().find_map(|e| match e.to {
+                                    Endpoint::Local(id) => Some(id),
+                                    _ => None,
+                                })
+                            });
+                    } else {
+                        break;
+                    }
+                }
+                project_path.reverse();
+            }
+
+            // Blocking relationships
+            let target_ep = Endpoint::Local(t.id);
+            if let Ok(in_b) = kernel
+                .list_edges_in(actor, space, &target_ep, Some(&EdgeKindKey::from("blocks")))
+                .await
+            {
+                for e in in_b.into_iter().take(6) {
+                    if let Ok(n) = kernel.get_node(actor, space, e.from).await {
+                        blockers.push(node_summary(&n));
+                    }
+                }
+            }
+            if let Ok(out_b) = kernel
+                .list_edges_out(actor, space, t.id, Some(&EdgeKindKey::from("blocks")))
+                .await
+            {
+                for e in out_b.into_iter().take(6) {
+                    if let Endpoint::Local(id) = e.to
+                        && let Ok(n) = kernel.get_node(actor, space, id).await
+                    {
+                        blocks.push(node_summary(&n));
+                    }
+                }
+            }
+
+            // Discussion threads & comments
+            if let Ok(threads) = kernel
+                .list_edges_in(
+                    actor,
+                    space,
+                    &target_ep,
+                    Some(&EdgeKindKey::from("discusses")),
+                )
+                .await
+            {
+                for te in threads.into_iter().take(5) {
+                    let thread_ep = Endpoint::Local(te.from);
+                    if let Ok(comment_edges) = kernel
+                        .list_edges_in(
+                            actor,
+                            space,
+                            &thread_ep,
+                            Some(&EdgeKindKey::from("in_thread")),
                         )
                         .await
-                        .ok()
-                        .and_then(|es| {
-                            es.into_iter().find_map(|e| match e.to {
-                                Endpoint::Local(id) => Some(id),
-                                _ => None,
-                            })
-                        });
-                } else {
-                    break;
-                }
-            }
-            project_path.reverse();
-        }
-
-        // Blocking relationships
-        let target_ep = Endpoint::Local(t.id);
-        if let Ok(in_b) = app
-            .kernel
-            .list_edges_in(&actor, &space, &target_ep, Some(&EdgeKindKey::from("blocks")))
-            .await
-        {
-            for e in in_b.into_iter().take(6) {
-                if let Ok(n) = app.kernel.get_node(&actor, &space, e.from).await {
-                    blockers.push(node_summary(&n));
-                }
-            }
-        }
-        if let Ok(out_b) = app
-            .kernel
-            .list_edges_out(&actor, &space, t.id, Some(&EdgeKindKey::from("blocks")))
-            .await
-        {
-            for e in out_b.into_iter().take(6) {
-                if let Endpoint::Local(id) = e.to
-                    && let Ok(n) = app.kernel.get_node(&actor, &space, id).await
-                {
-                    blocks.push(node_summary(&n));
-                }
-            }
-        }
-
-        // Discussion threads & comments
-        if let Ok(threads) = app
-            .kernel
-            .list_edges_in(&actor, &space, &target_ep, Some(&EdgeKindKey::from("discusses")))
-            .await
-        {
-            for te in threads.into_iter().take(5) {
-                let thread_ep = Endpoint::Local(te.from);
-                if let Ok(comment_edges) = app
-                    .kernel
-                    .list_edges_in(&actor, &space, &thread_ep, Some(&EdgeKindKey::from("in_thread")))
-                    .await
-                {
-                    for ce in comment_edges {
-                        if let Ok(c) = app.kernel.get_node(&actor, &space, ce.from).await {
-                            latest_comment_rev = latest_comment_rev.max(c.rev.0);
-                            if let Some(body) = c.fields.get("body").and_then(|v| v.as_str()) {
-                                comments.push((c.created_at_ms, c.created_by.to_string(), body.to_string()));
+                    {
+                        for ce in comment_edges {
+                            if let Ok(c) = kernel.get_node(actor, space, ce.from).await {
+                                if let Some(body) = c.fields.get("body").and_then(|v| v.as_str()) {
+                                    comments.push((
+                                        c.created_at_ms,
+                                        c.created_by.to_string(),
+                                        body.to_string(),
+                                    ));
+                                }
                             }
                         }
                     }
                 }
             }
         }
-    }
-    comments.sort_by_key(|c| c.0);
-    let recent_comments: Vec<Value> = comments
-        .into_iter()
-        .rev()
-        .take(8)
-        .rev()
-        .map(|(_, author, text)| json!({ "author": author, "body": truncate(&text, 1200) }))
-        .collect();
+        comments.sort_by_key(|c| c.0);
+        let recent_comments: Vec<Value> = comments
+            .into_iter()
+            .rev()
+            .take(8)
+            .rev()
+            .map(|(_, author, text)| json!({ "author": author, "body": truncate(&text, 1200) }))
+            .collect();
 
-    let cache_key = format!(
-        "{}:{}:{}:{}:{}",
-        space,
-        obligation.id,
-        obligation.rev.0,
-        target.as_ref().map(|t| t.rev.0).unwrap_or(0),
-        latest_comment_rev
-    );
-    let refresh = body.map(|b| b.0.refresh).unwrap_or(false);
-    if !refresh
-        && let Some(mut cached) = app.llm.get_cached_explanation(&cache_key)
-    {
-        cached.cached = true;
-        return Ok(Json(serde_json::to_value(cached).unwrap_or(Value::Null)));
-    }
+        let context_payload = json!({
+            "project_path": project_path,
+            "obligation": {
+                "id": obligation.id.to_string(),
+                "policy_key": obligation.fields.get("policy_key"),
+                "status": obligation.fields.get("status"),
+                "prompt": obligation.fields.get("prompt"),
+                "response_schema": obligation.fields.get("response_schema"),
+            },
+            "target_task": target.as_ref().map(|t| json!({
+                "id": t.id.to_string(),
+                "type": t.node_type.as_str(),
+                "title": t.fields.get("title").or_else(|| t.fields.get("name")),
+                "state": t.fields.get("state"),
+                "priority": t.fields.get("priority"),
+                "description": t.fields.get("description").and_then(|v| v.as_str()).map(|s| truncate(s, 3000)),
+            })),
+            "blocked_by": blockers,
+            "blocks": blocks,
+            "recent_comments": recent_comments,
+        });
 
-    let context_payload = json!({
-        "project_path": project_path,
-        "obligation": {
-            "id": obligation.id.to_string(),
-            "policy_key": obligation.fields.get("policy_key"),
-            "status": obligation.fields.get("status"),
-            "prompt": obligation.fields.get("prompt"),
-            "response_schema": obligation.fields.get("response_schema"),
-        },
-        "target_task": target.as_ref().map(|t| json!({
-            "id": t.id.to_string(),
-            "type": t.node_type.as_str(),
-            "title": t.fields.get("title").or_else(|| t.fields.get("name")),
-            "state": t.fields.get("state"),
-            "priority": t.fields.get("priority"),
-            "description": t.fields.get("description").and_then(|v| v.as_str()).map(|s| truncate(s, 3000)),
-        })),
-        "blocked_by": blockers,
-        "blocks": blocks,
-        "recent_comments": recent_comments,
-    });
+        // Graph visibility and related nodes may change independently of the obligation revision.
+        let cache_key = format!(
+            "{space}:{}",
+            Digest::of_bytes(context_payload.to_string().as_bytes())
+        );
+        if !refresh && let Some(mut cached) = self.get_cached_explanation(&cache_key) {
+            cached.cached = true;
+            return Ok(json!(cached));
+        }
 
-    let system_prompt = "\
+        let system_prompt = "\
 You are briefing a busy engineering manager who is juggling 15+ projects and has ZERO prior context on this specific decision.\n\
 Translate raw engineering notes, ticket IDs, PR numbers, commit SHAs, and agent jargon into crystal-clear plain English.\n\
 Return ONLY a valid JSON object with these keys:\n\
@@ -602,49 +608,69 @@ Return ONLY a valid JSON object with these keys:\n\
 - \"recommendation\": string (1 concise sentence if a recommendation is clear from the context, otherwise empty string)\n\
 - \"references_decoded\": array of {\"ref_id\": string, \"meaning\": string} (decode any ticket IDs, PR numbers, SHAs, or task IDs mentioned in the context into plain English)";
 
-    let user_prompt = format!(
-        "Summarize this Plug decision for a manager with zero prior context:\n\n{}",
-        serde_json::to_string_pretty(&context_payload).unwrap_or_default()
-    );
+        let user_prompt = format!(
+            "Summarize this Plug decision for a manager with zero prior context:\n\n{}",
+            serde_json::to_string_pretty(&context_payload).unwrap_or_default()
+        );
 
-    let raw = app
-        .llm
-        .chat_json(&endpoint, system_prompt, &user_prompt)
-        .await
-        .map_err(|e| ApiError::new(ErrorCode::InternalError, e))?;
+        let raw = self
+            .chat_json(&endpoint, system_prompt, &user_prompt)
+            .await
+            .map_err(|e| ApiError::new(ErrorCode::InternalError, e))?;
 
-    let mut explanation = DecisionExplanation {
-        summary: raw
-            .get("summary")
-            .and_then(|v| v.as_str())
-            .unwrap_or("Unable to generate summary.")
-            .to_string(),
-        why_now: raw
-            .get("why_now")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string(),
-        options: raw
-            .get("options")
-            .and_then(|v| serde_json::from_value(v.clone()).ok())
-            .unwrap_or_default(),
-        recommendation: raw
-            .get("recommendation")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string(),
-        references_decoded: raw
-            .get("references_decoded")
-            .and_then(|v| serde_json::from_value(v.clone()).ok())
-            .unwrap_or_default(),
-        model: endpoint.model.clone(),
-        cached: false,
-    };
+        let explanation = DecisionExplanation {
+            summary: raw
+                .get("summary")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Unable to generate summary.")
+                .to_string(),
+            why_now: raw
+                .get("why_now")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
+            options: raw
+                .get("options")
+                .and_then(|v| serde_json::from_value(v.clone()).ok())
+                .unwrap_or_default(),
+            recommendation: raw
+                .get("recommendation")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
+            references_decoded: raw
+                .get("references_decoded")
+                .and_then(|v| serde_json::from_value(v.clone()).ok())
+                .unwrap_or_default(),
+            model: endpoint.model.clone(),
+            cached: false,
+        };
 
-    app.llm
-        .put_cached_explanation(cache_key, explanation.clone());
-    explanation.cached = false;
-    Ok(Json(serde_json::to_value(explanation).unwrap_or(Value::Null)))
+        self.put_cached_explanation(cache_key, explanation.clone());
+        Ok(json!(explanation))
+    }
+
+    pub(super) async fn policy_guide_payload(&self, kernel: &Kernel, space: &SpaceId) -> Value {
+        let ont = match kernel.storage().snapshot(space).await {
+            Ok(r) => match r.space_meta().await {
+                Ok(meta) => r.get_ontology(meta.ontology_rev).await.ok().flatten(),
+                Err(_) => None,
+            },
+            Err(_) => None,
+        };
+        let rubrics = effective_rubrics(&self.config, ont.as_ref());
+        let markdown = render_proactive_markdown(&rubrics, self.config.mode);
+        json!({
+            "space_id": space.as_str(),
+            "mode": self.config.mode,
+            "fail_open": self.config.fail_open,
+            "configured": self.config.is_configured(),
+            "decision_model": self.config.effective_decision_endpoint().map(|e| e.model.as_str()),
+            "feedback_model": self.config.effective_feedback_endpoint().map(|e| e.model.as_str()),
+            "rubrics": rubrics,
+            "markdown": markdown,
+        })
+    }
 }
 
 fn node_summary(n: &Node) -> Value {
@@ -656,35 +682,36 @@ fn node_summary(n: &Node) -> Value {
     })
 }
 
-pub(super) async fn policy_guide_payload(app: &Server, space: &SpaceId) -> Value {
-    let ont = match app.kernel.storage().snapshot(space).await {
-        Ok(r) => match r.space_meta().await {
-            Ok(meta) => r.get_ontology(meta.ontology_rev).await.ok().flatten(),
-            Err(_) => None,
-        },
-        Err(_) => None,
-    };
-    let rubrics = effective_rubrics(&app.llm.config, ont.as_ref());
-    let markdown = render_proactive_markdown(&rubrics, app.llm.config.mode);
-    json!({
-        "space_id": space.as_str(),
-        "mode": app.llm.config.mode,
-        "fail_open": app.llm.config.fail_open,
-        "configured": app.llm.config.is_configured(),
-        "decision_model": app.llm.config.effective_decision_endpoint().map(|e| e.model.as_str()),
-        "feedback_model": app.llm.config.effective_feedback_endpoint().map(|e| e.model.as_str()),
-        "rubrics": rubrics,
-        "markdown": markdown,
-    })
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-pub(super) async fn policy_guide(
-    State(app): State<App>,
-    Path(space_raw): Path<String>,
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    headers: HeaderMap,
-) -> Result<Json<Value>, HttpError> {
-    let space = SpaceId::parse(space_raw)?;
-    let _actor = app.actor(&space, peer, &headers).await?;
-    Ok(Json(policy_guide_payload(&app, &space).await))
+    #[test]
+    fn ontology_rubrics_override_config_and_endpoint_credentials_are_redacted() {
+        let config: LlmPolicyConfig = serde_json::from_value(json!({
+            "endpoint": {"model":"shared", "base_url":"http://localhost", "api_key":"private-test-value",
+                         "extra_headers":{"X-Auth":"private-header-value"}}
+        })).unwrap();
+        assert!(config.fail_open);
+        assert_eq!(
+            config.effective_decision_endpoint().unwrap().model,
+            "shared"
+        );
+        assert_eq!(
+            config.effective_feedback_endpoint().unwrap().model,
+            "shared"
+        );
+        let debug = format!("{config:?}");
+        assert!(!debug.contains("private-test-value") && !debug.contains("private-header-value"));
+        let doc: OntologyDocument = serde_json::from_value(json!({
+            "format":"plug.ontology/2", "version":1, "plugins": {
+                "editorial.guard": { "rubrics": [{"id":"custom","title":"Custom","criteria":["State the impact"]}] }
+            }
+        })).unwrap();
+        assert_eq!(effective_rubrics(&config, Some(&doc))[0].id, "custom");
+        assert_eq!(
+            effective_rubrics(&config, None)[0].id,
+            "human_decision_clarity"
+        );
+    }
 }

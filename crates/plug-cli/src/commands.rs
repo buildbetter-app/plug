@@ -465,7 +465,15 @@ pub async fn execute(client: &PlugClient, cmd: Command, dry: bool) -> Result<Val
             .await
         }
         Command::Obligation(cmd) => obligation(client, cmd, dry).await,
-        Command::Policy(Policy::Guide) => Ok(client.rpc("policy.guide", json!({})).await?),
+        Command::Plugin(Plugin::List) => Ok(client.plugins().await?),
+        Command::Plugin(Plugin::Query {
+            plugin_id,
+            name,
+            params,
+        }) => Ok(client.plugin_query(&plugin_id, &name, params).await?),
+        Command::Policy(Policy::Guide) => Ok(client
+            .plugin_query("editorial.guard", "guide", json!({}))
+            .await?),
         Command::Rail(Rail::Plan { ontology, out }) => {
             let plan = client.rail_plan(read_json(&ontology)?).await?;
             if let Some(path) = out {

@@ -2,9 +2,8 @@
 //! so local development authentication sees the actual TCP peer.
 mod auth;
 mod events;
-pub mod llm;
-pub mod paseo;
-pub mod policy_guard;
+mod extension;
+pub use extension::{PluginExtension, PluginQueryContext, PluginRequestContext};
 mod rpc;
 mod web;
 
@@ -17,7 +16,9 @@ use axum::{
 };
 use plug_kernel::Kernel;
 use plug_model::{ApiError, ErrorCode, SpaceId};
-use plug_plugin_api::{AuthenticationPlugin, AuthorizationPlugin, StorageDriver, SystemClock};
+use plug_plugin_api::{
+    AuthenticationPlugin, AuthorizationPlugin, GraphPlugin, HookPlugin, StorageDriver, SystemClock,
+};
 use plug_std::{
     StdBundle,
     auth::{RegisteredPasskey, WebAuthnPresenceService},
@@ -36,8 +37,10 @@ pub struct Config {
     /// Additional trusted bearer verifiers (e.g. a configured OIDC issuer).
     /// Their subjects must have graph principal bindings.
     pub bearer_verifiers: Vec<Arc<dyn AuthenticationPlugin>>,
-    pub paseo: paseo::PaseoConfig,
-    pub llm: llm::LlmPolicyConfig,
+    pub extra_graph_plugins: Vec<Arc<dyn GraphPlugin>>,
+    pub extra_authorization_plugins: Vec<Arc<dyn AuthorizationPlugin>>,
+    pub extra_hook_plugins: Vec<Arc<dyn HookPlugin>>,
+    pub plugin_extensions: Vec<Arc<dyn PluginExtension>>,
 }
 
 impl Default for Config {
@@ -50,8 +53,10 @@ impl Default for Config {
             origin: "http://localhost:7789".into(),
             passkeys: BTreeMap::new(),
             bearer_verifiers: Vec::new(),
-            paseo: paseo::PaseoConfig::default(),
-            llm: llm::LlmPolicyConfig::default(),
+            extra_graph_plugins: Vec::new(),
+            extra_authorization_plugins: Vec::new(),
+            extra_hook_plugins: Vec::new(),
+            plugin_extensions: Vec::new(),
         }
     }
 }
@@ -64,8 +69,7 @@ pub struct Server {
     subjects: BTreeMap<(SpaceId, String), plug_model::ActorId>,
     events: Arc<events::BroadcastHook>,
     sessions: auth::Sessions,
-    paseo: Arc<paseo::PaseoBridge>,
-    llm: Arc<llm::LlmService>,
+    extensions: BTreeMap<String, Arc<dyn PluginExtension>>,
     stopping: tokio::sync::watch::Sender<bool>,
     driver: &'static str,
     web_dir: Option<PathBuf>,
@@ -85,11 +89,18 @@ impl Server {
             .map(|(k, v)| (k.clone(), v.actor_id.clone()))
             .collect();
         let secure_cookie = config.origin.starts_with("https://");
-        let paseo = Arc::new(paseo::PaseoBridge::new(config.paseo));
-        let llm = Arc::new(llm::LlmService::new(config.llm)?);
+        let mut extensions = BTreeMap::new();
+        for extension in config.plugin_extensions {
+            let id = plug_model::PluginId::parse(extension.plugin_id())?;
+            if extensions.insert(id.to_string(), extension).is_some() {
+                return Err(invalid(format!("duplicate plugin extension: {id}")));
+            }
+        }
         let mut authorization = bundle.authorization_plugins();
         authorization.push(Arc::new(auth::HostAuthorization));
-        authorization.push(Arc::new(policy_guard::EditorialGuardPlugin::new(llm.clone())));
+        authorization.extend(config.extra_authorization_plugins);
+        let mut hooks: Vec<Arc<dyn HookPlugin>> = vec![events.clone()];
+        hooks.extend(config.extra_hook_plugins);
         let mut service = None;
         let kernel = Arc::new_cyclic(|weak| {
             let presence = WebAuthnPresenceService::new(
@@ -108,6 +119,7 @@ impl Server {
                 graph.push(p.clone());
                 inner.insert(0, p.clone());
             }
+            graph.extend(config.extra_graph_plugins);
             service = Some(presence);
             let mut authentication: Vec<Arc<dyn AuthenticationPlugin>> = vec![
                 Arc::new(auth::UnboundKeys(bundle.api_key_auth.clone())),
@@ -116,13 +128,7 @@ impl Server {
             if config.allow_anonymous_loopback {
                 authentication.push(bundle.loopback_auth.clone());
             }
-            Kernel::new(
-                store,
-                authentication,
-                authorization.clone(),
-                graph,
-                vec![events.clone()],
-            )
+            Kernel::new(store, authentication, authorization.clone(), graph, hooks)
         });
         Ok(Arc::new(Self {
             kernel,
@@ -133,8 +139,7 @@ impl Server {
             events,
             stopping: tokio::sync::watch::channel(false).0,
             sessions: auth::Sessions::new()?,
-            paseo,
-            llm,
+            extensions,
             driver: config.driver,
             web_dir: config.web_dir,
             secure_cookie,
@@ -167,11 +172,11 @@ impl Server {
             .route("/spaces/{space}/auth/webauthn/verify", post(auth::verify))
             .route("/spaces/{space}/auth/logout", post(auth::logout))
             .route("/spaces/{space}/auth/me", get(auth::me))
-            .route("/spaces/{space}/paseo/agents", get(paseo::agents))
-            .route("/spaces/{space}/paseo/route/{obligation}", get(paseo::route_decision))
-            .route("/spaces/{space}/paseo/deliver", post(paseo::deliver))
-            .route("/spaces/{space}/decisions/{obligation}/explain", post(llm::explain_decision))
-            .route("/spaces/{space}/policy/guide", get(llm::policy_guide))
+            .route("/spaces/{space}/plugins", get(extension::list))
+            .route(
+                "/spaces/{space}/plugins/{plugin_id}/{*path}",
+                get(extension::handle).post(extension::handle),
+            )
             .fallback(|| async { StatusCode::NOT_FOUND })
             .layer(axum::middleware::from_fn(auth::same_origin_write));
         let mut router = Router::new()
