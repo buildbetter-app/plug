@@ -2,6 +2,9 @@
 //! so local development authentication sees the actual TCP peer.
 mod auth;
 mod events;
+pub mod llm;
+pub mod paseo;
+pub mod policy_guard;
 mod rpc;
 mod web;
 
@@ -33,6 +36,8 @@ pub struct Config {
     /// Additional trusted bearer verifiers (e.g. a configured OIDC issuer).
     /// Their subjects must have graph principal bindings.
     pub bearer_verifiers: Vec<Arc<dyn AuthenticationPlugin>>,
+    pub paseo: paseo::PaseoConfig,
+    pub llm: llm::LlmPolicyConfig,
 }
 
 impl Default for Config {
@@ -45,6 +50,8 @@ impl Default for Config {
             origin: "http://localhost:7789".into(),
             passkeys: BTreeMap::new(),
             bearer_verifiers: Vec::new(),
+            paseo: paseo::PaseoConfig::default(),
+            llm: llm::LlmPolicyConfig::default(),
         }
     }
 }
@@ -57,6 +64,8 @@ pub struct Server {
     subjects: BTreeMap<(SpaceId, String), plug_model::ActorId>,
     events: Arc<events::BroadcastHook>,
     sessions: auth::Sessions,
+    paseo: Arc<paseo::PaseoBridge>,
+    llm: Arc<llm::LlmService>,
     stopping: tokio::sync::watch::Sender<bool>,
     driver: &'static str,
     web_dir: Option<PathBuf>,
@@ -76,8 +85,11 @@ impl Server {
             .map(|(k, v)| (k.clone(), v.actor_id.clone()))
             .collect();
         let secure_cookie = config.origin.starts_with("https://");
+        let paseo = Arc::new(paseo::PaseoBridge::new(config.paseo));
+        let llm = Arc::new(llm::LlmService::new(config.llm)?);
         let mut authorization = bundle.authorization_plugins();
         authorization.push(Arc::new(auth::HostAuthorization));
+        authorization.push(Arc::new(policy_guard::EditorialGuardPlugin::new(llm.clone())));
         let mut service = None;
         let kernel = Arc::new_cyclic(|weak| {
             let presence = WebAuthnPresenceService::new(
@@ -121,6 +133,8 @@ impl Server {
             events,
             stopping: tokio::sync::watch::channel(false).0,
             sessions: auth::Sessions::new()?,
+            paseo,
+            llm,
             driver: config.driver,
             web_dir: config.web_dir,
             secure_cookie,
@@ -153,6 +167,11 @@ impl Server {
             .route("/spaces/{space}/auth/webauthn/verify", post(auth::verify))
             .route("/spaces/{space}/auth/logout", post(auth::logout))
             .route("/spaces/{space}/auth/me", get(auth::me))
+            .route("/spaces/{space}/paseo/agents", get(paseo::agents))
+            .route("/spaces/{space}/paseo/route/{obligation}", get(paseo::route_decision))
+            .route("/spaces/{space}/paseo/deliver", post(paseo::deliver))
+            .route("/spaces/{space}/decisions/{obligation}/explain", post(llm::explain_decision))
+            .route("/spaces/{space}/policy/guide", get(llm::policy_guide))
             .fallback(|| async { StatusCode::NOT_FOUND })
             .layer(axum::middleware::from_fn(auth::same_origin_write));
         let mut router = Router::new()

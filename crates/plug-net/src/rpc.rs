@@ -224,6 +224,7 @@ impl Server {
                 ))
             }
             "auth.whoami" => self.who(space, actor).await,
+            "policy.guide" => Ok(llm::policy_guide_payload(self, space).await),
             "node.get" => Ok(json!(
                 kernel
                     .get_node(actor, space, field(params, "node_id")?)

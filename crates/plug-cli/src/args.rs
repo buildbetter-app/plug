@@ -81,6 +81,9 @@ pub enum Command {
     /// Open obligations and record attestations.
     #[command(subcommand)]
     Obligation(Obligation),
+    /// Inspect proactive writing policies and rubrics enforced on this space.
+    #[command(subcommand)]
+    Policy(Policy),
     /// Plan and apply ontology changes.
     #[command(subcommand)]
     Rail(Rail),
@@ -114,6 +117,12 @@ pub enum Command {
 fn parse_json(s: &str) -> Result<Value, String> {
     serde_json::from_str(s).map_err(|e| e.to_string())
 }
+#[derive(Subcommand)]
+pub enum Policy {
+    /// Fetch active natural-language writing policies and rubrics enforced on this space.
+    Guide,
+}
+
 #[derive(Subcommand)]
 pub enum Space {
     Create {

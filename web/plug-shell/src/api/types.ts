@@ -267,6 +267,88 @@ export interface RpcMethods {
   "crdt.snapshot": [{ node_id: string; field: string }, { snapshot: number[] }];
   "rail.plan": [{ candidate_ontology: Ontology }, Plan];
   "rail.apply": [{ plan: Plan; idempotency_key?: string }, Commit];
+  "policy.guide": [{}, PolicyGuide];
+}
+export interface PaseoAgentInfo {
+  id: string;
+  shortId: string;
+  name: string;
+  provider: string;
+  status: string;
+  cwd: string;
+  workspaceId?: string | null;
+  background?: boolean;
+  labels?: Record<string, string>;
+}
+export interface ResponderResolution {
+  status: "live" | "unreachable" | "unbound" | string;
+  source: "task_assignee" | "obligation_creator" | "project_coordinator" | "none" | string;
+  agent_node_id?: string | null;
+  paseo_agent_id?: string | null;
+  agent_name?: string | null;
+  provider?: string | null;
+  paseo_status?: string | null;
+  workspace_id?: string | null;
+  cwd?: string | null;
+  fallback_used: boolean;
+  reason: string;
+}
+export interface PaseoDeliveryReceipt {
+  id: string;
+  space_id: string;
+  obligation_id?: string | null;
+  target_node_id: string;
+  paseo_agent_id: string;
+  agent_name: string;
+  event_kind: string;
+  status: "sent" | "failed" | string;
+  delivered_at_ms: number;
+  message_preview: string;
+  error?: string | null;
+}
+export interface PaseoRouteInfo {
+  available: boolean;
+  error?: string | null;
+  resolution: ResponderResolution;
+  deliveries: PaseoDeliveryReceipt[];
+  live_agents: PaseoAgentInfo[];
+}
+export interface PaseoDeliverPayload {
+  paseo_agent_id: string;
+  event_kind: "decision_attested" | "ask_agent";
+  obligation_id?: string;
+  target_node_id: string;
+  decision_label?: string;
+  response?: Fields;
+  note?: string;
+  question?: string;
+}
+export interface DecisionExplanation {
+  summary: string;
+  why_now: string;
+  options: { label: string; tradeoff: string }[];
+  recommendation: string;
+  references_decoded: { ref_id: string; meaning: string }[];
+  model: string;
+  cached: boolean;
+}
+export interface WritingRubric {
+  id: string;
+  title: string;
+  policy_keys: string[];
+  node_types: string[];
+  criteria: string[];
+  proactive_guidance: string;
+}
+export interface PolicyGuide {
+  space_id: string;
+  mode: "enforce" | "warn" | "disabled";
+  fail_open: boolean;
+  configured: boolean;
+  decision_model?: string | null;
+  feedback_model?: string | null;
+  rubrics: WritingRubric[];
+  markdown: string;
 }
 export type LiveStatus = "Connecting" | "Live" | "Reconnecting" | "Demo";
 export interface DemoTransport {

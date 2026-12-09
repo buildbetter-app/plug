@@ -465,6 +465,7 @@ pub async fn execute(client: &PlugClient, cmd: Command, dry: bool) -> Result<Val
             .await
         }
         Command::Obligation(cmd) => obligation(client, cmd, dry).await,
+        Command::Policy(Policy::Guide) => Ok(client.rpc("policy.guide", json!({})).await?),
         Command::Rail(Rail::Plan { ontology, out }) => {
             let plan = client.rail_plan(read_json(&ontology)?).await?;
             if let Some(path) = out {

@@ -18,13 +18,14 @@ plug-plugin-api.workspace = true
 plug-std = { path = "../plug-std" }
 plug-store-postgres = { path = "../plug-store-postgres" }
 plug-store-sqlite = { path = "../plug-store-sqlite" }
+reqwest = { version = "0.13", default-features = false, features = ["json", "stream", "rustls"] }
 ring = "0.17"
 serde.workspace = true
 serde_json.workspace = true
 tempfile = "3"
-tokio = { workspace = true, features = ["net", "signal"] }
+tokio = { workspace = true, features = ["net", "process", "signal"] }
 tower-http = { version = "0.6", features = ["fs"] }
+ulid.workspace = true
 
 [dev-dependencies]
-reqwest = { version = "0.13", default-features = false, features = ["json", "stream", "rustls"] }
 tokio = { workspace = true, features = ["io-util", "process"] }

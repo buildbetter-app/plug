@@ -501,7 +501,21 @@ function Shell({
               schedule();
             },
             (s) => {
-              if (active) setStatus(s);
+              if (!active) return;
+              setStatus(s);
+              if (s === "Reconnecting" && !client.demo) {
+                client.me().catch((err) => {
+                  if (
+                    active &&
+                    err &&
+                    typeof err === "object" &&
+                    "status" in err &&
+                    (err as { status?: number }).status === 401
+                  ) {
+                    void logout();
+                  }
+                });
+              }
             },
           );
           initialized = true;
