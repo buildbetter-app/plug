@@ -22,6 +22,7 @@ members = [
     "crates/plug-ontology-bb",
     "crates/plug-net",
     "crates/plug-cli",
+    "crates/plug-migrate-v1",
 ]
 
 [workspace.package]

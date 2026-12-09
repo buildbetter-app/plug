@@ -1,0 +1,1152 @@
+{
+  "format": "plug.ontology/2",
+  "version": 1,
+  "traits": {
+    "bb.project_defaults": {
+      "key": "bb.project_defaults",
+      "owner_plugin": "std.cel",
+      "owned_fields": [
+        "archived"
+      ],
+      "allow_direct_write": true
+    }
+  },
+  "node_types": {
+    "human": {
+      "display_name": "Human",
+      "fields_schema": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "email": {
+            "type": "string"
+          },
+          "handle": {
+            "type": "string"
+          },
+          "role": {
+            "enum": [
+              "admin",
+              "member"
+            ]
+          },
+          "active": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "name",
+          "handle",
+          "role",
+          "active"
+        ],
+        "additionalProperties": false
+      },
+      "compose": [
+        {
+          "trait": "std.principal",
+          "config": {
+            "authenticatable": true,
+            "human_presence_capable": true,
+            "active_when": "node.fields.active == true"
+          }
+        }
+      ],
+      "indexes": [
+        {
+          "name": "human_by_handle",
+          "keys": [
+            "fields.handle"
+          ],
+          "unique": true,
+          "sparse": false
+        }
+      ]
+    },
+    "agent": {
+      "display_name": "Agent",
+      "fields_schema": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "role": {
+            "enum": [
+              "coordinator",
+              "worker",
+              "reviewer",
+              "observer"
+            ]
+          },
+          "paseo_agent_id": {
+            "type": "string"
+          },
+          "provider": {
+            "type": "string"
+          },
+          "model": {
+            "type": "string"
+          },
+          "active": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "name",
+          "role",
+          "active"
+        ],
+        "additionalProperties": false
+      },
+      "compose": [
+        {
+          "trait": "std.principal",
+          "config": {
+            "authenticatable": true,
+            "human_presence_capable": false,
+            "active_when": "node.fields.active == true"
+          }
+        }
+      ],
+      "indexes": [
+        {
+          "name": "agent_by_paseo_agent_id",
+          "keys": [
+            "fields.paseo_agent_id"
+          ],
+          "unique": true,
+          "sparse": true
+        }
+      ]
+    },
+    "project": {
+      "display_name": "Project",
+      "fields_schema": {
+        "type": "object",
+        "properties": {
+          "key": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "description": {
+            "type": "string"
+          },
+          "archived": {
+            "type": "boolean",
+            "default": false
+          }
+        },
+        "required": [
+          "key",
+          "name",
+          "archived"
+        ],
+        "additionalProperties": false
+      },
+      "compose": [
+        {
+          "trait": "std.commentable",
+          "config": {}
+        },
+        {
+          "trait": "std.attachable",
+          "config": {}
+        },
+        {
+          "trait": "std.rich_text",
+          "config": {
+            "fields": [
+              "description"
+            ]
+          }
+        },
+        {
+          "trait": "bb.project_defaults",
+          "config": {}
+        }
+      ],
+      "indexes": [
+        {
+          "name": "project_by_key",
+          "keys": [
+            "fields.key"
+          ],
+          "unique": true,
+          "sparse": false
+        }
+      ]
+    },
+    "milestone": {
+      "display_name": "Milestone",
+      "fields_schema": {
+        "type": "object",
+        "properties": {
+          "key": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "description": {
+            "type": "string"
+          },
+          "due_at_ms": {
+            "type": "integer"
+          },
+          "state": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "state"
+        ],
+        "additionalProperties": false
+      },
+      "compose": [
+        {
+          "trait": "std.stateful",
+          "config": {
+            "initial": "planned",
+            "field": "state",
+            "states": {
+              "planned": {
+                "terminal": false
+              },
+              "active": {
+                "terminal": false
+              },
+              "completed": {
+                "terminal": true
+              },
+              "cancelled": {
+                "terminal": true
+              }
+            },
+            "transitions": [
+              {
+                "action": "activate",
+                "from": [
+                  "planned"
+                ],
+                "to": "active"
+              },
+              {
+                "action": "complete",
+                "from": [
+                  "active"
+                ],
+                "to": "completed"
+              },
+              {
+                "action": "cancel",
+                "from": [
+                  "planned",
+                  "active"
+                ],
+                "to": "cancelled"
+              }
+            ]
+          }
+        },
+        {
+          "trait": "std.commentable",
+          "config": {}
+        },
+        {
+          "trait": "std.attachable",
+          "config": {}
+        }
+      ],
+      "indexes": [
+        {
+          "name": "milestone_by_key",
+          "keys": [
+            "fields.key"
+          ],
+          "unique": true,
+          "sparse": true
+        }
+      ]
+    },
+    "task": {
+      "display_name": "Task",
+      "fields_schema": {
+        "type": "object",
+        "properties": {
+          "legacy_id": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "kind": {
+            "enum": [
+              "task",
+              "issue",
+              "bug",
+              "decision",
+              "epic",
+              "spike",
+              "chore"
+            ]
+          },
+          "priority": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 4
+          },
+          "labels": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "description": {
+            "type": "string"
+          },
+          "state": {
+            "type": "string"
+          },
+          "close_reason": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "title",
+          "kind",
+          "priority",
+          "labels",
+          "state"
+        ],
+        "additionalProperties": false
+      },
+      "compose": [
+        {
+          "trait": "std.stateful",
+          "config": {
+            "initial": "open",
+            "field": "state",
+            "states": {
+              "open": {
+                "terminal": false
+              },
+              "in_progress": {
+                "terminal": false
+              },
+              "in_review": {
+                "terminal": false
+              },
+              "blocked": {
+                "terminal": false
+              },
+              "deferred": {
+                "terminal": false
+              },
+              "done": {
+                "terminal": true
+              },
+              "cancelled": {
+                "terminal": true
+              }
+            },
+            "transitions": [
+              {
+                "action": "start",
+                "from": [
+                  "open",
+                  "blocked",
+                  "deferred"
+                ],
+                "to": "in_progress"
+              },
+              {
+                "action": "submit_review",
+                "from": [
+                  "in_progress"
+                ],
+                "to": "in_review"
+              },
+              {
+                "action": "complete",
+                "from": [
+                  "in_review"
+                ],
+                "to": "done"
+              },
+              {
+                "action": "block",
+                "from": [
+                  "open",
+                  "in_progress",
+                  "in_review"
+                ],
+                "to": "blocked"
+              },
+              {
+                "action": "defer",
+                "from": [
+                  "open",
+                  "in_progress",
+                  "in_review",
+                  "blocked"
+                ],
+                "to": "deferred"
+              },
+              {
+                "action": "reopen",
+                "from": [
+                  "blocked",
+                  "deferred",
+                  "done",
+                  "cancelled"
+                ],
+                "to": "open"
+              },
+              {
+                "action": "cancel",
+                "from": [
+                  "open",
+                  "in_progress",
+                  "in_review",
+                  "blocked",
+                  "deferred"
+                ],
+                "to": "cancelled"
+              }
+            ]
+          }
+        },
+        {
+          "trait": "std.claimable",
+          "config": {
+            "claimable_states": [
+              "open",
+              "in_progress"
+            ]
+          }
+        },
+        {
+          "trait": "std.commentable",
+          "config": {}
+        },
+        {
+          "trait": "std.attachable",
+          "config": {}
+        },
+        {
+          "trait": "std.rich_text",
+          "config": {
+            "fields": [
+              "description"
+            ]
+          }
+        }
+      ],
+      "indexes": [
+        {
+          "name": "task_by_legacy_id",
+          "keys": [
+            "fields.legacy_id"
+          ],
+          "unique": true,
+          "sparse": true
+        }
+      ]
+    },
+    "release": {
+      "display_name": "Release",
+      "fields_schema": {
+        "type": "object",
+        "properties": {
+          "version": {
+            "type": "string"
+          },
+          "environment": {
+            "enum": [
+              "staging",
+              "production"
+            ]
+          },
+          "git_sha": {
+            "type": "string"
+          },
+          "notes": {
+            "type": "string"
+          },
+          "state": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "version",
+          "environment",
+          "git_sha",
+          "state"
+        ],
+        "additionalProperties": false
+      },
+      "compose": [
+        {
+          "trait": "std.stateful",
+          "config": {
+            "initial": "draft",
+            "field": "state",
+            "states": {
+              "draft": {
+                "terminal": false
+              },
+              "deploying": {
+                "terminal": false
+              },
+              "live": {
+                "terminal": false
+              },
+              "rolled_back": {
+                "terminal": true
+              },
+              "aborted": {
+                "terminal": true
+              }
+            },
+            "transitions": [
+              {
+                "action": "deploy",
+                "from": [
+                  "draft"
+                ],
+                "to": "deploying"
+              },
+              {
+                "action": "go_live",
+                "from": [
+                  "deploying"
+                ],
+                "to": "live",
+                "guards": [
+                  {
+                    "id": "production_requires_go",
+                    "when": "node.fields.environment != \"production\" || obligation_satisfied(node.id, \"prod_release_go\")",
+                    "hint": "Approve the production release with a passkey before going live."
+                  }
+                ]
+              },
+              {
+                "action": "rollback",
+                "from": [
+                  "live"
+                ],
+                "to": "rolled_back"
+              },
+              {
+                "action": "abort",
+                "from": [
+                  "draft",
+                  "deploying"
+                ],
+                "to": "aborted"
+              }
+            ]
+          }
+        },
+        {
+          "trait": "std.commentable",
+          "config": {}
+        },
+        {
+          "trait": "std.attachable",
+          "config": {}
+        },
+        {
+          "trait": "std.rich_text",
+          "config": {
+            "fields": [
+              "notes"
+            ]
+          }
+        }
+      ],
+      "indexes": [
+        {
+          "name": "release_by_environment_version",
+          "keys": [
+            "fields.environment",
+            "fields.version"
+          ],
+          "unique": true,
+          "sparse": false
+        }
+      ]
+    },
+    "thread": {
+      "display_name": "Comment Thread",
+      "fields_schema": {
+        "type": "object",
+        "required": [
+          "status"
+        ],
+        "properties": {
+          "status": {
+            "enum": [
+              "open",
+              "resolved"
+            ]
+          },
+          "anchor": {
+            "type": "object"
+          },
+          "title": {
+            "type": "string"
+          },
+          "resolution_reason": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "comment": {
+      "display_name": "Comment",
+      "compose": [
+        {
+          "trait": "std.threads.membership"
+        }
+      ],
+      "fields_schema": {
+        "type": "object",
+        "required": [
+          "thread_id",
+          "body"
+        ],
+        "properties": {
+          "thread_id": {
+            "type": "string"
+          },
+          "body": {
+            "type": "string",
+            "minLength": 1
+          },
+          "edited_at_ms": {
+            "type": "integer"
+          }
+        }
+      },
+      "indexes": [
+        {
+          "name": "by_thread_time",
+          "keys": [
+            "fields.thread_id",
+            "$created_at_ms"
+          ]
+        }
+      ]
+    },
+    "artifact": {
+      "display_name": "Artifact",
+      "compose": [
+        {
+          "trait": "std.blob_backed",
+          "config": {
+            "digest_field": "blob_digest",
+            "optional": true
+          }
+        },
+        {
+          "trait": "std.immutable",
+          "config": {
+            "lock_fields": [
+              "kind",
+              "blob_digest",
+              "uri",
+              "media_type"
+            ]
+          }
+        }
+      ],
+      "fields_schema": {
+        "type": "object",
+        "required": [
+          "kind",
+          "media_type"
+        ],
+        "properties": {
+          "kind": {
+            "type": "string"
+          },
+          "media_type": {
+            "type": "string"
+          },
+          "blob_digest": {
+            "type": "string"
+          },
+          "uri": {
+            "type": "string",
+            "format": "uri"
+          },
+          "size_bytes": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "summary": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "_surface": {
+      "display_name": "Surface",
+      "compose": [
+        {
+          "trait": "std.surface_record",
+          "config": {}
+        }
+      ]
+    },
+    "_obligation": {
+      "display_name": "Obligation",
+      "compose": [
+        {
+          "trait": "std.obligation_record",
+          "config": {}
+        }
+      ],
+      "fields_schema": {
+        "type": "object",
+        "properties": {
+          "policy_key": {
+            "type": "string"
+          },
+          "epoch": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 18446744073709551615
+          },
+          "status": {
+            "enum": [
+              "pending",
+              "satisfied",
+              "vetoed"
+            ]
+          },
+          "sealed_digest": {
+            "type": "string"
+          },
+          "target_node_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "policy_key",
+          "epoch",
+          "status",
+          "target_node_id"
+        ]
+      }
+    }
+  },
+  "edge_types": {
+    "delegated_by": {
+      "from_types": [
+        "agent"
+      ],
+      "to_types": [
+        "human",
+        "agent"
+      ],
+      "max_out": 1,
+      "acyclic": true
+    },
+    "parent_project": {
+      "from_types": [
+        "project"
+      ],
+      "to_types": [
+        "project"
+      ],
+      "max_out": 1,
+      "acyclic": true
+    },
+    "promoted_from": {
+      "from_types": [
+        "release"
+      ],
+      "to_types": [
+        "release"
+      ],
+      "max_out": 1,
+      "acyclic": true
+    },
+    "human_manager": {
+      "from_types": [
+        "project"
+      ],
+      "to_types": [
+        "human"
+      ],
+      "max_out": 1,
+      "on_delete_to": "detach"
+    },
+    "agent_manager": {
+      "from_types": [
+        "project"
+      ],
+      "to_types": [
+        "agent"
+      ],
+      "max_out": 1,
+      "on_delete_to": "detach"
+    },
+    "in_project": {
+      "from_types": [
+        "task",
+        "milestone"
+      ],
+      "to_types": [
+        "project"
+      ],
+      "max_out": 1,
+      "on_delete_to": "restrict"
+    },
+    "in_milestone": {
+      "from_types": [
+        "task"
+      ],
+      "to_types": [
+        "milestone"
+      ],
+      "max_out": 1,
+      "on_delete_to": "detach"
+    },
+    "owned_by": {
+      "from_types": [
+        "task",
+        "release"
+      ],
+      "to_types": [
+        "human",
+        "agent"
+      ],
+      "max_out": 1,
+      "on_delete_to": "detach"
+    },
+    "assigned_to": {
+      "from_types": [
+        "agent"
+      ],
+      "to_types": [
+        "project"
+      ],
+      "props_schema": {
+        "type": "object",
+        "properties": {
+          "role": {
+            "enum": [
+              "lead",
+              "worker",
+              "reviewer"
+            ]
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    "blocks": {
+      "from_types": [
+        "task"
+      ],
+      "to_types": [
+        "task"
+      ],
+      "acyclic": true
+    },
+    "shipped_in": {
+      "from_types": [
+        "task",
+        "milestone"
+      ],
+      "to_types": [
+        "release"
+      ],
+      "on_delete_to": "detach"
+    },
+    "discusses": {
+      "from_types": [
+        "thread"
+      ],
+      "to_traits": [
+        "std.commentable"
+      ],
+      "max_out": 1,
+      "on_delete_from": "detach",
+      "on_delete_to": "cascade"
+    },
+    "in_thread": {
+      "from_types": [
+        "comment"
+      ],
+      "to_types": [
+        "thread"
+      ],
+      "max_out": 1,
+      "on_delete_from": "detach",
+      "on_delete_to": "cascade"
+    },
+    "replies_to": {
+      "from_types": [
+        "comment"
+      ],
+      "to_types": [
+        "comment"
+      ],
+      "max_out": 1,
+      "acyclic": true,
+      "on_delete_from": "detach",
+      "on_delete_to": "detach"
+    },
+    "attached_to": {
+      "from_types": [
+        "artifact"
+      ],
+      "to_traits": [
+        "std.attachable"
+      ],
+      "on_delete_from": "detach",
+      "on_delete_to": "detach"
+    },
+    "surface_scope": {
+      "from_types": [
+        "_surface"
+      ],
+      "max_out": 1,
+      "on_delete_to": "restrict"
+    },
+    "_requires": {
+      "to_types": [
+        "_obligation"
+      ],
+      "on_delete_from": "cascade",
+      "on_delete_to": "detach"
+    },
+    "_attests": {
+      "to_types": [
+        "_obligation"
+      ],
+      "props_schema": {
+        "type": "object",
+        "properties": {
+          "epoch": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 18446744073709551615
+          },
+          "outcome": {
+            "enum": [
+              "approve",
+              "veto"
+            ]
+          },
+          "counted_identity": {
+            "type": "string"
+          },
+          "human_presence_verified": {
+            "type": "boolean"
+          },
+          "evidence_uri": {
+            "type": "string"
+          },
+          "attested_at_ms": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "epoch",
+          "outcome",
+          "counted_identity",
+          "human_presence_verified",
+          "attested_at_ms"
+        ],
+        "additionalProperties": false
+      }
+    }
+  },
+  "plugins": {
+    "std.threads": {},
+    "std.artifacts": {},
+    "std.obligations": {
+      "policies": {
+        "code_review": {
+          "eligible_node_types": [
+            "human",
+            "agent"
+          ],
+          "min_approvals": 1,
+          "veto_on_any_reject": true,
+          "dedupe_root_edge": "delegated_by",
+          "exclude_creator": true
+        },
+        "prod_release_go": {
+          "eligible_node_types": [
+            "human"
+          ],
+          "min_approvals": 1,
+          "veto_on_any_reject": true,
+          "require_human_presence": true
+        },
+        "security_signoff": {
+          "eligible_node_types": [
+            "human"
+          ],
+          "min_approvals": 1,
+          "veto_on_any_reject": true,
+          "require_human_presence": true
+        },
+        "human_decision": {
+          "eligible_node_types": [
+            "human"
+          ],
+          "min_approvals": 1,
+          "veto_on_any_reject": true
+        }
+      }
+    },
+    "std.cel": {
+      "before_commit": [
+        {
+          "id": "project_archived_default",
+          "node_types": [
+            "project"
+          ],
+          "owns": [
+            "archived"
+          ],
+          "defaults": {
+            "archived": false
+          }
+        },
+        {
+          "id": "agent_delegation_roots_to_human",
+          "node_types": [
+            "agent"
+          ],
+          "validate": "node == null || edge_count(node.id, \"out\", \"delegated_by\") == 0 || node_get(root_along(node.id, \"delegated_by\", 8)).type == \"human\"",
+          "recheck": {
+            "edge_sources": [
+              "delegated_by"
+            ],
+            "incoming": {
+              "kind": "delegated_by",
+              "max_depth": 8
+            }
+          }
+        },
+        {
+          "id": "task_milestone_project_match",
+          "node_types": [
+            "task"
+          ],
+          "validate": "node == null || edge_count(node.id, \"out\", \"in_milestone\") == 0 || edge_count(node.id, \"out\", \"in_project\") == 0 || has_edge(root_along(node.id, \"in_milestone\", 1), \"in_project\", root_along(node.id, \"in_project\", 1))",
+          "recheck": {
+            "edge_sources": [
+              "in_milestone",
+              "in_project"
+            ],
+            "incoming": {
+              "kind": "in_milestone",
+              "max_depth": 1
+            }
+          }
+        },
+        {
+          "id": "prod_release_promotion_check",
+          "node_types": [
+            "release"
+          ],
+          "validate": "node == null || edge_count(node.id, \"in\", \"promoted_from\") == 0 || node.fields.environment == \"staging\"",
+          "recheck": {
+            "edge_targets": [
+              "promoted_from"
+            ]
+          }
+        },
+        {
+          "id": "production_live_environment_change",
+          "node_types": [
+            "release"
+          ],
+          "validate": "node == null || before == null || node.fields.state != \"live\" || node.fields.environment != \"production\" || before.fields.environment == \"production\" || obligation_satisfied(node.id, \"prod_release_go\")"
+        }
+      ],
+      "policies": [
+        {
+          "id": "bootstrap_admin",
+          "effect": "permit",
+          "when": "actor.authentication_plugin == \"kernel.system\" && has(actor.claims.admin) && actor.claims.admin == true"
+        },
+        {
+          "id": "human_admin",
+          "effect": "permit",
+          "when": "(true) && has(actor.claims.principal_node_id) && [before != null && before.id == actor.claims.principal_node_id ? before : node_get(actor.claims.principal_node_id)].exists(p, p != null && p.fields.active && (p.type == \"human\" && p.fields.role == \"admin\"))"
+        },
+        {
+          "id": "consume_signed_passkey",
+          "effect": "permit",
+          "when": "action == \"plugin_command\" && command.plugin_id == \"std.authentication.webauthn_presence\" && command.name == \"consume\" && actor.authentication_plugin == \"builtin.webauthn_presence\" && has(actor.claims.presence_nonce) && actor.claims.presence_nonce == command.params.challenge.nonce"
+        },
+        {
+          "id": "principal_reads",
+          "effect": "permit",
+          "when": "(action in [\"read_node\", \"read_edge\", \"read_blob\"]) && has(actor.claims.principal_node_id) && [node_get(actor.claims.principal_node_id)].exists(p, p != null && p.fields.active && (p.type in [\"human\", \"agent\"]))"
+        },
+        {
+          "id": "member_domain_graph",
+          "effect": "permit",
+          "when": "(action in [\"create_node\", \"patch_node\", \"delete_node\"] && (node == null || !(node.type in [\"agent\", \"human\"])) || action in [\"link_edge\", \"patch_edge\", \"unlink_edge\"]) && has(actor.claims.principal_node_id) && [node_get(actor.claims.principal_node_id)].exists(p, p != null && p.fields.active && (p.type == \"human\" && p.fields.role == \"member\"))"
+        },
+        {
+          "id": "member_domain_commands",
+          "effect": "permit",
+          "when": "(action == \"plugin_command\" && ((command.plugin_id == \"std.threads\" && command.name in [\"thread.open\", \"thread.reply\", \"thread.resolve\", \"thread.reopen\"]) || (command.plugin_id == \"std.artifacts\" && command.name in [\"artifact.attach\"]) || (command.plugin_id == \"std.state_machine\" && command.name in [\"transition\"]) || (command.plugin_id == \"std.work_lease\" && command.name in [\"lease.claim\", \"lease.claim_next\", \"lease.heartbeat\", \"lease.release\"]) || (command.plugin_id == \"std.crdt\" && command.name in [\"crdt.apply_update\"]) || (command.plugin_id == \"std.surfaces\" && command.name in [\"surface.upsert\", \"surface.delete\"]) || (command.plugin_id == \"std.obligations\" && command.name in [\"obligation.open\", \"obligation.attest\", \"obligation.new_epoch\"]) || (command.plugin_id == \"std.authentication.webauthn_presence\" && command.name in [\"issue\"]))) && has(actor.claims.principal_node_id) && [node_get(actor.claims.principal_node_id)].exists(p, p != null && p.fields.active && (p.type == \"human\" && p.fields.role == \"member\"))"
+        },
+        {
+          "id": "coordination_graph",
+          "effect": "permit",
+          "when": "(action in [\"create_node\", \"patch_node\"] && (node == null || node.type in [\"project\", \"milestone\", \"task\", \"release\", \"thread\", \"comment\", \"artifact\", \"_obligation\"]) || action in [\"link_edge\", \"unlink_edge\", \"patch_edge\"] && edge.kind in [\"owned_by\", \"parent_project\", \"assigned_to\", \"in_project\", \"in_milestone\", \"blocks\", \"shipped_in\", \"promoted_from\", \"attached_to\", \"discusses\", \"in_thread\", \"replies_to\", \"_requires\"]) && has(actor.claims.principal_node_id) && [node_get(actor.claims.principal_node_id)].exists(p, p != null && p.fields.active && (p.type == \"agent\" && (p.fields.role == \"coordinator\" || edge_count(p.id, \"in\", \"agent_manager\") > 0)))"
+        },
+        {
+          "id": "coordinator_manager_assignment",
+          "effect": "permit",
+          "when": "(action in [\"link_edge\", \"unlink_edge\", \"patch_edge\"] && edge.kind in [\"human_manager\", \"agent_manager\"]) && has(actor.claims.principal_node_id) && [node_get(actor.claims.principal_node_id)].exists(p, p != null && p.fields.active && (p.type == \"agent\" && p.fields.role == \"coordinator\"))"
+        },
+        {
+          "id": "coordination_commands",
+          "effect": "permit",
+          "when": "(action == \"plugin_command\" && ((command.plugin_id == \"std.state_machine\" && command.name in [\"transition\"]) || (command.plugin_id == \"std.crdt\" && command.name in [\"crdt.apply_update\"]) || (command.plugin_id == \"std.work_lease\" && command.name in [\"lease.claim\", \"lease.claim_next\", \"lease.heartbeat\", \"lease.release\"]) || (command.plugin_id == \"std.artifacts\" && command.name in [\"artifact.attach\"]) || (command.plugin_id == \"std.threads\" && command.name in [\"thread.open\", \"thread.reply\"]) || (command.plugin_id == \"std.obligations\" && command.name in [\"obligation.open\"]))) && has(actor.claims.principal_node_id) && [node_get(actor.claims.principal_node_id)].exists(p, p != null && p.fields.active && (p.type == \"agent\" && (p.fields.role == \"coordinator\" || edge_count(p.id, \"in\", \"agent_manager\") > 0)))"
+        },
+        {
+          "id": "agent_comments",
+          "effect": "permit",
+          "when": "(action == \"plugin_command\" && (command.plugin_id == \"std.threads\" && command.name in [\"thread.open\", \"thread.reply\"]) || action == \"create_node\" && node != null && node.type in [\"comment\", \"thread\"] || action == \"link_edge\" && edge.kind in [\"discusses\", \"in_thread\", \"replies_to\"]) && has(actor.claims.principal_node_id) && [node_get(actor.claims.principal_node_id)].exists(p, p != null && p.fields.active && (p.type == \"agent\" && p.fields.role in [\"worker\", \"reviewer\"]))"
+        },
+        {
+          "id": "worker_graph",
+          "effect": "permit",
+          "when": "(action == \"create_node\" && (node == null || node.type == \"artifact\") || action == \"link_edge\" && edge.kind == \"attached_to\" || action == \"patch_node\" && node.type == \"task\" && changed_fields.all(f, f in [\"description\", \"labels\", \"state\"]) && (!(\"state\" in changed_fields) || (before.fields.state != node.fields.state && node.fields.state in [\"in_progress\", \"in_review\", \"blocked\", \"deferred\"]))) && has(actor.claims.principal_node_id) && [node_get(actor.claims.principal_node_id)].exists(p, p != null && p.fields.active && (p.type == \"agent\" && p.fields.role == \"worker\"))"
+        },
+        {
+          "id": "worker_commands",
+          "effect": "permit",
+          "when": "(action == \"plugin_command\" && ((command.plugin_id == \"std.work_lease\" && command.name in [\"lease.claim\", \"lease.claim_next\", \"lease.heartbeat\", \"lease.release\"]) || (command.plugin_id == \"std.artifacts\" && command.name in [\"artifact.attach\"]) || ((command.plugin_id == \"std.state_machine\" && command.name in [\"transition\"]) && command.params.action in [\"start\", \"submit_review\", \"block\", \"defer\"] && node_get(command.params.node_id).type == \"task\") || ((command.plugin_id == \"std.crdt\" && command.name in [\"crdt.apply_update\"]) && command.params.field == \"description\" && node_get(command.params.node_id).type == \"task\"))) && has(actor.claims.principal_node_id) && [node_get(actor.claims.principal_node_id)].exists(p, p != null && p.fields.active && (p.type == \"agent\" && p.fields.role == \"worker\"))"
+        },
+        {
+          "id": "review_attestation",
+          "effect": "permit",
+          "when": "(action == \"plugin_command\" && (command.plugin_id == \"std.obligations\" && command.name in [\"obligation.attest\"]) && node_get(command.params.obligation_id).fields.policy_key == \"code_review\" || action == \"patch_node\" && node.type == \"_obligation\" && node.fields.policy_key == \"code_review\" && changed_fields.all(f, f == \"status\") || action in [\"link_edge\", \"patch_edge\"] && edge.kind == \"_attests\" && node_get(edge.to.value).fields.policy_key == \"code_review\") && has(actor.claims.principal_node_id) && [node_get(actor.claims.principal_node_id)].exists(p, p != null && p.fields.active && (p.type == \"agent\" && p.fields.role == \"reviewer\"))"
+        }
+      ]
+    }
+  }
+}
