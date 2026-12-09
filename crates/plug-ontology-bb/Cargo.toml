@@ -1,0 +1,20 @@
+[package]
+name = "plug-ontology-bb"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+plug-model.workspace = true
+plug-std-surfaces = { path = "../plug-std-surfaces" }
+serde_json.workspace = true
+
+[dev-dependencies]
+base64 = "0.22"
+plug-kernel.workspace = true
+plug-plugin-api.workspace = true
+plug-std = { path = "../plug-std" }
+plug-store-sqlite = { path = "../plug-store-sqlite" }
+ring = "0.17"
+tempfile = "3"
+tokio.workspace = true

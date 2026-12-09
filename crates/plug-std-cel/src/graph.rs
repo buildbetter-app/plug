@@ -2,7 +2,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Debug;
 
 use async_trait::async_trait;
-use plug_model::{ApiError, Node, OntologyDocument, TraitDef, TraitKey, TypeKey};
+use plug_model::{
+    ApiError, EdgeKindKey, Endpoint, Node, NodeId, OntologyDocument, TraitDef, TraitKey, TypeKey,
+};
 use plug_plugin_api::{
     ActorContext, ExprEvalCtx, ExprEvaluator, GraphPlugin, GraphPluginManifest, MutationPhaseCtx,
     OntologyCompileView, StorageReader, ValidationPhaseCtx,
@@ -32,6 +34,91 @@ pub fn computed_trait(
     }
 }
 
+/// Opt in to rechecking nodes whose graph dependencies changed. Edge endpoints
+/// and actual node diffs seed the traversal, including endpoints of deleted edges.
+/// Incoming traversal reads the final overlay and never synthesizes a node write.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Recheck {
+    #[serde(default)]
+    edge_sources: BTreeSet<EdgeKindKey>,
+    #[serde(default)]
+    edge_targets: BTreeSet<EdgeKindKey>,
+    incoming: Option<Incoming>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Incoming {
+    kind: EdgeKindKey,
+    max_depth: usize,
+}
+
+impl Recheck {
+    fn validate(&self, doc: &OntologyDocument) -> Result<(), ApiError> {
+        for kind in self
+            .edge_sources
+            .iter()
+            .chain(&self.edge_targets)
+            .chain(self.incoming.iter().map(|i| &i.kind))
+        {
+            if !doc.edge_types.contains_key(kind) {
+                return Err(violation(format!("unknown recheck edge '{kind}'")));
+            }
+        }
+        if self
+            .incoming
+            .as_ref()
+            .is_some_and(|i| !(1..=16).contains(&i.max_depth))
+        {
+            return Err(violation("recheck incoming max_depth must be 1..=16"));
+        }
+        Ok(())
+    }
+
+    async fn impacted(&self, ctx: &ValidationPhaseCtx<'_>) -> Result<BTreeSet<NodeId>, ApiError> {
+        let mut seen: BTreeSet<_> = ctx.node_diffs.iter().map(|d| d.node_id).collect();
+        for edge in ctx.added_edges.iter().chain(ctx.removed_edges) {
+            if self.edge_sources.contains(&edge.kind) {
+                seen.insert(edge.from);
+            }
+            if self.edge_targets.contains(&edge.kind)
+                && let Endpoint::Local(id) = edge.to
+            {
+                seen.insert(id);
+            }
+        }
+        if let Some(walk) = &self.incoming {
+            let mut frontier: Vec<_> = seen.iter().copied().collect();
+            for _ in 0..walk.max_depth {
+                let mut next = Vec::new();
+                for id in frontier {
+                    for edge in ctx
+                        .reader
+                        .list_edges_in(&Endpoint::Local(id), Some(&walk.kind))
+                        .await?
+                    {
+                        if seen.insert(edge.from) {
+                            if seen.len() > 5000 {
+                                return Err(violation("recheck exceeded 5000 affected nodes"));
+                            }
+                            next.push(edge.from);
+                        }
+                    }
+                }
+                if next.is_empty() {
+                    break;
+                }
+                frontier = next;
+            }
+        }
+        for diff in ctx.node_diffs {
+            seen.remove(&diff.node_id);
+        }
+        Ok(seen)
+    }
+}
+
 #[derive(Deserialize)]
 struct Rule {
     id: String,
@@ -41,6 +128,9 @@ struct Rule {
     owns: Vec<String>,
     #[serde(default)]
     set: BTreeMap<String, String>,
+    #[serde(default)]
+    defaults: BTreeMap<String, Value>,
+    recheck: Option<Recheck>,
     validate: Option<String>,
     hint: Option<String>,
 }
@@ -48,6 +138,40 @@ struct Rule {
 impl Rule {
     fn applies(&self, ty: &TypeKey) -> bool {
         self.node_types.is_empty() || self.node_types.contains(ty)
+    }
+
+    async fn check(
+        &self,
+        guard: &str,
+        ctx: &ValidationPhaseCtx<'_>,
+        id: NodeId,
+        before: Option<&Node>,
+        node: Option<&Node>,
+    ) -> Result<(), ApiError> {
+        let bindings = eval_ctx(
+            ctx.space_id,
+            ctx.actor,
+            ctx.now_ms,
+            ctx.ontology,
+            ctx.reader,
+            before,
+            node,
+        );
+        let mut err = match CelEvaluator.eval_bool(guard, &bindings).await {
+            Ok(true) => return Ok(()),
+            Ok(false) => violation(format!(
+                "before_commit guard '{}' rejected node {id}",
+                self.id
+            )),
+            Err(e) => violation(format!(
+                "before_commit guard '{}' failed: {}",
+                self.id, e.message
+            )),
+        };
+        if let Some(hint) = &self.hint {
+            err = err.with_hint(hint);
+        }
+        Err(err)
     }
 }
 
@@ -169,10 +293,16 @@ fn check_ownership(doc: &OntologyDocument, rules: &[Rule]) -> Result<(), ApiErro
                 )));
             }
         }
-        for key in rule.set.keys() {
+        if let Some(recheck) = &rule.recheck {
+            if rule.validate.is_none() {
+                return Err(violation("recheck requires a validate expression"));
+            }
+            recheck.validate(doc)?;
+        }
+        for key in rule.set.keys().chain(rule.defaults.keys()) {
             if !rule.owns.contains(key) {
                 return Err(violation(format!(
-                    "set field '{key}' is missing from owns in '{}'",
+                    "field '{key}' is missing from owns in '{}'",
                     rule.id
                 )));
             }
@@ -231,6 +361,14 @@ fn eval_ctx<'a>(
 /// `set` key must be in that rule's `owns` list and in a composed trait
 /// owned by this plugin. A null assignment removes the field. Computed
 /// dependencies are reads from `node.fields`, including literal indexes.
+/// Optional `defaults` maps owned keys to literal JSON values. Missing keys on
+/// newly created nodes receive their defaults before computed expressions run.
+/// Opt into graph-dependent guards with `recheck.edge_sources` and
+/// `recheck.edge_targets` (lists of edge kinds). When these edges change,
+/// guards also see their surviving endpoints. Optional `recheck.incoming`
+/// (`kind`, `max_depth` in 1..=16) walks incoming edges from these endpoints
+/// and from changed nodes in the final overlay. For unchanged nodes reached
+/// this way, both bindings contain the same node and its revision stays intact.
 /// A guard sees a null `before` on creation and a null `node` on deletion.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct CelGraphPlugin;
@@ -269,6 +407,22 @@ impl GraphPlugin for CelGraphPlugin {
 
     async fn before_commit_mutate(&self, ctx: &mut MutationPhaseCtx<'_>) -> Result<(), ApiError> {
         let rules = rules(ctx.ontology)?;
+        // Defaults initialize omitted inputs once, before computed expressions read them.
+        for rule in rules.iter().filter(|r| !r.defaults.is_empty()) {
+            let created: Vec<_> = ctx
+                .nodes
+                .values()
+                .filter(|n| rule.applies(&n.node_type) && !ctx.before_nodes.contains_key(&n.id))
+                .map(|n| n.id)
+                .collect();
+            for id in created {
+                for (key, value) in &rule.defaults {
+                    if !ctx.nodes[&id].fields.contains_key(key) {
+                        ctx.set_owned_field(id, key, value.clone())?;
+                    }
+                }
+            }
+        }
         if rules.iter().all(|r| r.set.is_empty()) {
             return Ok(());
         }
@@ -306,30 +460,23 @@ impl GraphPlugin for CelGraphPlugin {
                 continue;
             };
             for diff in ctx.node_diffs.iter().filter(|d| rule.applies(&d.node_type)) {
-                let bindings = eval_ctx(
-                    ctx.space_id,
-                    ctx.actor,
-                    ctx.now_ms,
-                    ctx.ontology,
-                    ctx.reader,
+                rule.check(
+                    guard,
+                    ctx,
+                    diff.node_id,
                     diff.before.as_ref(),
                     diff.after.as_ref(),
-                );
-                let mut err = match CelEvaluator.eval_bool(guard, &bindings).await {
-                    Ok(true) => continue,
-                    Ok(false) => violation(format!(
-                        "before_commit guard '{}' rejected node {}",
-                        rule.id, diff.node_id
-                    )),
-                    Err(e) => violation(format!(
-                        "before_commit guard '{}' failed: {}",
-                        rule.id, e.message
-                    )),
-                };
-                if let Some(hint) = &rule.hint {
-                    err = err.with_hint(hint);
+                )
+                .await?;
+            }
+            if let Some(recheck) = &rule.recheck {
+                for id in recheck.impacted(ctx).await? {
+                    if let Some(node) = ctx.reader.get_node(id).await?
+                        && rule.applies(&node.node_type)
+                    {
+                        rule.check(guard, ctx, id, Some(&node), Some(&node)).await?;
+                    }
                 }
-                return Err(err);
             }
         }
         Ok(())
