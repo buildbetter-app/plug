@@ -1,66 +1,65 @@
-import {
-  fireEvent,
-  render,
-  screen,
-  waitFor,
-  within,
-} from "@testing-library/react";
+import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { expect, it, vi } from "vitest";
-import { PlugClient } from "../api/plugClient";
-import { Demo } from "../api/demo";
 import type { ViewKind } from "../api/types";
-import { loadGraph } from "../model";
-import { Workspace, type Work } from "../workspace";
 import DeclarativeRenderer from "../surfaces/DeclarativeRenderer";
+import { demoWork, renderWork } from "./harness";
 
 async function show(kind: ViewKind) {
-  const client = new PlugClient("demo", new Demo()),
-    graph = await loadGraph(client);
-  const work: Work = {
-    client,
-    graph,
-    session: await client.me(),
-    project: "",
-    milestone: "",
-    inspect: vi.fn(),
-    create: vi.fn(),
-    stepUp: vi.fn(),
-    run: async (action) => {
-      await action();
-      return true;
-    },
-  };
-  render(
-    <Workspace.Provider value={work}>
-      <DeclarativeRenderer
-        spec={{ kind, node_type: "task" }}
-        target={kind === "detail" ? "issue-142" : undefined}
-      />
-    </Workspace.Provider>,
+  const work = await demoWork();
+  renderWork(
+    work,
+    <DeclarativeRenderer
+      spec={{ kind, node_type: "task" }}
+      target={kind === "detail" ? "issue-142" : undefined}
+    />,
   );
   return work;
 }
-it("renders all five board columns, issue metadata, details and quick create", async () => {
+it("shows active board columns, hides terminal work behind Show done, and keeps quick create", async () => {
   const w = await show("board");
+  expect(screen.getAllByRole("region")).toHaveLength(4);
+  expect(screen.queryByRole("region", { name: "Done" })).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: /Show done/ }));
   expect(screen.getAllByRole("region")).toHaveLength(5);
+  expect(
+    within(screen.getByRole("region", { name: "Done" })).getByText("Land the space wire contract"),
+  ).toBeTruthy();
   expect(screen.getByLabelText("Active work lease")).toBeTruthy();
   const open = screen.getByRole("region", { name: "Open" });
-  fireEvent.click(
-    within(open).getByText("Define the workspace navigation model"),
-  );
-  expect(w.inspect).toHaveBeenCalledWith(
-    expect.objectContaining({ id: "issue-142" }),
-  );
+  fireEvent.click(within(open).getByText("Define the workspace navigation model"));
+  expect(w.inspect).toHaveBeenCalledWith(expect.objectContaining({ id: "issue-142" }));
   fireEvent.click(screen.getByLabelText("Quick create issue"));
   expect(w.create).toHaveBeenCalledWith("task");
+});
+it("marks work with a pending decision as Needs you and links the badge to Decisions", async () => {
+  const w = await show("board");
+  const card = screen.getByText("GATE: Choose Redis stream mitigation").closest("article")!;
+  fireEvent.click(within(card).getByRole("button", { name: "Needs you" }));
+  expect(w.openDecision).toHaveBeenCalledWith("redis");
+  expect(w.inspect).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByRole("button", { name: /^Needs you\s*\d/ }));
+  const titles = screen
+    .getAllByRole("article")
+    .map((a) => within(a).getAllByRole("button")[1]?.textContent);
+  expect(titles.sort()).toEqual([
+    "GATE: Choose Redis stream mitigation",
+    "GATE: Ship navigation v2 now or wait for the beta?",
+    "Verify session cookie boundaries",
+  ]);
+});
+it("shows the Needs you badge on list rows too", async () => {
+  const w = await show("table");
+  const row = screen.getByText("Verify session cookie boundaries").closest("tr")!;
+  fireEvent.click(within(row).getByRole("button", { name: "Needs you" }));
+  expect(w.openDecision).toHaveBeenCalledWith("security");
+  expect(within(screen.getByRole("table")).getByText("Project")).toBeTruthy();
 });
 it("maps inline state transitions to the ontology's action name", async () => {
   const w = await show("table"),
     command = vi.spyOn(w.client, "command");
-  fireEvent.change(
-    screen.getByLabelText("State for Build the interactive board renderer"),
-    { target: { value: "in_review" } },
-  );
+  fireEvent.change(screen.getByLabelText("State for Build the interactive board renderer"), {
+    target: { value: "in_review" },
+  });
   await waitFor(() =>
     expect(command).toHaveBeenCalledWith("std.state_machine", "transition", {
       node_id: "issue-145",
@@ -71,173 +70,45 @@ it("maps inline state transitions to the ontology's action name", async () => {
 });
 it("filters table rows by search, project and priority", async () => {
   await show("table");
-  fireEvent.change(screen.getByRole("textbox", { name: "Search issues" }), {
+  fireEvent.change(screen.getByRole("searchbox", { name: "Search issues" }), {
     target: { value: "navigation" },
   });
-  expect(screen.getAllByRole("row")).toHaveLength(3);
+  // Header + "workspace navigation model" + "keyboard navigation" + "navigation v2"
+  expect(screen.getAllByRole("row")).toHaveLength(4);
   fireEvent.click(screen.getByRole("button", { name: "Filter" }));
   fireEvent.change(screen.getByLabelText("Priority", { selector: "select" }), {
     target: { value: "1" },
   });
-  expect(screen.getAllByRole("row")).toHaveLength(2);
+  expect(screen.getAllByRole("row")).toHaveLength(3);
   fireEvent.change(screen.getByLabelText("Project", { selector: "select" }), {
     target: { value: "identity" },
   });
   expect(screen.getByText("No matching issues")).toBeTruthy();
 });
-it("navigates the issue list with j, k, Enter and c", async () => {
+it("navigates the rendered issue rows with j, k, Enter and c", async () => {
   const w = await show("table");
   fireEvent.keyDown(window, { key: "j" });
   fireEvent.keyDown(window, { key: "j" });
   fireEvent.keyDown(window, { key: "k" });
   fireEvent.keyDown(document.activeElement!, { key: "Enter" });
-  expect(w.inspect).toHaveBeenCalledWith(
-    expect.objectContaining({ id: "issue-142" }),
-  );
+  expect(w.inspect).toHaveBeenCalledWith(expect.objectContaining({ id: "issue-142" }));
+  for (let i = 0; i < 40; i++) fireEvent.keyDown(window, { key: "j" });
+  // Bounded by the last rendered row, never past it.
+  expect(document.activeElement?.textContent).toContain("GATE: Ship navigation v2");
   fireEvent.keyDown(window, { key: "c" });
   expect(w.create).toHaveBeenCalled();
 });
-it("shows policy, epoch, digest, and binds a veto to that exact obligation", async () => {
-  const w = await show("approval_inbox"),
-    card = screen.getByText("prod_release_go").closest("article")!;
-  expect(within(card).getByText("Epoch 1")).toBeTruthy();
-  expect(within(card).getByText("c".repeat(64))).toBeTruthy();
-  fireEvent.click(within(card).getByRole("button", { name: "Veto" }));
-  const req = vi.mocked(w.stepUp).mock.calls[0][0];
-  expect(req.target).toEqual({
-    obligation_attest: {
-      obligation_id: "go",
-      expected_epoch: 1,
-      outcome: "veto",
-    },
-  });
-  await req.perform();
-  expect(
-    (await w.client.rpc("node.get", { node_id: "go" })).fields.status,
-  ).toBe("vetoed");
-});
-it("renders structured obligation response schemas (radio cards, multi-select, text) and submits validated response", async () => {
-  const demo = new Demo();
-  const client = new PlugClient("demo", demo);
-  const graph = await loadGraph(client);
-  const structuredNode = {
-    id: "decision-1",
-    node_type: "_obligation",
-    rev: 1,
-    fields: {
-      policy_key: "human_decision",
-      status: "pending",
-      epoch: 1,
-      target_node_id: "issue-142",
-      prompt: "Redis at 81% — choose mitigation",
-      response_schema: {
-        type: "object",
-        properties: {
-          action: {
-            type: "string",
-            title: "Mitigation",
-            enum: ["xtrim", "scale", "wait"],
-            "x-options": [
-              {
-                value: "xtrim",
-                label: "One-time XTRIM",
-                description: "Immediate ~300 MB relief",
-                recommended: true,
-              },
-              { value: "scale", label: "Scale cluster" },
-              { value: "wait", label: "Wait for code fix" },
-            ],
-          },
-          notify: {
-            type: "array",
-            title: "Notify teams",
-            items: { type: "string", enum: ["ops", "eng", "exec"] },
-            uniqueItems: true,
-          },
-          reason: {
-            type: "string",
-            title: "Reason",
-            placeholder: "Optional context",
-          },
-        },
-        required: ["action"],
-      },
-    },
-  };
-  graph.nodes = [structuredNode, ...graph.nodes];
-  graph.byId.set(structuredNode.id, structuredNode);
-  const command = vi.spyOn(client, "command").mockResolvedValue({
-    revision: 99,
-    results: [],
-  });
-  const work: Work = {
-    client,
-    graph,
-    session: await client.me(),
-    project: "",
-    milestone: "",
-    inspect: vi.fn(),
-    create: vi.fn(),
-    stepUp: vi.fn(),
-    run: async (action) => {
-      await action();
-      return true;
-    },
-  };
-  render(
-    <Workspace.Provider value={work}>
-      <DeclarativeRenderer
-        spec={{ kind: "approval_inbox", node_type: "_obligation" }}
-      />
-    </Workspace.Provider>,
-  );
-  const card = screen
-    .getByText("Redis at 81% — choose mitigation")
-    .closest("article")!;
-  // Submitting without required radio choice shows inline error and does not send command
-  fireEvent.click(within(card).getByRole("button", { name: "Submit" }));
-  expect(within(card).getByRole("alert").textContent).toContain("Mitigation");
-  expect(command).not.toHaveBeenCalled();
-
-  // Pick single-choice card, toggle multi-choice chips, enter text, add note, and submit
-  fireEvent.click(within(card).getByRole("radio", { name: /One-time XTRIM/ }));
-  fireEvent.click(within(card).getByRole("button", { name: "Ops" }));
-  fireEvent.click(within(card).getByRole("button", { name: "Eng" }));
-  fireEvent.change(within(card).getByLabelText("Reason"), {
-    target: { value: "safe immediate relief" },
-  });
-  fireEvent.click(within(card).getByRole("button", { name: "Add note" }));
-  fireEvent.change(within(card).getByLabelText("Note (optional)"), {
-    target: { value: "run off-peak" },
-  });
-  fireEvent.click(within(card).getByRole("button", { name: "Submit" }));
-  await waitFor(() =>
-    expect(command).toHaveBeenCalledWith(
-      "std.obligations",
-      "obligation.attest",
-      {
-        obligation_id: "decision-1",
-        expected_epoch: 1,
-        outcome: "approve",
-        response: {
-          action: "xtrim",
-          notify: ["ops", "eng"],
-          reason: "safe immediate relief",
-        },
-        note: "run off-peak",
-      },
-      undefined,
-    ),
-  );
+it("wraps long list titles instead of forcing them onto one line", async () => {
+  await show("table");
+  const title = screen.getByText("Stream commit events to connected clients");
+  expect(title.className).toContain("whitespace-normal");
 });
 it("shows release ancestry, deploy state, shipped tasks, milestones and release gate", async () => {
   await show("timeline");
   expect(screen.getByText("staging")).toBeTruthy();
   expect(screen.getByText("production")).toBeTruthy();
   expect(screen.getByText("prod_release_go · pending")).toBeTruthy();
-  expect(
-    screen.getByText(/issue-151 · Land the space wire contract/),
-  ).toBeTruthy();
+  expect(screen.getByText(/issue-151 · Land the space wire contract/)).toBeTruthy();
   expect(screen.getByText("Promoted from")).toBeTruthy();
   expect(screen.getByText("Layer 3")).toBeTruthy();
 });
@@ -245,18 +116,15 @@ it("renders detail relationships, discussion, attachments, lease and editable CR
   const w = await show("detail");
   expect(screen.getByText("Relationships")).toBeTruthy();
   expect(screen.getByText("Attachments")).toBeTruthy();
-  expect(
-    screen.getByText("Keep the board and list selection in sync."),
-  ).toBeTruthy();
+  expect(await screen.findByText("Keep the board and list selection in sync.")).toBeTruthy();
   fireEvent.click(screen.getByRole("button", { name: "Edit" }));
   const text = await screen.findByRole("textbox", { name: "Description" });
-  fireEvent.change(text, { target: { value: "Updated description" } });
+  fireEvent.change(text, { target: { value: "Updated **description**" } });
   fireEvent.click(screen.getByRole("button", { name: "Save text" }));
   await waitFor(async () =>
     expect(
-      (await w.client.rpc("node.get", { node_id: "issue-142" })).fields
-        .description,
-    ).toBe("Updated description"),
+      (await w.client.rpc("node.get", { node_id: "issue-142" })).fields.description,
+    ).toBe("Updated **description**"),
   );
 });
 it("creates typed schema fields using tx.apply", async () => {

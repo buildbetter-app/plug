@@ -8,6 +8,9 @@ import type {
 } from "../api/types";
 import { apply, humanize, linkOp } from "../model";
 import { useWork } from "../workspace";
+import { Button } from "../components/ui/button";
+import { Input, Label, NativeSelect } from "../components/ui/input";
+import { Textarea } from "../components/ui/textarea";
 function flatten(schema: ObjectSchema): ObjectSchema {
   const parts = (schema.allOf ?? []).map(flatten);
   return {
@@ -104,10 +107,15 @@ export default function SchemaForm({
     [values, setValues] = useState<Record<string, string>>(initial),
     [busy, setBusy] = useState(false),
     [message, setMessage] = useState("");
-  if (!def) return <p role="alert">Unknown node type {type}</p>;
+  if (!def)
+    return (
+      <p role="alert" className="text-[13px] text-destructive">
+        Unknown node type {type}
+      </p>
+    );
   return (
     <form
-      className="schemaForm"
+      className="grid gap-3.5"
       onSubmit={async (e) => {
         e.preventDefault();
         setBusy(true);
@@ -172,27 +180,28 @@ export default function SchemaForm({
           ) => setValues({ ...values, [key]: e.target.value }),
         };
         return (
-          <label key={key}>
+          <Label key={key}>
             {label}
             {s.enum || t === "boolean" ? (
-              <select {...attrs}>
+              <NativeSelect {...attrs}>
                 <option value="">Select…</option>
                 {(s.enum ?? [true, false]).map((v) => (
                   <option key={String(v)} value={String(v)}>
                     {String(v)}
                   </option>
                 ))}
-              </select>
+              </NativeSelect>
             ) : ["description", "notes"].includes(key) ||
               t === "object" ||
               t === "array" ? (
-              <textarea
+              <Textarea
                 {...attrs}
-                rows={3}
+                rows={key === "description" ? 5 : 3}
+                className={t === "object" || t === "array" ? "font-mono text-[13px]" : undefined}
                 placeholder={t === "array" ? "[]" : undefined}
               />
             ) : (
-              <input
+              <Input
                 {...attrs}
                 type={t === "number" || t === "integer" ? "number" : "text"}
                 min={s.minimum}
@@ -201,18 +210,20 @@ export default function SchemaForm({
                 minLength={s.minLength}
               />
             )}
-          </label>
+          </Label>
         );
       })}
-      <div className="formActions">
-        <span role="status">{message}</span>
-        <button className="primary" disabled={busy}>
+      <div className="flex items-center justify-end gap-3 pt-1">
+        <span role="status" className="mr-auto text-[13px] text-muted-foreground">
+          {message}
+        </span>
+        <Button type="submit" size="touch" disabled={busy}>
           {busy
             ? "Saving…"
             : node
               ? "Save changes"
               : "Create " + def.display_name.toLowerCase()}
-        </button>
+        </Button>
       </div>
     </form>
   );

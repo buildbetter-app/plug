@@ -2,6 +2,8 @@ import { useState } from "react";
 import { viewKinds, type ViewKind } from "../api/types";
 import { humanize } from "../model";
 import { useWork } from "../workspace";
+import { Button } from "./ui/button";
+import { Input, Label, NativeSelect } from "./ui/input";
 export default function NewSurface({ done }: { done: (id?: string) => void }) {
   const { client, graph, run } = useWork(),
     [kind, setKind] = useState("declarative"),
@@ -17,6 +19,7 @@ export default function NewSurface({ done }: { done: (id?: string) => void }) {
     [scope, setScope] = useState("");
   return (
     <form
+      className="grid gap-3.5"
       onSubmit={async (e) => {
         e.preventDefault();
         if (busy) return;
@@ -53,18 +56,18 @@ export default function NewSurface({ done }: { done: (id?: string) => void }) {
         if (success) done(id);
       }}
     >
-      <label>
+      <Label>
         Surface type
-        <select value={kind} onChange={(e) => setKind(e.target.value)}>
+        <NativeSelect value={kind} onChange={(e) => setKind(e.target.value)}>
           <option value="declarative">Declarative view</option>
           <option value="bundle">HTML bundle</option>
-        </select>
-      </label>
+        </NativeSelect>
+      </Label>
       {kind === "declarative" ? (
         <>
-          <label>
+          <Label>
             View
-            <select
+            <NativeSelect
               value={view}
               onChange={(e) => {
                 const k = e.target.value as ViewKind;
@@ -83,34 +86,40 @@ export default function NewSurface({ done }: { done: (id?: string) => void }) {
                   {humanize(k)}
                 </option>
               ))}
-            </select>
-          </label>
-          <label>
+            </NativeSelect>
+          </Label>
+          <Label>
             Node type
-            <select value={type} onChange={(e) => setType(e.target.value)}>
+            <NativeSelect value={type} onChange={(e) => setType(e.target.value)}>
               {Object.keys(graph.ontology.node_types).map((t) => (
                 <option key={t}>{t}</option>
               ))}
-            </select>
-          </label>
+            </NativeSelect>
+          </Label>
         </>
       ) : (
         <>
-          <label>
+          <Label>
             HTML bundle
-            <input
+            <Input
               type="file"
               accept=".html,text/html"
               required
               onChange={(e) => setFile(e.target.files?.[0] ?? null)}
             />
-          </label>
-          <fieldset>
-            <legend>Allow bridge methods</legend>
+          </Label>
+          <fieldset className="grid gap-2">
+            <legend className="mb-1.5 text-[13px] font-medium text-subtle-foreground">
+              Allow bridge methods
+            </legend>
             {["node.query", "edge.list", "edge.list_batch", "plugin.command"].map(
               (m) => (
-              <label className="check" key={m}>
+              <label
+                className="flex min-h-9 items-center gap-2 font-mono text-[13px] text-subtle-foreground"
+                key={m}
+              >
                 <input
+                  className="size-4 accent-primary"
                   type="checkbox"
                   checked={methods.includes(m)}
                   onChange={(e) =>
@@ -127,9 +136,9 @@ export default function NewSurface({ done }: { done: (id?: string) => void }) {
           </fieldset>
         </>
       )}
-      <label>
+      <Label>
         Target
-        <select value={scope} onChange={(e) => setScope(e.target.value)}>
+        <NativeSelect value={scope} onChange={(e) => setScope(e.target.value)}>
           <option value="">Entire space</option>
           {graph.nodes
             .filter((n) => !n.node_type.startsWith("_"))
@@ -141,11 +150,11 @@ export default function NewSurface({ done }: { done: (id?: string) => void }) {
                 )}
               </option>
             ))}
-        </select>
-      </label>
-      <button className="primary" disabled={busy}>
+        </NativeSelect>
+      </Label>
+      <Button type="submit" size="touch" className="justify-self-end" disabled={busy}>
         {busy ? "Creating…" : "Create surface"}
-      </button>
+      </Button>
     </form>
   );
 }

@@ -7,12 +7,21 @@ export interface Work {
   client: PlugClient;
   graph: Graph;
   session: Session;
+  /** Active workspace scope (project / milestone IDs, or ""). */
   project: string;
   milestone: string;
+  /** Run a write; on failure the shell shows its error banner. */
   run: (action: () => Promise<unknown>) => Promise<boolean>;
+  /** Open the detail drawer for a node. */
   inspect: (node: GraphNode) => void;
   create: (type?: string) => void;
   stepUp: (r: StepRequest) => void;
+  /** Jump to an obligation in Decisions. */
+  openDecision?: (obligationId: string) => void;
+  /** Re-sync the graph now (after a write handled outside `run`). */
+  refresh?: () => void;
+  /** Layout hint: true at >= 900px. */
+  desktop?: boolean;
 }
 export const Workspace = createContext<Work | null>(null);
 export function useWork() {
@@ -20,3 +29,5 @@ export function useWork() {
   if (!work) throw new Error("Workspace context missing");
   return work;
 }
+/** Event the header's search button dispatches to the active view. */
+export const SEARCH_EVENT = "plug:search";

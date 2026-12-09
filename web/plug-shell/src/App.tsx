@@ -1,44 +1,58 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
-  Activity,
   Blocks,
   Bot,
   Box,
   Cable,
   ChevronDown,
   ChevronRight,
-  CircleDot,
   Columns3,
   Flag,
   Folder,
   GitPullRequest,
+  Hand,
   Layers,
-  List,
   LogOut,
   Menu,
   Moon,
   Plus,
-  ShieldCheck,
+  Search,
   SlidersHorizontal,
   Sun,
+  Wrench,
   X,
 } from "lucide-react";
 import { PlugClient } from "./api/plugClient";
-import type {
-  GraphNode,
-  LiveStatus,
-  Session,
-  Spec,
-  ViewKind,
-} from "./api/types";
-import {
-  AuthGate,
-  PasskeyStepUp,
-  type StepRequest,
-} from "./components/AuthGate";
-import Modal from "./components/Modal";
+import type { GraphNode, LiveStatus, Session, Spec } from "./api/types";
+import { AuthGate, PasskeyStepUp, type StepRequest } from "./components/AuthGate";
 import NewSurface from "./components/NewSurface";
-import { Principal } from "./components/UI";
+import { Empty, Principal } from "./components/UI";
+import { CountBadge } from "./components/ui/badge";
+import { Button } from "./components/ui/button";
+import {
+  Collapsible,
+  CollapsibleContent,
+  CollapsibleTrigger,
+} from "./components/ui/collapsible";
+import {
+  Dialog,
+  DialogBody,
+  DialogContent,
+  DialogHeader,
+  DialogTitle,
+} from "./components/ui/dialog";
+import { Kbd, NativeSelect } from "./components/ui/input";
+import {
+  Sheet,
+  SheetBody,
+  SheetContent,
+  SheetDescription,
+  SheetHeader,
+  SheetTitle,
+} from "./components/ui/sheet";
+import { decisionItems, splitQueue } from "./decisions";
+import { useIsDesktop } from "./hooks/useMediaQuery";
+import { cn } from "./lib/utils";
 import {
   applyCommits,
   field,
@@ -47,95 +61,194 @@ import {
   related,
   specOf,
   surfaceTitle,
-  viewNames,
+  ticket,
   type Graph,
 } from "./model";
-import { Workspace } from "./workspace";
+import { useHashRoute, type Route, type View } from "./route";
 import BundleHost from "./surfaces/BundleHost";
+import Decisions from "./surfaces/Decisions";
 import DeclarativeRenderer from "./surfaces/DeclarativeRenderer";
 import Detail from "./surfaces/Detail";
+import IssueViews from "./surfaces/IssueViews";
+import { RailPlanReview, Timeline } from "./surfaces/Reviews";
 import SchemaForm from "./surfaces/SchemaForm";
+import { SEARCH_EVENT, Workspace, type Work } from "./workspace";
 
-const views: Partial<Record<ViewKind, typeof Columns3>> = {
-  board: Columns3,
-  table: List,
-  approval_inbox: ShieldCheck,
-  timeline: GitPullRequest,
-  rail_plan_review: SlidersHorizontal,
-};
-const builtin: ViewKind[] = [
-  "board",
-  "table",
-  "approval_inbox",
-  "timeline",
-  "rail_plan_review",
-];
+/* ------------------------------------------------------------------ */
+/* Navigation pieces                                                   */
+/* ------------------------------------------------------------------ */
+
+function NavItem({
+  icon,
+  label,
+  active,
+  count,
+  onClick,
+  className,
+}: {
+  icon: React.ReactNode;
+  label: string;
+  active?: boolean;
+  count?: number;
+  onClick: () => void;
+  className?: string;
+}) {
+  return (
+    <button
+      type="button"
+      aria-current={active ? "page" : undefined}
+      onClick={onClick}
+      className={cn(
+        "flex h-8 w-full items-center gap-2.5 rounded-md px-2 text-left text-[13px] font-medium text-subtle-foreground transition-colors hover:bg-accent hover:text-foreground [&>svg]:size-4 [&>svg]:shrink-0 [&>svg]:text-muted-foreground",
+        active && "bg-accent text-foreground [&>svg]:text-foreground",
+        className,
+      )}
+    >
+      {icon}
+      <span className="min-w-0 flex-1 truncate">{label}</span>
+      {!!count && <CountBadge count={count} />}
+    </button>
+  );
+}
+
+function GroupLabel({ children }: { children: React.ReactNode }) {
+  return (
+    <h3 className="px-2 pt-4 pb-1 text-[11px] font-semibold tracking-[0.06em] text-faint-foreground uppercase">
+      {children}
+    </h3>
+  );
+}
+
 function ProjectTree({
-  nodes,
   graph,
   selected,
   choose,
+  touch,
 }: {
-  nodes: GraphNode[];
   graph: Graph;
   selected: string;
   choose: (id: string) => void;
+  touch?: boolean;
 }) {
   const [collapsed, setCollapsed] = useState<string[]>([]);
-  const render = (n: GraphNode, ancestors: string[]): React.ReactNode => {
+  const projects = graph.nodes.filter((n) => n.node_type === "project");
+  const render = (n: GraphNode, ancestors: string[], depth: number): React.ReactNode => {
     if (ancestors.includes(n.id)) return null;
     const children = related(graph, n, "parent_project", "in");
     const managers = ["human_manager", "agent_manager"].flatMap((k) =>
       related(graph, n, k).map((m) => (
         <span
-          key={k}
-          className="manager"
+          key={k + m.id}
           aria-label={k + " " + nameOf(m)}
           title={k.replace("_", " ") + " · " + nameOf(m)}
+          className={cn(
+            "inline-flex size-4 items-center justify-center rounded-full text-[9px] font-semibold",
+            m.node_type === "agent" ? "bg-state-review/15 text-state-review" : "bg-secondary text-subtle-foreground",
+          )}
         >
-          {m.node_type === "agent" ? <Bot size={10} /> : nameOf(m)[0]}
+          {m.node_type === "agent" ? <Bot className="size-2.5" /> : nameOf(m)[0]}
         </span>
       )),
     );
+    const open = !collapsed.includes(n.id);
     return (
-      <div key={n.id} className="treeGroup">
-        <div className={"treeRow " + (selected === n.id ? "on" : "")}>
+      <div key={n.id}>
+        <div
+          className={cn(
+            "group flex items-center gap-1 rounded-md pr-1.5 transition-colors hover:bg-accent",
+            touch ? "min-h-11" : "h-8",
+            selected === n.id && "bg-accent",
+          )}
+          style={{ paddingLeft: 4 + depth * 12 }}
+        >
           {children.length > 0 ? (
             <button
-              className="branch"
+              type="button"
               aria-label={"Toggle " + nameOf(n)}
-              aria-expanded={!collapsed.includes(n.id)}
+              aria-expanded={open}
+              className="inline-flex size-6 shrink-0 items-center justify-center rounded text-muted-foreground hover:text-foreground"
               onClick={() =>
-                setCollapsed(
-                  collapsed.includes(n.id)
-                    ? collapsed.filter((id) => id !== n.id)
-                    : [...collapsed, n.id],
-                )
+                setCollapsed(open ? [...collapsed, n.id] : collapsed.filter((id) => id !== n.id))
               }
             >
-              {collapsed.includes(n.id) ? <ChevronRight /> : <ChevronDown />}
+              {open ? <ChevronDown className="size-3.5" /> : <ChevronRight className="size-3.5" />}
             </button>
           ) : (
-            <Folder size={13} />
+            <span className="inline-flex size-6 shrink-0 items-center justify-center text-muted-foreground">
+              <Folder className="size-3.5" />
+            </span>
           )}
-          <button className="treeLink" onClick={() => choose(n.id)}>
+          <button
+            type="button"
+            aria-current={selected === n.id ? "true" : undefined}
+            className={cn(
+              "min-w-0 flex-1 truncate text-left font-medium",
+              touch ? "text-[15px]" : "text-[13px]",
+              selected === n.id ? "text-foreground" : "text-subtle-foreground group-hover:text-foreground",
+            )}
+            onClick={() => choose(n.id)}
+          >
             {nameOf(n)}
           </button>
-          <span className="managerGroup">{managers}</span>
+          <span className="flex -space-x-1">{managers}</span>
         </div>
-        {!collapsed.includes(n.id) &&
-          children.map((c) => render(c, [...ancestors, n.id]))}
+        {open && children.map((c) => render(c, [...ancestors, n.id], depth + 1))}
       </div>
     );
   };
+  if (!projects.length)
+    return <p className="px-2 py-1 text-xs text-muted-foreground">No projects</p>;
   return (
     <>
-      {nodes
+      {projects
         .filter((n) => !related(graph, n, "parent_project").length)
-        .map((n) => render(n, []))}
+        .map((n) => render(n, [], 0))}
     </>
   );
 }
+
+function ConnectionDot({ status, label }: { status: LiveStatus; label?: boolean }) {
+  const tone =
+    status === "Live"
+      ? "bg-success"
+      : status === "Demo"
+        ? "bg-state-review"
+        : "bg-warning animate-pulse";
+  const text = status === "Demo" ? "Local demo" : status;
+  return (
+    <span
+      className="inline-flex items-center gap-1.5 text-xs text-muted-foreground"
+      role="status"
+      aria-label={"Connection: " + text}
+      title={"Connection: " + text}
+    >
+      <span aria-hidden className={cn("size-2 rounded-full", tone)} />
+      {label && <span aria-hidden>{text}</span>}
+    </span>
+  );
+}
+
+const viewTitle = (view: View | undefined, surface?: GraphNode) => {
+  switch (view?.name) {
+    case "decisions":
+      return "Decisions";
+    case "work":
+      return "Work";
+    case "releases":
+      return "Releases & Milestones";
+    case "admin":
+      return "Ontology review";
+    case "surface":
+      return surface ? surfaceTitle(surface) : "Surface";
+    default:
+      return "Plug";
+  }
+};
+
+/* ------------------------------------------------------------------ */
+/* Shell                                                               */
+/* ------------------------------------------------------------------ */
+
 function Shell({
   client,
   session,
@@ -151,23 +264,28 @@ function Shell({
     [status, setStatus] = useState<LiveStatus>("Connecting"),
     [error, setError] = useState(""),
     [spaces, setSpaces] = useState<string[]>([client.space]);
-  const [selection, setSelection] = useState("board"),
-    [project, setProject] = useState(""),
-    [milestone, setMilestone] = useState(""),
-    [modal, setModal] = useState(""),
+  const [modal, setModal] = useState<"" | "surface" | "create">(""),
     [newType, setNewType] = useState("task"),
-    [detail, setDetail] = useState(""),
-    [step, setStep] = useState<StepRequest | null>(null);
+    [step, setStep] = useState<StepRequest | null>(null),
+    [sheet, setSheet] = useState<"" | "projects" | "more">("");
   const [revision, setRevision] = useState(0);
   const [theme, setTheme] = useState<"light" | "dark">(() =>
-      localStorage.getItem("plug.theme") === "light" ? "light" : "dark",
-    ),
-    [nav, setNav] = useState(false);
+    localStorage.getItem("plug.theme") === "light" ? "light" : "dark",
+  );
+  const [route, navigate] = useHashRoute();
+  const desktop = useIsDesktop();
   const refresh = useRef<() => void>(() => {});
+  const detailPushed = useRef(false);
+
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
     localStorage.setItem("plug.theme", theme);
+    document
+      .querySelector('meta[name="theme-color"]')
+      ?.setAttribute("content", theme === "dark" ? "#111214" : "#fbfbfa");
   }, [theme]);
+
+  /* Graph sync: full snapshot first, then incremental history diffs per SSE commit. */
   useEffect(() => {
     let active = true,
       running = false,
@@ -212,9 +330,7 @@ function Shell({
             const canPatch =
               entries.length < 100 &&
               entries.every(
-                (e) =>
-                  !e.redacted &&
-                  e.ontology_rev === loadedGraph!.ontology.version,
+                (e) => !e.redacted && e.ontology_rev === loadedGraph!.ontology.version,
               );
             if (canPatch) {
               if (entries.length > 0) {
@@ -226,7 +342,7 @@ function Shell({
               return;
             }
           } catch {
-            // Fall through to full snapshot load if incremental history fails.
+            // Fall through to a full snapshot load if incremental history fails.
           }
         }
         const metaBefore = await client.rpc("space.meta", {});
@@ -262,9 +378,7 @@ function Shell({
       .spaces()
       .then((data) => {
         if (active)
-          setSpaces([
-            ...new Set([client.space, ...data.spaces.map((s) => s.space_id)]),
-          ]);
+          setSpaces([...new Set([client.space, ...data.spaces.map((s) => s.space_id)])]);
       })
       .catch((e) => {
         if (active) setError(String(e));
@@ -278,10 +392,7 @@ function Shell({
   useEffect(() => {
     if (!graph) return;
     const now = Date.now();
-    const ends = Array.from(
-      graph.leases.values(),
-      (l) => l.expires_at_ms,
-    ).filter((end) => end > now);
+    const ends = Array.from(graph.leases.values(), (l) => l.expires_at_ms).filter((end) => end > now);
     if (!ends.length) return;
     const timer = setTimeout(
       () => refresh.current(),
@@ -289,6 +400,7 @@ function Shell({
     );
     return () => clearTimeout(timer);
   }, [graph]);
+
   const run = useCallback(async (action: () => Promise<unknown>) => {
     try {
       setError("");
@@ -300,381 +412,573 @@ function Shell({
       return false;
     }
   }, []);
-  const choose = (id: string) => {
-    setSelection(id);
-    setProject("");
-    setMilestone("");
-    setNav(false);
-    setDetail("");
+
+  const needsYou = useMemo(
+    () => (graph ? splitQueue(decisionItems(graph, session)).needsYou.length : 0),
+    [graph, session],
+  );
+
+  /* Default landing: Decisions when something needs a decision, else Work. */
+  useEffect(() => {
+    if (!graph || route.view) return;
+    navigate(
+      { view: needsYou > 0 ? { name: "decisions" } : { name: "work", mode: "board" } },
+      { replace: true },
+    );
+  }, [graph, route.view, needsYou, navigate]);
+
+  const go = (view: View, extra?: Partial<Route>) => {
+    setSheet("");
+    navigate({ view, node: "", ...extra });
   };
-  const create = (type = "task") => {
+  const setScope = (scope: Partial<Pick<Route, "project" | "milestone">>) => {
+    setSheet("");
+    navigate({ project: "", milestone: "", ...scope }, { replace: true });
+  };
+  const create = useCallback((type = "task") => {
     setNewType(type);
     setModal("create");
+  }, []);
+  const inspect = useCallback(
+    (n: GraphNode) => {
+      detailPushed.current = !route.node;
+      navigate({ node: n.id });
+    },
+    [navigate, route.node],
+  );
+  const closeDetail = () => {
+    if (detailPushed.current) {
+      detailPushed.current = false;
+      history.back();
+    } else navigate({ node: "" }, { replace: true });
   };
-  const surface = graph?.byId.get(selection),
-    spec: Spec = surface
-      ? (specOf(surface) ?? { kind: "board", node_type: "task" })
-      : {
-          kind: builtin.includes(selection as ViewKind)
-            ? (selection as ViewKind)
-            : "board",
-          node_type: "task",
-        };
-  const title = surface
-    ? surfaceTitle(surface)
-    : project
-      ? nameOf(graph?.byId.get(project))
-      : milestone
-        ? nameOf(graph?.byId.get(milestone))
-        : viewNames[spec.kind];
-  const Icon =
-    surface?.fields.surface_kind === "bundle"
-      ? Blocks
-      : (views[spec.kind] ?? Layers);
-  const scope =
-    surface && graph ? related(graph, surface, "surface_scope")[0] : undefined;
-  const scopeTarget = scope?.id;
+  const openDecision = useCallback(
+    (id: string) => {
+      detailPushed.current = false;
+      setSheet("");
+      navigate({ view: { name: "decisions", id }, node: "" });
+    },
+    [navigate],
+  );
+
+  const view = route.view;
+  const surface = view?.name === "surface" ? graph?.byId.get(view.id) : undefined;
+  const scopeNode = surface && graph ? related(graph, surface, "surface_scope")[0] : undefined;
   const activeProject =
-    project || (scope?.node_type === "project" ? scope.id : "");
+    route.project || (scopeNode?.node_type === "project" ? scopeNode.id : "");
   const activeMilestone =
-    milestone || (scope?.node_type === "milestone" ? scope.id : "");
-  const tasks =
-    graph?.nodes.filter(
-      (n) =>
-        n.node_type === spec.node_type &&
-        (!activeProject ||
-          related(graph, n, "in_project").some(
-            (p) => p.id === activeProject,
-          )) &&
-        (!activeMilestone ||
-          related(graph, n, "in_milestone").some(
-            (m) => m.id === activeMilestone,
-          )),
-    ) ?? [];
-  const projects = graph?.nodes.filter((n) => n.node_type === "project") ?? [],
-    milestones = graph?.nodes.filter((n) => n.node_type === "milestone") ?? [],
-    surfaces = graph?.nodes.filter((n) => n.node_type === "_surface") ?? [];
-  const approvals =
-    graph?.nodes.filter(
-      (n) => n.node_type === "_obligation" && n.fields.status === "pending",
-    ).length ?? 0;
-  const isIssue =
-    !surface || surface.fields.surface_kind !== "bundle"
-      ? ["board", "table"].includes(spec.kind)
-      : false;
-  const summary = isIssue
-    ? tasks.length +
-      " " +
-      (spec.node_type === "task" ? "issues" : spec.node_type + " items") +
-      " · " +
-      projects.length +
-      " projects"
-    : spec.kind === "approval_inbox"
-      ? approvals + " pending obligations"
-      : spec.kind === "timeline"
-        ? (graph?.nodes.filter((n) => n.node_type === "release").length ?? 0) +
-          " releases · " +
-          milestones.length +
-          " milestones"
-        : spec.kind === "rail_plan_review"
-          ? "Current ontology · revision " + (graph?.ontology.version ?? "…")
-          : surface
-            ? field(surface, "surface_kind") + " surface"
-            : "";
-  return (
-    <div className="app">
-      {nav && (
-        <button
-          className="navShade"
-          aria-label="Close navigation"
-          onClick={() => setNav(false)}
-        />
-      )}
-      <aside className={"sidebar " + (nav ? "visible" : "")}>
-        <div className="brand">
-          <span className="brandMark">
-            <Cable size={20} />
-          </span>
-          <b>Plug</b>
-          <span className="version">v2</span>
-        </div>
-        <label className="spacePicker">
-          <Box size={16} />
-          <select
-            aria-label="Space"
-            value={client.space}
-            onChange={(e) => switchSpace(e.target.value)}
-          >
-            {spaces.map((s) => (
-              <option key={s}>{s}</option>
-            ))}
-          </select>
-          <ChevronDown size={12} />
-        </label>
-        <nav>
-          <div className="navGroup">
-            <h3>Workspace</h3>
-            {builtin.map((v) => {
-              const I = views[v]!;
-              return (
-                <button
-                  key={v}
-                  className={
-                    "navLink " +
-                    (selection === v && !project && !milestone ? "on" : "")
-                  }
-                  aria-current={
-                    selection === v && !project && !milestone
-                      ? "page"
-                      : undefined
-                  }
-                  onClick={() => choose(v)}
-                >
-                  <I size={15} />
-                  {viewNames[v]}
-                  {v === "approval_inbox" && approvals > 0 && (
-                    <span className="navCount">{approvals}</span>
-                  )}
-                </button>
-              );
-            })}
-          </div>
-          <div className="navGroup">
-            <h3>Projects</h3>
-            {graph && (
-              <ProjectTree
-                nodes={projects}
-                graph={graph}
-                selected={project}
-                choose={(id) => {
-                  choose("board");
-                  setProject(id);
-                }}
-              />
-            )}
-            {!projects.length && <small>No projects</small>}
-          </div>
-          <div className="navGroup">
-            <h3>Milestones</h3>
-            {milestones.map((n) => (
-              <button
-                key={n.id}
-                className={"navLink " + (milestone === n.id ? "on" : "")}
-                onClick={() => {
-                  choose("board");
-                  setMilestone(n.id);
-                }}
-              >
-                <Flag size={14} />
-                {nameOf(n)}
-              </button>
-            ))}
-            {!milestones.length && <small>No milestones</small>}
-          </div>
-          <div className="navGroup">
-            <h3>Surfaces</h3>
-            {surfaces.map((n) => (
-              <button
-                key={n.id}
-                className={"navLink " + (selection === n.id ? "on" : "")}
-                onClick={() => choose(n.id)}
-              >
-                <Blocks size={14} />
-                {surfaceTitle(n)}
-              </button>
-            ))}
-            <button
-              className="navLink newSurface"
-              onClick={() => {
-                setModal("surface");
-                setNav(false);
-              }}
-            >
-              <Plus size={14} />
-              New surface
-            </button>
-          </div>
-        </nav>
-        <div className="profile">
-          <Principal
-            node={session.principal_node}
-            id={session.actor!.id}
-            provider={session.actor!.authentication_plugin}
+    route.milestone || (scopeNode?.node_type === "milestone" ? scopeNode.id : "");
+  const projectNode = route.project ? graph?.byId.get(route.project) : undefined;
+  const milestoneNode = route.milestone ? graph?.byId.get(route.milestone) : undefined;
+  const surfaces = graph?.nodes.filter((n) => n.node_type === "_surface") ?? [];
+  const milestones = graph?.nodes.filter((n) => n.node_type === "milestone") ?? [];
+  const title = viewTitle(view, surface);
+  const detailNode = route.node ? graph?.byId.get(route.node) : undefined;
+  const searchable = view?.name === "decisions" || view?.name === "work";
+
+  const work: Work | null = graph
+    ? {
+        client,
+        graph,
+        session,
+        project: activeProject,
+        milestone: activeMilestone,
+        run,
+        create,
+        inspect,
+        stepUp: setStep,
+        openDecision,
+        refresh: () => refresh.current(),
+        desktop,
+      }
+    : null;
+
+  let content: React.ReactNode = null;
+  if (graph)
+    switch (view?.name) {
+      case "decisions":
+        content = (
+          <Decisions
+            selectedId={view.id}
+            onSelect={(id, opts) => navigate({ view: { name: "decisions", id } }, opts)}
           />
-          <button
-            className="icon"
-            title="Sign out"
-            aria-label="Sign out"
-            onClick={() => void logout()}
-          >
-            <LogOut size={15} />
-          </button>
+        );
+        break;
+      case "work":
+        content = (
+          <IssueViews
+            spec={{ kind: "board", node_type: "task" }}
+            mode={view.mode === "list" ? "table" : "board"}
+            onModeChange={(m) =>
+              navigate({ view: { name: "work", mode: m === "table" ? "list" : "board" } }, { replace: true })
+            }
+          />
+        );
+        break;
+      case "releases":
+        content = <Timeline />;
+        break;
+      case "admin":
+        content = <RailPlanReview />;
+        break;
+      case "surface":
+        if (!surface) content = <Empty>This surface no longer exists.</Empty>;
+        else if (surface.fields.surface_kind === "bundle")
+          content = (
+            <BundleHost
+              key={surface.id + "/" + field(surface, "blob_digest")}
+              client={client}
+              surface={surface}
+              actor={session.actor!}
+              target={scopeNode?.id}
+              refreshKey={revision}
+              theme={theme}
+            />
+          );
+        else {
+          const spec: Spec = specOf(surface) ?? { kind: "board", node_type: "task" };
+          content = (
+            <DeclarativeRenderer key={surface.id} spec={spec} target={scopeNode?.id} />
+          );
+        }
+        break;
+    }
+
+  const scopeChips = (projectNode || milestoneNode) && (
+    <div className="flex min-w-0 items-center gap-1.5">
+      {[projectNode, milestoneNode].map(
+        (n) =>
+          n && (
+            <span
+              key={n.id}
+              className="inline-flex h-7 min-w-0 items-center gap-1 rounded-full border border-border bg-muted pr-1 pl-2.5 text-xs font-medium text-subtle-foreground"
+            >
+              {n.node_type === "milestone" ? <Flag className="size-3 shrink-0" /> : <Layers className="size-3 shrink-0" />}
+              <span className="max-w-[10rem] truncate">{nameOf(n)}</span>
+              <button
+                type="button"
+                aria-label={"Clear " + n.node_type + " scope"}
+                onClick={() =>
+                  setScope(n.node_type === "milestone" ? { project: route.project } : { milestone: route.milestone })
+                }
+                className="inline-flex size-5 items-center justify-center rounded-full text-muted-foreground hover:bg-accent hover:text-foreground"
+              >
+                <X className="size-3" />
+              </button>
+            </span>
+          ),
+      )}
+    </div>
+  );
+
+  const workspaceTools = (touch: boolean) => (
+    <div className="grid gap-0.5">
+      <NavItem
+        icon={<SlidersHorizontal />}
+        label="Ontology review"
+        active={view?.name === "admin"}
+        className={touch ? "h-11 text-[15px]" : undefined}
+        onClick={() => go({ name: "admin", tool: "ontology" })}
+      />
+      {surfaces.map((n) => (
+        <NavItem
+          key={n.id}
+          icon={<Blocks />}
+          label={surfaceTitle(n)}
+          active={view?.name === "surface" && view.id === n.id}
+          className={touch ? "h-11 text-[15px]" : undefined}
+          onClick={() => go({ name: "surface", id: n.id })}
+        />
+      ))}
+      <NavItem
+        icon={<Plus />}
+        label="New surface"
+        className={touch ? "h-11 text-[15px]" : undefined}
+        onClick={() => {
+          setSheet("");
+          setModal("surface");
+        }}
+      />
+      <NavItem
+        icon={theme === "dark" ? <Sun /> : <Moon />}
+        label={theme === "dark" ? "Light theme" : "Dark theme"}
+        className={touch ? "h-11 text-[15px]" : undefined}
+        onClick={() => setTheme(theme === "dark" ? "light" : "dark")}
+      />
+      <div
+        className={cn(
+          "flex items-center gap-2.5 px-2 text-xs text-muted-foreground",
+          touch ? "h-11" : "h-8",
+        )}
+      >
+        <Box className="size-4 shrink-0" />
+        <span className="min-w-0 flex-1">Revision</span>
+        <span className="font-mono tabular-nums">{revision}</span>
+      </div>
+      <NavItem
+        icon={<LogOut />}
+        label="Sign out"
+        className={touch ? "h-11 text-[15px]" : undefined}
+        onClick={() => void logout()}
+      />
+    </div>
+  );
+
+  const spacePicker = (
+    <NativeSelect
+      aria-label="Space"
+      value={client.space}
+      wrapperClassName="min-w-0"
+      className="h-8 border-transparent bg-transparent pl-2 text-[13px] font-medium hover:bg-accent desk:h-8"
+      onChange={(e) => switchSpace(e.target.value)}
+    >
+      {spaces.map((s) => (
+        <option key={s}>{s}</option>
+      ))}
+    </NativeSelect>
+  );
+
+  const sidebar = (
+    <aside className="flex w-[248px] shrink-0 flex-col border-r border-border">
+      <div className="flex h-12 shrink-0 items-center gap-1.5 px-3">
+        <span className="inline-flex size-6 shrink-0 items-center justify-center rounded-md bg-primary text-primary-foreground">
+          <Cable className="size-3.5" />
+        </span>
+        {spacePicker}
+      </div>
+      <nav aria-label="Workspace" className="min-h-0 flex-1 overflow-y-auto px-2 pb-3">
+        <div className="grid gap-0.5 pt-1">
+          <NavItem
+            icon={<Hand />}
+            label="Decisions"
+            count={needsYou}
+            active={view?.name === "decisions"}
+            onClick={() => go({ name: "decisions" })}
+          />
+          <NavItem
+            icon={<Columns3 />}
+            label="Work"
+            active={view?.name === "work"}
+            onClick={() =>
+              go({ name: "work", mode: view?.name === "work" ? view.mode : "board" })
+            }
+          />
+          <NavItem
+            icon={<GitPullRequest />}
+            label="Releases & Milestones"
+            active={view?.name === "releases"}
+            onClick={() => go({ name: "releases" })}
+          />
         </div>
-      </aside>
-      <main className="main">
-        <header className="topbar">
+        <GroupLabel>Projects</GroupLabel>
+        <NavItem
+          icon={<Layers />}
+          label="All projects"
+          active={!route.project}
+          onClick={() => setScope({ milestone: route.milestone })}
+        />
+        {graph && (
+          <ProjectTree
+            graph={graph}
+            selected={route.project}
+            choose={(id) => setScope({ project: id, milestone: route.milestone })}
+          />
+        )}
+        {milestones.length > 0 && (
+          <>
+            <GroupLabel>Milestones</GroupLabel>
+            {milestones.map((n) => (
+              <NavItem
+                key={n.id}
+                icon={<Flag />}
+                label={nameOf(n)}
+                active={route.milestone === n.id}
+                onClick={() =>
+                  setScope({
+                    project: route.project,
+                    milestone: route.milestone === n.id ? "" : n.id,
+                  })
+                }
+              />
+            ))}
+          </>
+        )}
+      </nav>
+      <Collapsible className="shrink-0 border-t border-border px-2 py-1.5">
+        <CollapsibleTrigger className="h-8 px-2 text-xs text-muted-foreground">
+          <Wrench className="size-3.5" />
+          Workspace tools
+        </CollapsibleTrigger>
+        <CollapsibleContent className="pb-1">{workspaceTools(false)}</CollapsibleContent>
+      </Collapsible>
+      <div className="flex h-12 shrink-0 items-center gap-2 border-t border-border px-3">
+        <Principal
+          node={session.principal_node}
+          id={session.actor!.id}
+          provider={session.actor!.authentication_plugin}
+        />
+      </div>
+    </aside>
+  );
+
+  const header = (
+    <header className="flex h-12 shrink-0 items-center gap-2 border-b border-border px-3 desk:px-5">
+      <h1 className="min-w-0 truncate text-[15px] font-semibold tracking-[-0.01em]">{title}</h1>
+      {view?.name === "decisions" ? (
+        <CountBadge count={needsYou} tone={needsYou ? "attention" : "neutral"} aria-label={needsYou + " need you"} />
+      ) : (
+        needsYou > 0 &&
+        desktop && (
           <button
-            className="icon mobile"
-            aria-label="Open navigation"
-            onClick={() => setNav(true)}
+            type="button"
+            onClick={() => go({ name: "decisions" })}
+            className="inline-flex h-6 items-center gap-1 rounded-full border border-attention/40 bg-attention/10 px-2 text-xs font-medium text-attention hover:bg-attention/18"
           >
-            <Menu size={18} />
+            <Hand className="size-3" />
+            {needsYou} need you
           </button>
-          <span className="crumb">
-            <Layers size={14} />
-            Workspace <ChevronRight size={12} />
-          </span>
-          <span>
-            {surface
-              ? "Surfaces"
-              : project
-                ? "Projects"
-                : milestone
-                  ? "Milestones"
-                  : viewNames[spec.kind]}
-          </span>
-          <span className="toolSpacer" />
-          <span className={"connection " + status.toLowerCase()}>
-            <i />
-            {status === "Demo" ? "Local demo" : status}
-          </span>
-          <button
-            className="icon theme"
-            title="Toggle theme"
-            aria-label="Toggle theme"
-            onClick={() => setTheme(theme === "dark" ? "light" : "dark")}
-          >
-            {theme === "dark" ? <Sun size={16} /> : <Moon size={16} />}
-          </button>
-        </header>
+        )
+      )}
+      {desktop && scopeChips}
+      <span className="flex-1" />
+      {searchable && (
+        <Button
+          variant="ghost"
+          size={desktop ? "icon-sm" : "icon-touch"}
+          aria-label={view?.name === "decisions" ? "Search and filter decisions" : "Search issues"}
+          onClick={() => window.dispatchEvent(new Event(SEARCH_EVENT))}
+        >
+          <Search />
+        </Button>
+      )}
+      {view?.name === "work" && graph && (
+        <Button
+          size={desktop ? "sm" : "icon-touch"}
+          variant={desktop ? "default" : "ghost"}
+          aria-label="New issue"
+          onClick={() => create("task")}
+        >
+          <Plus />
+          {desktop && (
+            <>
+              New issue <Kbd className="border-primary-foreground/20 bg-primary-foreground/10 text-primary-foreground">C</Kbd>
+            </>
+          )}
+        </Button>
+      )}
+      <ConnectionDot status={status} label={desktop} />
+    </header>
+  );
+
+  const tabs = (
+    <nav
+      aria-label="Primary"
+      className="box-content flex h-14 shrink-0 border-t border-border bg-background pb-[env(safe-area-inset-bottom)]"
+    >
+      {(
+        [
+          ["Decide", <Hand key="i" />, view?.name === "decisions", () => go({ name: "decisions" }), needsYou],
+          ["Work", <Columns3 key="i" />, view?.name === "work", () => go({ name: "work", mode: view?.name === "work" ? view.mode : "board" }), 0],
+          ["Projects", <Layers key="i" />, sheet === "projects" || !!route.project, () => setSheet("projects"), 0],
+          ["More", <Menu key="i" />, sheet === "more" || ["releases", "admin", "surface"].includes(view?.name ?? ""), () => setSheet("more"), 0],
+        ] as const
+      ).map(([label, icon, active, onClick, count]) => (
+        <button
+          key={label}
+          type="button"
+          aria-current={active ? "page" : undefined}
+          onClick={onClick}
+          className={cn(
+            "relative flex min-h-[44px] flex-1 flex-col items-center justify-center gap-0.5 text-[11px] font-medium text-muted-foreground transition-colors [&>svg]:size-5",
+            active && "text-foreground",
+          )}
+        >
+          {icon}
+          {label}
+          {count > 0 && (
+            <CountBadge count={count} className="absolute top-1 left-[calc(50%+4px)]" aria-label={count + " need you"} />
+          )}
+        </button>
+      ))}
+    </nav>
+  );
+
+  return (
+    <div className="flex h-dvh overflow-hidden bg-background text-foreground">
+      {desktop && sidebar}
+      <main className="flex min-w-0 flex-1 flex-col">
+        {header}
+        {!desktop && scopeChips && (
+          <div className="flex h-10 shrink-0 items-center gap-2 overflow-x-auto border-b border-border px-3">
+            {scopeChips}
+          </div>
+        )}
         {error && (
-          <div className="errorBar" role="alert">
-            {error}
-            <button
+          <div
+            role="alert"
+            className="flex shrink-0 items-center gap-3 border-b border-destructive/30 bg-destructive/10 px-4 py-2 text-[13px] text-destructive"
+          >
+            <span className="min-w-0 flex-1 break-words">{error}</span>
+            <Button
+              variant="outline"
+              size="xs"
               onClick={() => {
                 setError("");
                 refresh.current();
               }}
             >
               Retry
-            </button>
-            <button
-              className="icon"
-              aria-label="Dismiss error"
-              onClick={() => setError("")}
-            >
-              <X size={14} />
-            </button>
+            </Button>
+            <Button variant="ghost" size="icon-sm" aria-label="Dismiss error" onClick={() => setError("")}>
+              <X className="size-3.5" />
+            </Button>
           </div>
         )}
-        <div className="pageHead">
-          <div className="pageIcon">
-            <Icon size={25} />
-          </div>
-          <div>
-            <h1>{title}</h1>
-            <p>{summary}</p>
-          </div>
-          <span className="toolSpacer" />
-          {isIssue && graph && (
-            <button
-              className="primary newIssue"
-              onClick={() => create(spec.node_type)}
-            >
-              <Plus size={15} />
-              New {spec.node_type === "task" ? "issue" : spec.node_type}
-              <kbd>C</kbd>
-            </button>
+        <div
+          className="min-h-0 flex-1 overflow-y-auto"
+          style={desktop ? undefined : ({ "--safe-bottom": "0px" } as React.CSSProperties)}
+        >
+          {work ? (
+            <Workspace.Provider value={work}>{content}</Workspace.Provider>
+          ) : (
+            <div className="flex h-full items-center justify-center gap-2 text-[13px] text-muted-foreground">
+              <span className="size-2 animate-pulse rounded-full bg-primary" />
+              Loading workspace…
+            </div>
           )}
         </div>
-        {graph ? (
-          <Workspace.Provider
-            value={{
-              client,
-              graph,
-              session,
-              project: activeProject,
-              milestone: activeMilestone,
-              run,
-              create,
-              inspect: (n) => setDetail(n.id),
-              stepUp: setStep,
-            }}
-          >
-            <div className="viewBody">
-              {surface?.fields.surface_kind === "bundle" ? (
-                <BundleHost
-                  key={surface.id + "/" + field(surface, "blob_digest")}
-                  client={client}
-                  surface={surface}
-                  actor={session.actor!}
-                  target={scopeTarget}
-                  refreshKey={revision}
-                  theme={theme}
-                />
-              ) : (
-                <DeclarativeRenderer
-                  key={selection + project + milestone}
-                  spec={spec}
-                  target={scopeTarget}
-                />
-              )}
-            </div>
-            {modal === "surface" && (
-              <Modal title="New surface" close={() => setModal("")}>
-                {error && <p role="alert">{error}</p>}
+        {!desktop && tabs}
+      </main>
+
+      {work && (
+        <Workspace.Provider value={work}>
+          <Dialog open={modal === "create"} onOpenChange={(o) => !o && setModal("")}>
+            <DialogContent aria-describedby={undefined}>
+              <DialogHeader>
+                <DialogTitle>{"Create " + (newType === "task" ? "issue" : newType)}</DialogTitle>
+              </DialogHeader>
+              <DialogBody>
+                <SchemaForm type={newType} done={() => setModal("")} />
+              </DialogBody>
+            </DialogContent>
+          </Dialog>
+          <Dialog open={modal === "surface"} onOpenChange={(o) => !o && setModal("")}>
+            <DialogContent aria-describedby={undefined}>
+              <DialogHeader>
+                <DialogTitle>New surface</DialogTitle>
+              </DialogHeader>
+              <DialogBody>
                 <NewSurface
                   done={(id) => {
                     setModal("");
-                    if (id) choose(id);
+                    if (id) go({ name: "surface", id });
                   }}
                 />
-              </Modal>
-            )}
-            {modal === "create" && (
-              <Modal
-                title={"Create " + (newType === "task" ? "issue" : newType)}
-                close={() => setModal("")}
-              >
-                {error && <p role="alert">{error}</p>}
-                <SchemaForm type={newType} done={() => setModal("")} />
-              </Modal>
-            )}
-            {detail && graph.byId.has(detail) && (
-              <Modal drawer title="Details" close={() => setDetail("")}>
-                {error && <p role="alert">{error}</p>}
-                <Detail key={detail} node={graph.byId.get(detail)!} />
-              </Modal>
-            )}
-            {step && (
-              <PasskeyStepUp
-                client={client}
-                request={step}
-                close={() => setStep(null)}
-                done={() => {
-                  setStep(null);
-                  refresh.current();
-                }}
-              />
-            )}
-          </Workspace.Provider>
-        ) : (
-          <div className="loading">
-            <Activity size={16} />
-            Loading workspace…
-          </div>
-        )}
-        <footer>
-          <CircleDot size={12} />
-          <span>Revision {revision}</span>
-          <span className="toolSpacer" />
-          {isIssue && (
+              </DialogBody>
+            </DialogContent>
+          </Dialog>
+          <Sheet open={!!detailNode} onOpenChange={(o) => !o && closeDetail()}>
+            <SheetContent side={desktop ? "right" : "bottom"} className={desktop ? undefined : "h-[92dvh]"} aria-describedby={undefined}>
+              <SheetHeader className="border-b border-border">
+                <SheetTitle className="flex items-center gap-2 text-[13px] font-medium text-muted-foreground">
+                  Details
+                  {detailNode && <span className="font-mono text-xs">{ticket(detailNode)}</span>}
+                </SheetTitle>
+              </SheetHeader>
+              <SheetBody className="pt-4 desk:px-6">
+                {detailNode && <Detail key={detailNode.id} node={detailNode} />}
+              </SheetBody>
+            </SheetContent>
+          </Sheet>
+          {!desktop && (
             <>
-              <kbd>/</kbd> Search <kbd>C</kbd> Create
+              <Sheet open={sheet === "projects"} onOpenChange={(o) => !o && setSheet("")}>
+                <SheetContent side="bottom" aria-describedby="projects-desc">
+                  <SheetHeader>
+                    <SheetTitle>Projects</SheetTitle>
+                    <SheetDescription id="projects-desc">
+                      Scope {title} without leaving it.
+                    </SheetDescription>
+                  </SheetHeader>
+                  <SheetBody className="grid gap-0.5">
+                    <NavItem
+                      icon={<Layers />}
+                      label="All projects"
+                      active={!route.project}
+                      className="h-11 text-[15px]"
+                      onClick={() => setScope({ milestone: route.milestone })}
+                    />
+                    <ProjectTree
+                      graph={work.graph}
+                      touch
+                      selected={route.project}
+                      choose={(id) => setScope({ project: id, milestone: route.milestone })}
+                    />
+                    {milestones.length > 0 && <GroupLabel>Milestones</GroupLabel>}
+                    {milestones.map((n) => (
+                      <NavItem
+                        key={n.id}
+                        icon={<Flag />}
+                        label={nameOf(n)}
+                        active={route.milestone === n.id}
+                        className="h-11 text-[15px]"
+                        onClick={() =>
+                          setScope({ project: route.project, milestone: route.milestone === n.id ? "" : n.id })
+                        }
+                      />
+                    ))}
+                  </SheetBody>
+                </SheetContent>
+              </Sheet>
+              <Sheet open={sheet === "more"} onOpenChange={(o) => !o && setSheet("")}>
+                <SheetContent side="bottom" aria-describedby="more-desc">
+                  <SheetHeader>
+                    <SheetTitle>More</SheetTitle>
+                    <SheetDescription id="more-desc" className="flex items-center gap-2">
+                      <ConnectionDot status={status} label /> · {client.space}
+                    </SheetDescription>
+                  </SheetHeader>
+                  <SheetBody className="grid gap-0.5">
+                    <NavItem
+                      icon={<GitPullRequest />}
+                      label="Releases & Milestones"
+                      active={view?.name === "releases"}
+                      className="h-11 text-[15px]"
+                      onClick={() => go({ name: "releases" })}
+                    />
+                    <GroupLabel>Workspace tools</GroupLabel>
+                    {workspaceTools(true)}
+                    {spaces.length > 1 && (
+                      <>
+                        <GroupLabel>Space</GroupLabel>
+                        {spacePicker}
+                      </>
+                    )}
+                    <div className="mt-3 border-t border-border pt-3">
+                      <Principal
+                        node={session.principal_node}
+                        id={session.actor!.id}
+                        provider={session.actor!.authentication_plugin}
+                      />
+                    </div>
+                  </SheetBody>
+                </SheetContent>
+              </Sheet>
             </>
           )}
-        </footer>
-      </main>
+          {step && (
+            <PasskeyStepUp
+              client={client}
+              request={step}
+              close={() => setStep(null)}
+              done={() => {
+                setStep(null);
+                refresh.current();
+              }}
+            />
+          )}
+        </Workspace.Provider>
+      )}
     </div>
   );
 }
@@ -698,30 +1002,28 @@ export default function App() {
         return;
       }
       let id = space;
-      {
-        try {
-          const res = await fetch("/healthz", {
-            credentials: "same-origin",
-            signal: AbortSignal.timeout(4000),
-          });
-          if (res.ok) {
-            const health = await res.json();
+      try {
+        const res = await fetch("/healthz", {
+          credentials: "same-origin",
+          signal: AbortSignal.timeout(4000),
+        });
+        if (res.ok) {
+          const health = await res.json();
+          if (
+            Array.isArray(health.spaces) &&
+            health.spaces.every((s: unknown) => typeof s === "string")
+          ) {
+            if (active) setDiscovered(health.spaces);
             if (
-              Array.isArray(health.spaces) &&
-              health.spaces.every((s: unknown) => typeof s === "string")
-            ) {
-              if (active) setDiscovered(health.spaces);
-              if (
-                !new URLSearchParams(location.search).has("space") &&
-                health.spaces.length &&
-                !health.spaces.includes(space)
-              )
-                id = health.spaces[0];
-            }
+              !new URLSearchParams(location.search).has("space") &&
+              health.spaces.length &&
+              !health.spaces.includes(space)
+            )
+              id = health.spaces[0];
           }
-        } catch {
-          /* Auth discovery handles unavailable servers. */
         }
+      } catch {
+        /* Auth discovery handles unavailable servers. */
       }
       if (active) setClient(new PlugClient(id));
     }
@@ -739,7 +1041,11 @@ export default function App() {
     setSpace(id);
   };
   if (!client)
-    return <div className="loading">{failure || "Connecting to Plug…"}</div>;
+    return (
+      <div className="flex h-dvh items-center justify-center text-[13px] text-muted-foreground">
+        {failure || "Connecting to Plug…"}
+      </div>
+    );
   return (
     <AuthGate
       key={client.space + Boolean(client.demo)}
@@ -749,12 +1055,7 @@ export default function App() {
       switchSpace={switchSpace}
     >
       {(session, logout) => (
-        <Shell
-          client={client}
-          session={session}
-          logout={logout}
-          switchSpace={switchSpace}
-        />
+        <Shell client={client} session={session} logout={logout} switchSpace={switchSpace} />
       )}
     </AuthGate>
   );

@@ -16,12 +16,12 @@ import { randomId, type PlugClient } from "./api/plugClient";
 
 export const states = ["open", "in_progress", "in_review", "blocked", "done"];
 export const viewNames: Record<ViewKind, string> = {
-  board: "Engineering board",
-  table: "Issue list",
-  detail: "Issue details",
+  board: "Board",
+  table: "List",
+  detail: "Details",
   form: "New issue",
-  timeline: "Release timeline",
-  approval_inbox: "Approval inbox",
+  timeline: "Releases & Milestones",
+  approval_inbox: "Decisions",
   rail_plan_review: "Ontology review",
 };
 export const humanize = (s: string) =>
@@ -39,8 +39,79 @@ export const nameOf = (node?: GraphNode) =>
           node.id,
       )
     : "Unknown";
-export const ticket = (node: GraphNode) =>
-  node.id.length <= 20 ? node.id : node.id.slice(0, 8);
+const ULID = /^[0-9A-HJKMNP-TV-Z]{26}$/i;
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+/**
+ * The short, human-facing ID for a node. Readable IDs such as `bb-task-94`
+ * render in full; only opaque machine IDs (raw ULIDs, UUIDs) are shortened.
+ */
+export const ticket = (node: GraphNode | string) => {
+  const id = typeof node === "string" ? node : node.id;
+  return ULID.test(id) || UUID.test(id) ? id.slice(0, 8) : id;
+};
+/** States that end a task's lifecycle even if the ontology doesn't flag them. */
+export const TERMINAL_STATES = new Set(["done", "cancelled", "canceled", "completed"]);
+function statefulConfig(type: TypeDef | undefined): Fields | undefined {
+  const config = type?.compose?.find((t) => t.trait === "std.stateful")?.config;
+  const machines = config?.machines as Record<string, Fields> | undefined;
+  return machines
+    ? Object.values(machines).find((m) => (m.field ?? "state") === "state")
+    : config;
+}
+/** Ordered states declared by a type's state machine (or the default set). */
+export function stateList(type: TypeDef | undefined): string[] {
+  const declared = statefulConfig(type)?.states;
+  if (declared && typeof declared === "object" && !Array.isArray(declared)) {
+    const keys = Object.keys(declared);
+    if (keys.length) return keys;
+  }
+  return states;
+}
+/** Whether `state` is terminal for this node's type. */
+export function isTerminal(graph: Graph, node: GraphNode | undefined, state = field(node, "state")) {
+  if (!state) return false;
+  if (TERMINAL_STATES.has(state)) return true;
+  const declared = node
+    ? (statefulConfig(graph.ontology.node_types[node.node_type])?.states as
+        | Record<string, { terminal?: boolean }>
+        | undefined)
+    : undefined;
+  return declared?.[state]?.terminal === true;
+}
+/** Compact relative time: "just now", "5m ago", "3h ago", "2d ago", or a date. */
+export function relTime(ms: number | undefined, now = Date.now()) {
+  if (!ms || !Number.isFinite(ms)) return "";
+  const s = Math.round((now - ms) / 1000);
+  if (s < 45) return "just now";
+  const m = Math.round(s / 60);
+  if (m < 60) return m + "m ago";
+  const h = Math.round(m / 60);
+  if (h < 24) return h + "h ago";
+  const d = Math.round(h / 24);
+  if (d < 14) return d + "d ago";
+  return new Date(ms).toLocaleDateString(undefined, { month: "short", day: "numeric" });
+}
+/** Last activity on a node, best effort. */
+export const touchedAt = (node: GraphNode | undefined) =>
+  node?.updated_at_ms ?? node?.created_at_ms ?? 0;
+/**
+ * Resolve an actor ID (e.g. a comment's created_by) to a principal node, by
+ * node ID first, then by handle / actor_id fields on humans and agents.
+ */
+export function principalFor(graph: Graph, actorId: string | undefined) {
+  if (!actorId) return undefined;
+  const direct = graph.byId.get(actorId);
+  if (direct) return direct;
+  return graph.nodes.find(
+    (n) =>
+      (n.node_type === "human" || n.node_type === "agent") &&
+      [n.fields.handle, n.fields.actor_id, n.fields.principal_id].includes(actorId),
+  );
+}
+export const authorName = (graph: Graph, actorId: string | undefined) => {
+  const node = principalFor(graph, actorId);
+  return node ? nameOf(node) : actorId || "Unknown";
+};
 export function indexedAliases(graph: Graph, node: GraphNode): [string, string][] {
   const indexes = graph.ontology.node_types[node.node_type]?.indexes ?? [];
   const out: [string, string][] = [];
@@ -108,11 +179,7 @@ export function related(
     .filter((n): n is GraphNode => !!n);
 }
 export function transitions(type: TypeDef | undefined, state: string) {
-  const config = type?.compose?.find((t) => t.trait === "std.stateful")?.config;
-  const machines = config?.machines as Record<string, Fields> | undefined;
-  const machine = machines
-    ? Object.values(machines).find((m) => (m.field ?? "state") === "state")
-    : config;
+  const machine = statefulConfig(type);
   return ((machine?.transitions ?? []) as Transition[]).filter((t) =>
     t.from?.length ? t.from.includes(state) : t.to !== state,
   );

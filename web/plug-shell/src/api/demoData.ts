@@ -9,16 +9,24 @@ const type = (
 export function seed() {
   const nodes: GraphNode[] = [],
     edges: Edge[] = [];
-  const add = (id: string, node_type: string, fields: Fields) => {
+  const now = Date.now();
+  const add = (
+    id: string,
+    node_type: string,
+    fields: Fields,
+    meta: Partial<Pick<GraphNode, "created_by" | "created_at_ms" | "updated_at_ms">> = {},
+  ) => {
     nodes.push({
       id,
       node_type,
       fields,
       rev: 1,
       created_by: "nikhil",
-      created_at_ms: Date.now(),
+      created_at_ms: now,
+      ...meta,
     });
   };
+  const ago = (minutes: number) => now - minutes * 60_000;
   const link = (from: string, kind: string, id: string, props: Fields = {}) =>
     edges.push({ from, kind, to: { kind: "local", value: id }, props });
   const projects = [
@@ -129,17 +137,22 @@ export function seed() {
   ];
   issues.forEach(([title, state, p, kind, priority, owner], i) => {
     const id = "issue-" + (142 + i);
-    add(id, "task", {
-      title,
-      kind,
-      priority: Number(priority),
-      labels: [],
-      state,
-      description:
-        i === 0
-          ? "Group surfaces by project and keep the most recent view one keystroke away."
-          : "",
-    });
+    add(
+      id,
+      "task",
+      {
+        title,
+        kind,
+        priority: Number(priority),
+        labels: [],
+        state,
+        description:
+          i === 0
+            ? "Group surfaces by project and keep the most recent view one keystroke away."
+            : "",
+      },
+      { created_at_ms: ago(60 * 24 * 3 + i * 7), updated_at_ms: ago(30 + i * 45) },
+    );
     link(id, "owned_by", owner);
     link(id, "in_project", p);
     if (i % 3 !== 2) link(id, "in_milestone", "m3");
@@ -173,13 +186,149 @@ export function seed() {
     target_node_id: "issue-148",
     sealed_digest: "1".repeat(64),
   });
-  add("thread-1", "thread", { status: "open", title: "Navigation" });
+  add("thread-1", "thread", { status: "open", title: "Navigation" }, { created_at_ms: ago(300) });
   link("thread-1", "discusses", "issue-142");
-  add("comment-1", "comment", {
-    body: "Keep the board and list selection in sync.",
-    thread_id: "thread-1",
-  });
+  add(
+    "comment-1",
+    "comment",
+    { body: "Keep the board and list selection in sync.", thread_id: "thread-1" },
+    { created_by: "mira", created_at_ms: ago(280) },
+  );
   link("comment-1", "in_thread", "thread-1");
+
+  // A structured decision an agent is blocked on.
+  add(
+    "issue-153",
+    "task",
+    {
+      title: "GATE: Choose Redis stream mitigation",
+      kind: "decision",
+      priority: 0,
+      labels: [],
+      state: "in_progress",
+      description: [
+        "Redis memory on `events-prod` is at **81%** and climbing ~2% a day.",
+        "",
+        "### What's happening",
+        "- The `commit-events` stream is never trimmed; 6 weeks of entries are resident.",
+        "- Consumers only read the last 24h.",
+        "",
+        "### Options",
+        "1. **One-time XTRIM** to 7 days — frees ~300 MB now, no deploy.",
+        "2. **Scale the cluster** to the next tier — +$180/mo, no code change.",
+        "3. **Wait** for the MAXLEN fix in the next release (~5 days).",
+      ].join("\n"),
+    },
+    { created_at_ms: ago(60 * 26), updated_at_ms: ago(12) },
+  );
+  link("issue-153", "owned_by", "astra");
+  link("issue-153", "in_project", "runtime");
+  link("issue-153", "in_milestone", "m3");
+  link("issue-153", "blocks", "issue-143");
+  link("issue-153", "blocks", "issue-146");
+  add(
+    "redis",
+    "_obligation",
+    {
+      policy_key: "human_decision",
+      status: "pending",
+      epoch: 1,
+      target_node_id: "issue-153",
+      sealed_digest: "7".repeat(64),
+      prompt: "Redis is at 81%. Which mitigation should I run before the weekend?",
+      response_schema: {
+        type: "object",
+        properties: {
+          action: {
+            type: "string",
+            title: "Mitigation",
+            enum: ["xtrim", "scale", "wait"],
+            default: "xtrim",
+            "x-options": [
+              {
+                value: "xtrim",
+                label: "One-time XTRIM",
+                description: "Trim to 7 days now. Frees ~300 MB, no deploy.",
+                recommended: true,
+              },
+              {
+                value: "scale",
+                label: "Scale cluster",
+                description: "Next tier, +$180/mo. No code change.",
+              },
+              { value: "wait", label: "Wait for code fix", description: "MAXLEN lands in ~5 days." },
+            ],
+          },
+          notify: {
+            type: "array",
+            title: "Notify",
+            items: { type: "string", enum: ["ops", "eng", "exec"] },
+            uniqueItems: true,
+          },
+        },
+        required: ["action"],
+      },
+    },
+    { created_by: "astra", created_at_ms: ago(40) },
+  );
+  link("issue-153", "_requires", "redis");
+  add("thread-2", "thread", { status: "open", title: "Mitigation" }, { created_by: "astra", created_at_ms: ago(90) });
+  link("thread-2", "discusses", "issue-153");
+  [
+    ["c-2a", "astra", 85, "Memory graph attached. Growth is linear since the stream was added on Oct 28."],
+    ["c-2b", "mira", 50, "XTRIM is safe — consumers never read past 24h. I checked the lag metrics."],
+    ["c-2c", "astra", 14, "Holding the deploy until you pick. **XTRIM** is ready to run as soon as you confirm."],
+  ].forEach(([id, who, mins, body]) => {
+    add(id as string, "comment", { body, thread_id: "thread-2" }, {
+      created_by: who as string,
+      created_at_ms: ago(mins as number),
+    });
+    link(id as string, "in_thread", "thread-2");
+  });
+
+  // A legacy yes/no gate that is really a multiple-choice question.
+  add(
+    "issue-154",
+    "task",
+    {
+      title: "GATE: Ship navigation v2 now or wait for the beta?",
+      kind: "decision",
+      priority: 1,
+      labels: [],
+      state: "open",
+      description: "Navigation v2 is behind a flag and passes QA. Shipping now gives two weeks of feedback before the beta.",
+    },
+    { created_at_ms: ago(60 * 30), updated_at_ms: ago(95) },
+  );
+  link("issue-154", "owned_by", "cody");
+  link("issue-154", "in_project", "surfaces");
+  add(
+    "nav-ship",
+    "_obligation",
+    {
+      policy_key: "ship_go",
+      status: "pending",
+      epoch: 1,
+      target_node_id: "issue-154",
+      sealed_digest: "a".repeat(64),
+    },
+    { created_by: "cody", created_at_ms: ago(95) },
+  );
+
+  // Still pending, but the work it guards is already done.
+  add(
+    "wire-gate",
+    "_obligation",
+    {
+      policy_key: "ship_go",
+      status: "pending",
+      epoch: 1,
+      target_node_id: "issue-151",
+      sealed_digest: "b".repeat(64),
+      prompt: "OK to land the wire contract?",
+    },
+    { created_by: "mira", created_at_ms: ago(60 * 50) },
+  );
   add("surface-triage", "_surface", {
     surface_kind: "declarative",
     spec: {
@@ -246,6 +395,8 @@ export function seed() {
         policies: {
           prod_release_go: { require_human_presence: true },
           security_signoff: { require_human_presence: true },
+          human_decision: { require_human_presence: false },
+          ship_go: { require_human_presence: false },
         },
       },
     },
