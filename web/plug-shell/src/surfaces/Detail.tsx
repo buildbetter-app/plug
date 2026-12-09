@@ -549,14 +549,7 @@ function Artifacts({ node }: { node: GraphNode }) {
             setBusy(true);
             await run(async () => {
               const blob = await client.upload(file);
-              await client.command("std.artifacts", "artifact.attach", {
-                target_id: node.id,
-                kind: "file",
-                summary: file.name,
-                media_type: file.type || "application/octet-stream",
-                blob_digest: blob.digest,
-                size_bytes: blob.size_bytes,
-              });
+              await client.attachFile(node.id, file, blob);
             });
             setBusy(false);
           }}

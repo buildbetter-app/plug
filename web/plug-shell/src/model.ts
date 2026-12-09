@@ -226,6 +226,9 @@ export function applyCommits(
   entries: CommittedEntry[],
   leases: Lease[],
 ): Graph {
+  if (!entries.length) {
+    return { ...graph, leases: new Map(leases.map((lease) => [lease.node_id, lease])) };
+  }
   const byId = new Map(graph.byId);
   const byEdge = new Map(graph.edges.map((e) => [edgeKey(e), e]));
   for (const entry of entries) {

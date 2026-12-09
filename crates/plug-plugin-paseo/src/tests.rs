@@ -105,13 +105,62 @@ async fn routes_to_owner_creator_manager_then_project_assignee() {
     );
     let agents: Vec<PaseoAgent> = expected
         .iter()
-        .map(|(id, _)| serde_json::from_value(json!({"id":id,"status":"idle"})).unwrap())
+        .map(|(id, _)| {
+            serde_json::from_value(
+                json!({"id":id,"status":"idle","workspaceTitle": "DB Optimization"}),
+            )
+            .unwrap()
+        })
         .collect();
     for (i, (id, source)) in expected.iter().enumerate() {
         let route = resolve_from_candidates(&candidates, &agents[i..]);
         assert_eq!(route.status, "live");
         assert_eq!(route.paseo_agent_id.as_deref(), Some(*id));
+        assert_eq!(route.workspace_title.as_deref(), Some("DB Optimization"));
         assert_eq!(route.source, *source);
         assert_eq!(route.fallback_used, i > 0);
     }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn joins_workspace_names_and_only_refreshes_delivery_on_a_cache_miss() {
+    use std::{fs, os::unix::fs::PermissionsExt};
+    let bin = std::env::temp_dir().join(format!("paseo-test-{}", ulid::Ulid::new()));
+    fs::write(&bin, r#"#!/bin/sh
+case "$*" in
+  "workspace --json ls") echo '[{"workspaceId":"db","name":"DB Optimization"}]' ;;
+  "--json ls") echo '[{"id":"one","workspaceId":"db","name":"coordinator","status":"idle","cwd":"~/worktree"},{"id":"two","cwd":"~/review/notes"}]' ;;
+  *) exit 1 ;;
+esac
+"#).unwrap();
+    fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
+    let bridge = PaseoBridge::new(PaseoConfig {
+        enabled: true,
+        bin: Some(bin.clone()),
+    });
+    let agents = bridge.list_agents(false).await.unwrap();
+    assert_eq!(
+        agents[0].workspace_title.as_deref(),
+        Some("DB Optimization")
+    );
+    assert_eq!(agents[1].workspace_title.as_deref(), Some("notes"));
+
+    // Change the CLI's reply while the cached agent is still reachable.
+    fs::write(
+        &bin,
+        r#"#!/bin/sh
+[ "$*" = "--json ls" ] || exit 1
+echo '[{"id":"new","status":"running","labels":{"project":"Fallback project"},"cwd":"~/checkout"}]'
+"#,
+    )
+    .unwrap();
+    let cached = bridge.list_agents_for(false, Some("one")).await.unwrap();
+    assert_eq!(cached[0].id, "one");
+    let refreshed = bridge.list_agents_for(false, Some("new")).await.unwrap();
+    fs::remove_file(bin).unwrap();
+    assert_eq!(
+        refreshed[0].workspace_title.as_deref(),
+        Some("Fallback project")
+    );
 }

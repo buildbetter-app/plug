@@ -1,52 +1,29 @@
 import { useEffect } from "react";
-import { CircleCheck, CircleAlert } from "lucide-react";
-import { cn } from "../../lib/utils";
+import { CircleCheck, CircleAlert, X } from "lucide-react";
+import { Button } from "./button";
 
 export interface ToastMessage {
   id: number;
   text: string;
-  tone?: "success" | "error";
+  pending?: boolean;
+  retry?: () => void;
 }
 
-/** A single transient receipt pinned above the bottom chrome. */
-export function Toast({
-  toast,
-  onDismiss,
-  duration = 4200,
-  className,
-}: {
-  toast: ToastMessage | null;
-  onDismiss: () => void;
-  duration?: number;
-  className?: string;
+export function Toast({ toast, onDismiss }: {
+  toast: ToastMessage;
+  onDismiss: (id: number) => void;
 }) {
   useEffect(() => {
-    if (!toast) return;
-    const timer = setTimeout(onDismiss, duration);
+    if (toast.retry || toast.pending) return;
+    const timer = setTimeout(() => onDismiss(toast.id), 4200);
     return () => clearTimeout(timer);
-  }, [toast, onDismiss, duration]);
+  }, [toast, onDismiss]);
   return (
-    <div
-      role="status"
-      aria-live="polite"
-      className={cn(
-        "pointer-events-none fixed inset-x-0 z-[60] flex justify-center px-3",
-        className,
-      )}
-    >
-      {toast && (
-        <div
-          key={toast.id}
-          className="pointer-events-auto flex max-w-md animate-toast-in items-center gap-2 rounded-lg border border-border-strong bg-popover px-3.5 py-2.5 text-[14px] font-medium text-foreground shadow-elevation"
-        >
-          {toast.tone === "error" ? (
-            <CircleAlert className="size-4 shrink-0 text-destructive" />
-          ) : (
-            <CircleCheck className="size-4 shrink-0 text-primary" />
-          )}
-          <span className="min-w-0 truncate">{toast.text}</span>
-        </div>
-      )}
+    <div role="status" className="pointer-events-auto flex max-w-lg animate-toast-in items-center gap-2 rounded-lg border border-border-strong bg-popover px-3.5 py-2.5 text-sm font-medium text-foreground shadow-elevation">
+      {toast.retry ? <CircleAlert className="size-4 shrink-0 text-attention" /> : <CircleCheck className="size-4 shrink-0 text-primary" />}
+      <span className="min-w-0 break-words">{toast.text}</span>
+      {toast.retry && <Button variant="outline" size="xs" onClick={toast.retry}>Retry</Button>}
+      <Button variant="ghost" size="icon-sm" aria-label="Dismiss notification" onClick={() => onDismiss(toast.id)}><X /></Button>
     </div>
   );
 }

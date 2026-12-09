@@ -160,10 +160,11 @@ export class PlugClient {
     name: string,
     params: object,
     assertion?: Assertion,
+    idempotencyKey = randomId(),
   ) {
     return this.rpc(
       "plugin.command",
-      { plugin_id, name, params, idempotency_key: randomId() },
+      { plugin_id, name, params, idempotency_key: idempotencyKey },
       assertion,
     );
   }
@@ -271,6 +272,16 @@ export class PlugClient {
       undefined,
       AbortSignal.timeout(10000),
     );
+  }
+  attachFile(targetId: string, file: File, blob: BlobInfo, idempotencyKey?: string) {
+    return this.command("std.artifacts", "artifact.attach", {
+      target_id: targetId,
+      kind: "file",
+      summary: file.name,
+      media_type: file.type || "application/octet-stream",
+      blob_digest: blob.digest,
+      size_bytes: blob.size_bytes,
+    }, undefined, idempotencyKey);
   }
   async upload(blob: Blob): Promise<BlobInfo> {
     if (this.demo) return this.demo.upload(blob);

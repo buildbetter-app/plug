@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, HashSet, VecDeque},
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::Stdio,
     sync::Mutex,
     time::{Duration, Instant},
@@ -53,9 +53,47 @@ pub struct PaseoAgent {
     #[serde(default)]
     pub workspace_id: Option<String>,
     #[serde(default)]
+    pub workspace_title: Option<String>,
+    #[serde(default)]
     pub background: bool,
     #[serde(default)]
     pub labels: BTreeMap<String, String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Workspace {
+    workspace_id: String,
+    title: Option<String>,
+    name: Option<String>,
+}
+
+fn nonempty(value: &str) -> Option<&str> {
+    let value = value.trim();
+    (!value.is_empty()).then_some(value)
+}
+
+async fn list_json<T: serde::de::DeserializeOwned>(bin: &Path, args: &[&str]) -> Result<T, String> {
+    let output = tokio::time::timeout(
+        LIST_TIMEOUT,
+        Command::new(bin)
+            .args(args)
+            .stdin(Stdio::null())
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .map_err(|_| "timed out querying Paseo".to_string())?
+    .map_err(|e| format!("failed to run Paseo CLI: {e}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "paseo {} exited with {}",
+            args.join(" "),
+            output.status
+        ));
+    }
+    serde_json::from_slice(&output.stdout)
+        .map_err(|e| format!("invalid JSON from paseo {}: {e}", args.join(" ")))
 }
 
 impl PaseoAgent {
@@ -76,6 +114,7 @@ pub struct ResponderResolution {
     pub provider: Option<String>,
     pub paseo_status: Option<String>,
     pub workspace_id: Option<String>,
+    pub workspace_title: Option<String>,
     pub cwd: Option<String>,
     pub fallback_used: bool,
     pub reason: String,
@@ -127,37 +166,59 @@ impl PaseoBridge {
     }
 
     pub async fn list_agents(&self, force_refresh: bool) -> Result<Vec<PaseoAgent>, String> {
+        self.list_agents_for(force_refresh, None).await
+    }
+
+    async fn list_agents_for(
+        &self,
+        force_refresh: bool,
+        delivery_target: Option<&str>,
+    ) -> Result<Vec<PaseoAgent>, String> {
         let Some(bin) = &self.bin else {
             return Err("Paseo CLI not configured or not found on this host".into());
         };
-        if !force_refresh {
-            let guard = self.cache.lock().await;
-            if let Some(cached) = guard.as_ref()
-                && cached.fetched_at.elapsed() < CACHE_TTL
-            {
-                return Ok(cached.agents.clone());
-            }
+        // Share one in-flight refresh across route, discovery and delivery requests.
+        let mut guard = self.cache.lock().await;
+        if !force_refresh
+            && let Some(cached) = guard.as_ref()
+            && cached.fetched_at.elapsed() < CACHE_TTL
+            && delivery_target
+                .is_none_or(|id| cached.agents.iter().any(|a| a.id == id && a.is_reachable()))
+        {
+            return Ok(cached.agents.clone());
         }
-        let mut cmd = Command::new(bin);
-        cmd.args(["--json", "ls"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-        let output = tokio::time::timeout(LIST_TIMEOUT, cmd.output())
-            .await
-            .map_err(|_| "timed out querying Paseo agents".to_string())?
-            .map_err(|e| format!("failed to run Paseo CLI: {e}"))?;
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            return Err(format!(
-                "paseo ls exited with {}: {}",
-                output.status,
-                stderr.trim()
-            ));
+        let (agents, workspaces) = tokio::join!(
+            list_json::<Vec<PaseoAgent>>(bin, &["--json", "ls"]),
+            list_json::<Vec<Workspace>>(bin, &["workspace", "--json", "ls"]),
+        );
+        let mut agents = agents?;
+        let titles: BTreeMap<_, _> = workspaces
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|w| {
+                let title = w
+                    .title
+                    .as_deref()
+                    .and_then(nonempty)
+                    .or_else(|| w.name.as_deref().and_then(nonempty))?;
+                Some((w.workspace_id, title.to_owned()))
+            })
+            .collect();
+        for a in &mut agents {
+            a.workspace_title = a
+                .workspace_id
+                .as_ref()
+                .and_then(|id| titles.get(id).cloned())
+                .or_else(|| {
+                    ["workspace", "project"].iter().find_map(|key| {
+                        a.labels
+                            .get(*key)
+                            .and_then(|v| nonempty(v))
+                            .map(str::to_owned)
+                    })
+                })
+                .or_else(|| Path::new(&a.cwd).file_name()?.to_str().map(str::to_owned));
         }
-        let mut agents: Vec<PaseoAgent> = serde_json::from_slice(&output.stdout)
-            .map_err(|e| format!("invalid JSON from paseo ls: {e}"))?;
         agents.sort_by(|a, b| {
             let rank = |s: &str| match s {
                 "idle" => 0,
@@ -170,7 +231,6 @@ impl PaseoBridge {
                 .then_with(|| a.background.cmp(&b.background))
                 .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
         });
-        let mut guard = self.cache.lock().await;
         *guard = Some(CachedAgents {
             fetched_at: Instant::now(),
             agents: agents.clone(),
@@ -433,6 +493,7 @@ fn resolve_from_candidates(
             provider: None,
             paseo_status: None,
             workspace_id: None,
+            workspace_title: None,
             cwd: None,
             fallback_used: false,
             reason: "No Paseo agent is bound to this task or project. Pick an active agent below to notify in Paseo, or record in Plug only.".into(),
@@ -468,6 +529,7 @@ fn resolve_from_candidates(
                 provider: Some(live.provider.clone()),
                 paseo_status: Some(live.status.clone()),
                 workspace_id: live.workspace_id.clone(),
+                workspace_title: live.workspace_title.clone(),
                 cwd: Some(live.cwd.clone()),
                 fallback_used,
                 reason,
@@ -494,6 +556,7 @@ fn resolve_from_candidates(
         provider: matched.map(|m| m.provider.clone()),
         paseo_status: Some(paseo_status.clone()),
         workspace_id: matched.and_then(|m| m.workspace_id.clone()),
+        workspace_title: matched.and_then(|m| m.workspace_title.clone()),
         cwd: matched.map(|m| m.cwd.clone()),
         fallback_used: false,
         reason: format!(
@@ -603,7 +666,7 @@ impl PaseoBridge {
             .unwrap_or("Untitled");
 
         let live_agents = self
-            .list_agents(true)
+            .list_agents_for(false, Some(&body.paseo_agent_id))
             .await
             .map_err(|e| ApiError::new(ErrorCode::InternalError, e))?;
         let agent = live_agents

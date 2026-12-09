@@ -1,6 +1,9 @@
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { render } from "@testing-library/react";
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
+import { Demo } from "../api/demo";
+import { PlugClient } from "../api/plugClient";
+import type { CommittedEntry, GraphNode } from "../api/types";
 import App from "../App";
 
 async function boot(url: string) {
@@ -96,4 +99,46 @@ it("organizes projects and subprojects hierarchically with expandable milestones
     fireEvent.click(expandMilestone);
     expect(within(nav).getByRole("button", { name: /Define the workspace navigation model/ })).toBeTruthy();
   }
+});
+
+
+it.each([1, 101])("patches a vote across %i history entries without reloading the graph", async (count) => {
+  const demo = new Demo();
+  const before = await demo.rpc("node.get", { node_id: "redis" }) as GraphNode;
+  const ontology = await demo.rpc("space.meta", {}) as { ontology_rev: number };
+  const entry: CommittedEntry = {
+    rev: count + 1, actor_id: "nikhil", timestamp_ms: 1, ontology_rev: ontology.ontology_rev,
+    node_diffs: [{ node_id: before.id, before, after: { ...before, rev: 2, fields: { ...before.fields, epoch: 2 } } }],
+    edge_diffs: [{ before: null, after: { from: "nikhil", kind: "_attests", to: { kind: "local", value: before.id }, props: { outcome: "approve", epoch: 2 } } }],
+  };
+  const entries = Array.from({ length: count }, (_, i) => i + 1 === count ? entry : {
+    ...entry, rev: i + 2, node_diffs: [], edge_diffs: [],
+  });
+  let commit!: (revision: number) => void;
+  vi.spyOn(PlugClient.prototype, "events").mockImplementation((_, onCommit) => {
+    commit = onCommit;
+    return () => {};
+  });
+  const methods: string[] = [];
+  vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
+    if (url === "/healthz") return Response.json({ spaces: ["demo"] });
+    if (url.endsWith("/auth/me")) return Response.json(demo.session());
+    if (url.endsWith("/plugins")) return Response.json({ plugins: [] });
+    if (url.endsWith("/spaces")) return Response.json({ spaces: [] });
+    const { id, method, params } = JSON.parse(String(init?.body));
+    methods.push(method);
+    const result = method === "history.list"
+      ? { entries: entries.filter((e) => e.rev > params.after_rev).slice(0, params.limit) }
+      : await demo.rpc(method, params);
+    return Response.json({ jsonrpc: "2.0", id, result });
+  }));
+  await boot("/?space=demo#/decisions/redis");
+  await screen.findByRole("button", { name: "Confirm response" });
+  methods.length = 0;
+  act(() => commit(entry.rev));
+  expect(await screen.findByText("You already voted")).toBeTruthy();
+  expect(screen.getByText(/Your vote for epoch 2 is recorded/)).toBeTruthy();
+  expect(methods).toContain("history.list");
+  expect(methods).not.toContain("space.ontology");
+  expect(methods).not.toContain("node.query");
 });

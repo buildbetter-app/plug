@@ -521,18 +521,16 @@ function Shell({
           );
           initialized = true;
         }
-        if (!client.demo && loadedGraph && loadedRev > 0) {
+        if (!client.demo && loadedGraph) {
           try {
             const [{ entries }, { leases }] = await Promise.all([
               client.rpc("history.list", { after_rev: loadedRev, limit: 100 }),
               client.rpc("lease.list", {}),
             ]);
             if (!active) return;
-            const canPatch =
-              entries.length < 100 &&
-              entries.every(
-                (e) => !e.redacted && e.ontology_rev === loadedGraph!.ontology.version,
-              );
+            const canPatch = entries.every((e, i) =>
+              e.rev === loadedRev + i + 1 && !e.redacted && e.ontology_rev === loadedGraph!.ontology.version
+            );
             if (canPatch) {
               if (entries.length > 0) {
                 loadedRev = entries[entries.length - 1].rev;
@@ -540,6 +538,7 @@ function Shell({
               }
               loadedGraph = applyCommits(loadedGraph, entries, leases);
               setGraph(loadedGraph);
+              if (entries.length === 100) pending = true;
               return;
             }
           } catch {

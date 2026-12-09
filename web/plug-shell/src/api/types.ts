@@ -277,6 +277,7 @@ export interface PaseoAgentInfo {
   status: string;
   cwd: string;
   workspaceId?: string | null;
+  workspaceTitle?: string | null;
   background?: boolean;
   labels?: Record<string, string>;
 }
@@ -289,6 +290,7 @@ export interface ResponderResolution {
   provider?: string | null;
   paseo_status?: string | null;
   workspace_id?: string | null;
+  workspace_title?: string | null;
   cwd?: string | null;
   fallback_used: boolean;
   reason: string;

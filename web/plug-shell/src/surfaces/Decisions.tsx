@@ -15,6 +15,7 @@ import {
   decisionItem,
   decisionItems,
   filterDecisions,
+  errorText,
   inScope,
   isPending,
   priorityFilters,
@@ -45,6 +46,7 @@ import {
 } from "../components/ui/sheet";
 import { Segmented } from "../components/ui/tabs";
 import { Toast, type ToastMessage } from "../components/ui/toast";
+import type { PendingDelivery } from "../plugins/paseoBridge";
 import DecisionReader from "./DecisionReader";
 
 type Select = (id: string | undefined, opts?: { replace?: boolean }) => void;
@@ -187,22 +189,26 @@ export default function Decisions({
   const [query, setQuery] = useState("");
   const [projectFilter, setProjectFilter] = useState("");
   const [priority, setPriority] = useState<PriorityFilter>("all");
-  const [recorded, setRecorded] = useState<ReadonlySet<string>>(() => new Set());
-  const [toast, setToast] = useState<ToastMessage | null>(null);
+  const [recorded, setRecorded] = useState<ReadonlyMap<string, number>>(() => new Map());
+  const [toasts, setToasts] = useState<ToastMessage[]>([]);
+  const nextToastId = useRef(0);
   const [listOpen, setListOpen] = useState(false);
   const [closedOpen, setClosedOpen] = useState(false);
   const [waitingOpen, setWaitingOpen] = useState(false);
   const search = useRef<HTMLInputElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
 
-  const items = decisionItems(graph, session);
+  const items = useMemo(() => decisionItems(graph, session).map((item) =>
+    recorded.get(item.obligation.id) === Number(item.obligation.fields.epoch)
+      ? { ...item, voted: true }
+      : item
+  ), [graph, session, recorded]);
   const split = useMemo(
     () =>
       splitQueue(
         items.filter((i) => inScope(graph, i, project, milestone)),
-        recorded,
       ),
-    [items, graph, project, milestone, recorded],
+    [items, graph, project, milestone],
   );
   const counts = useMemo(() => projectCounts(split.needsYou), [split]);
   const visible = useMemo(
@@ -270,18 +276,39 @@ export default function Decisions({
   );
 
   // Auto-advance after a vote lands, using the latest queue.
-  const latest = useRef({ visible, select });
-  latest.current = { visible, select };
-  const onRecorded = useCallback((id: string, label: string) => {
-    setRecorded((prev) => new Set(prev).add(id));
-    setToast({ id: Date.now(), text: "Recorded: " + label });
-    const { visible: list, select: go } = latest.current;
+  const notice = useCallback((text: string, delivery?: PendingDelivery) => {
+    const id = ++nextToastId.current;
+    const pendingText = delivery ? text + " · Notifying " + delivery.recipient + " in Paseo…" : text;
+    setToasts((prev) => [...prev, { id, text: pendingText, pending: !!delivery }]);
+    if (!delivery) return;
+    const update = (message: ToastMessage) => setToasts((prev) => prev.map((t) => t.id === id ? message : t));
+    const send = async () => {
+      try {
+        const queued = await delivery.send();
+        update({ id, text: queued ? text + " · Delivered to " + delivery.recipient : text });
+      } catch (err) {
+        update({ id, text: text + " · Couldn’t notify " + delivery.recipient + ": " + errorText(err),
+          retry: () => {
+            update({ id, text: pendingText, pending: true });
+            void send();
+          },
+        });
+      }
+    };
+    void send();
+  }, []);
+  const latest = useRef({ visible, select, current });
+  latest.current = { visible, select, current };
+  const onRecorded = useCallback((id: string, epoch: number, label: string, delivery?: PendingDelivery) => {
+    setRecorded((prev) => new Map(prev).set(id, epoch));
+    notice("Recorded: " + label, delivery);
+    const { visible: list, select: go, current: reading } = latest.current;
+    if (reading !== id) return;
     const at = list.findIndex((i) => i.obligation.id === id);
     const next = at >= 0 ? (list[at + 1] ?? list[at - 1]) : list[0];
-    go(next && next.obligation.id !== id ? next.obligation.id : undefined, { replace: true });
-  }, []);
-  const notice = useCallback((text: string) => setToast({ id: Date.now(), text }), []);
-  const dismissToast = useCallback(() => setToast(null), []);
+    go(next?.obligation.id, { replace: true });
+  }, [notice]);
+  const dismissToast = useCallback((id: number) => setToasts((prev) => prev.filter((t) => t.id !== id)), []);
 
   // Keyboard: j/k to move, / to search (never while typing or in a dialog).
   useEffect(() => {
@@ -479,11 +506,10 @@ export default function Decisions({
   );
 
   const toastEl = (
-    <Toast
-      toast={toast}
-      onDismiss={dismissToast}
-      className={desktop ? "bottom-20" : "bottom-[calc(10.5rem+var(--safe-bottom,env(safe-area-inset-bottom)))]"}
-    />
+    <div className={cn("pointer-events-none fixed inset-x-0 z-[60] flex max-h-[40dvh] flex-col items-center gap-1 overflow-y-auto px-3",
+      desktop ? "bottom-20" : "bottom-[calc(10.5rem+var(--safe-bottom,env(safe-area-inset-bottom)))]")}>
+      {toasts.map((toast) => <Toast key={toast.id} toast={toast} onDismiss={dismissToast} />)}
+    </div>
   );
 
   if (desktop)
