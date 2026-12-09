@@ -203,3 +203,44 @@ async fn production_go_live_requires_operation_bound_passkey_approval() {
     let sec = f.obligation(coord, prod, "security_signoff").await;
     denied(f.attest(admin, sec, "approve").await);
 }
+
+#[tokio::test]
+async fn active_coordinators_and_project_managers_can_rewrite_decisions() {
+    let f = Fixture::new().await;
+    let coord = &f.actors["coordinator"];
+    let worker = &f.actors["worker"];
+    let project = f.create(coord, "project", json!({"name": "Roadmap"})).await;
+    let ob = f.obligation(coord, project, "human_decision").await;
+    let schema = json!({"type": "string", "enum": ["ship", "defer"]});
+    let params = json!({
+        "obligation_id": ob,
+        "prompt": "When should this ship?",
+        "response_schema": schema
+    });
+    denied(
+        f.cmd(
+            worker,
+            "std.obligations",
+            "obligation.new_epoch",
+            params.clone(),
+        )
+        .await,
+    );
+    f.tx(coord, vec![link(project, "agent_manager", f.id("worker"))])
+        .await
+        .unwrap();
+    for (actor, epoch) in [(coord, 2), (worker, 3)] {
+        f.cmd(
+            actor,
+            "std.obligations",
+            "obligation.new_epoch",
+            params.clone(),
+        )
+        .await
+        .unwrap();
+        let fields = f.node(ob).await.fields;
+        assert_eq!(fields["epoch"], epoch);
+        assert_eq!(fields["prompt"], params["prompt"]);
+        assert_eq!(fields["response_schema"], schema);
+    }
+}
