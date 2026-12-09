@@ -1,0 +1,173 @@
+import type {
+  ChangeSet,
+  Edge,
+  Fields,
+  GraphNode,
+  Lease,
+  Ontology,
+  Op,
+  Spec,
+  Transition,
+  TypeDef,
+  ViewKind,
+} from "./api/types";
+import type { PlugClient } from "./api/plugClient";
+
+export const states = ["open", "in_progress", "in_review", "blocked", "done"];
+export const viewNames: Record<ViewKind, string> = {
+  board: "Engineering board",
+  table: "Issue list",
+  detail: "Issue details",
+  form: "New issue",
+  timeline: "Release timeline",
+  approval_inbox: "Approval inbox",
+  rail_plan_review: "Ontology review",
+};
+export const humanize = (s: string) =>
+  s.replaceAll("_", " ").replace(/^./, (c) => c.toUpperCase());
+export const field = (node: GraphNode | undefined, key: string) =>
+  String(node?.fields[key] ?? "");
+export const nameOf = (node?: GraphNode) =>
+  node
+    ? String(
+        node.fields.title ??
+          node.fields.name ??
+          node.fields.version ??
+          node.fields.summary ??
+          node.fields.policy_key ??
+          node.id,
+      )
+    : "Unknown";
+export const ticket = (node: GraphNode) =>
+  field(node, "legacy_id") || node.id.slice(0, 8);
+export interface Graph {
+  nodes: GraphNode[];
+  byId: Map<string, GraphNode>;
+  edges: Edge[];
+  outgoing: Map<string, Edge[]>;
+  incoming: Map<string, Edge[]>;
+  leases: Map<string, Lease>;
+  ontology: Ontology;
+}
+export function graphOf(
+  nodes: GraphNode[],
+  edges: Edge[],
+  leases: Lease[],
+  ontology: Ontology,
+): Graph {
+  const byId = new Map(nodes.map((n) => [n.id, n]));
+  const outgoing = new Map<string, Edge[]>(),
+    incoming = new Map<string, Edge[]>();
+  for (const edge of edges) {
+    if (!outgoing.has(edge.from)) outgoing.set(edge.from, []);
+    outgoing.get(edge.from)!.push(edge);
+    if (edge.to.kind !== "local") continue;
+    if (!incoming.has(edge.to.value)) incoming.set(edge.to.value, []);
+    incoming.get(edge.to.value)!.push(edge);
+  }
+  return {
+    nodes,
+    byId,
+    edges,
+    outgoing,
+    incoming,
+    leases: new Map(leases.map((l) => [l.node_id, l])),
+    ontology,
+  };
+}
+export function related(
+  graph: Graph,
+  node: GraphNode,
+  kind: string,
+  direction: "in" | "out" = "out",
+) {
+  const edges =
+    (direction === "in" ? graph.incoming : graph.outgoing).get(node.id) ?? [];
+  return edges
+    .filter((e) => e.kind === kind && e.to.kind === "local")
+    .map((e) => graph.byId.get(direction === "in" ? e.from : e.to.value))
+    .filter((n): n is GraphNode => !!n);
+}
+export function transitions(type: TypeDef | undefined, state: string) {
+  const config = type?.compose?.find((t) => t.trait === "std.stateful")?.config;
+  const machines = config?.machines as Record<string, Fields> | undefined;
+  const machine = machines
+    ? Object.values(machines).find((m) => (m.field ?? "state") === "state")
+    : config;
+  return ((machine?.transitions ?? []) as Transition[]).filter((t) =>
+    t.from?.length ? t.from.includes(state) : t.to !== state,
+  );
+}
+export function specOf(surface: GraphNode) {
+  return surface.fields.spec as Spec | undefined;
+}
+export function surfaceTitle(surface: GraphNode) {
+  const spec = specOf(surface);
+  return (
+    field(surface, "name") ||
+    (spec && viewNames[spec.kind] ? viewNames[spec.kind] : "Bundle") +
+      " · " +
+      surface.id.slice(-6)
+  );
+}
+export const linkOp = (
+  from: string,
+  kind: string,
+  id: string,
+  remove = false,
+): Op => ({
+  op: remove ? "unlink_edge" : "link_edge",
+  from,
+  kind,
+  to: { kind: "local", value: id },
+});
+export const apply = (client: PlugClient, ops: Op[], node?: GraphNode) => {
+  const changeset: ChangeSet = {
+    ops,
+    expect: node ? [{ target: node.id, rev: node.rev }] : [],
+  };
+  return client.rpc("tx.apply", {
+    changeset,
+    idempotency_key: crypto.randomUUID(),
+  });
+};
+export async function loadGraph(
+  client: PlugClient,
+  active: () => boolean = () => true,
+) {
+  const [ontology, { leases }] = await Promise.all([
+    client.rpc("space.ontology", {}),
+    client.rpc("lease.list", {}),
+  ]);
+  const nodes: GraphNode[] = [];
+  let cursor: unknown;
+  const seen = new Set<string>();
+  do {
+    if (!active()) throw new Error("Space closed");
+    const page = await client.rpc("node.query", {
+      limit: 250,
+      ...(cursor == null ? {} : { cursor }),
+    });
+    nodes.push(...page.nodes);
+    cursor = page.next_cursor;
+    if (cursor != null && seen.has(JSON.stringify(cursor)))
+      throw new Error("Server returned a repeated query cursor");
+    if (cursor != null) seen.add(JSON.stringify(cursor));
+  } while (cursor != null);
+  const edges: Edge[] = [];
+  let index = 0;
+  async function readEdges() {
+    while (active() && index < nodes.length) {
+      const node = nodes[index++];
+      edges.push(
+        ...(
+          await client.rpc("edge.list", { node_id: node.id, direction: "out" })
+        ).edges,
+      );
+    }
+  }
+  await Promise.all(
+    Array.from({ length: Math.min(8, nodes.length) }, readEdges),
+  );
+  return graphOf(nodes, edges, leases, ontology);
+}

@@ -1,0 +1,264 @@
+import type {
+  Assertion,
+  BlobInfo,
+  Challenge,
+  DemoTransport,
+  Fields,
+  LiveStatus,
+  PresenceTarget,
+  RpcMethods,
+  Session,
+} from "./types";
+
+export class PlugError extends Error {
+  constructor(
+    message: string,
+    readonly code: string | number,
+    readonly status?: number,
+    readonly data?: unknown,
+  ) {
+    super(message);
+  }
+}
+export function base64url(bytes: ArrayBuffer | Uint8Array) {
+  return btoa(
+    Array.from(
+      bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes),
+      (n) => String.fromCharCode(n),
+    ).join(""),
+  )
+    .replaceAll("+", "-")
+    .replaceAll("/", "_")
+    .replace(/=+$/, "");
+}
+export function decode64(value: string) {
+  return Uint8Array.from(
+    atob(value.replaceAll("-", "+").replaceAll("_", "/")),
+    (ch) => ch.charCodeAt(0),
+  );
+}
+async function body(response: Response) {
+  try {
+    return await response.json();
+  } catch {
+    throw new PlugError(
+      "Expected a JSON response from Plug (HTTP " + response.status + ")",
+      "invalid_response",
+      response.status,
+    );
+  }
+}
+export class PlugClient {
+  private nextId = 0;
+  readonly base: string;
+  constructor(
+    readonly space: string,
+    readonly demo?: DemoTransport,
+  ) {
+    if (!space || space === "." || space === "..")
+      throw new Error("Choose a valid space.");
+    this.base = "/v1/spaces/" + encodeURIComponent(space);
+  }
+  private async json<T>(
+    url: string,
+    payload?: object,
+    signal?: AbortSignal,
+  ): Promise<T> {
+    const response = await fetch(url, {
+      signal,
+      method: payload === undefined ? "GET" : "POST",
+      credentials: "same-origin",
+      headers:
+        payload === undefined
+          ? {}
+          : { "Content-Type": "application/json", "Plug-RPC": "1" },
+      body: JSON.stringify(payload),
+    });
+    const data = await body(response);
+    if (!response.ok)
+      throw new PlugError(
+        data.error?.message ?? data.message ?? response.statusText,
+        data.error?.code ?? "http_error",
+        response.status,
+      );
+    return data;
+  }
+  rpc<K extends string>(
+    method: K,
+    params: K extends keyof RpcMethods ? RpcMethods[K][0] : Fields,
+    assertion?: Assertion,
+  ): Promise<K extends keyof RpcMethods ? RpcMethods[K][1] : unknown>;
+  async rpc(
+    method: string,
+    params: object,
+    assertion?: Assertion,
+  ): Promise<unknown> {
+    if (this.demo) return this.demo.rpc(method, params as Fields);
+    const id = ++this.nextId;
+    const headers: Record<string, string> = {
+      "Content-Type": "application/json",
+      "Plug-RPC": "1",
+    };
+    if (assertion)
+      headers["X-Plug-WebAuthn"] = base64url(
+        new TextEncoder().encode(JSON.stringify(assertion)),
+      );
+    const res = await fetch(this.base + "/rpc", {
+      method: "POST",
+      credentials: "same-origin",
+      headers,
+      body: JSON.stringify({ jsonrpc: "2.0", id, method, params }),
+    });
+    const data = await body(res);
+    if (data && data.jsonrpc === "2.0" && data.id === id && data.error)
+      throw new PlugError(
+        data.error.message,
+        data.error.code,
+        res.status,
+        data.error.data,
+      );
+    if (
+      !res.ok ||
+      !data ||
+      data.jsonrpc !== "2.0" ||
+      data.id !== id ||
+      !("result" in data)
+    )
+      throw new PlugError(
+        "Invalid response to " + method,
+        "invalid_response",
+        res.status,
+      );
+    return data.result;
+  }
+  command(
+    plugin_id: string,
+    name: string,
+    params: object,
+    assertion?: Assertion,
+  ) {
+    return this.rpc(
+      "plugin.command",
+      { plugin_id, name, params, idempotency_key: crypto.randomUUID() },
+      assertion,
+    );
+  }
+  me() {
+    return this.demo
+      ? Promise.resolve(this.demo.session())
+      : this.json<Session>(
+          this.base + "/auth/me",
+          undefined,
+          AbortSignal.timeout(6000),
+        );
+  }
+  spaces() {
+    return this.demo
+      ? Promise.resolve({ spaces: [{ space_id: this.space }] })
+      : this.json<{ spaces: { space_id: string }[] }>("/v1/spaces");
+  }
+  login(token: string) {
+    return this.json<Session>(this.base + "/auth/login/token", { token });
+  }
+  logout() {
+    return this.demo
+      ? Promise.resolve(this.demo.logout())
+      : this.json(this.base + "/auth/logout", {});
+  }
+  challenge(credential_id: string, target: PresenceTarget) {
+    return this.json<{ challenge: Challenge; challenge_bytes_b64u: string }>(
+      this.base + "/auth/webauthn/challenge",
+      { credential_id, ...target },
+    );
+  }
+  verify(assertion: Assertion) {
+    return this.json<Session & { verified: boolean }>(
+      this.base + "/auth/webauthn/verify",
+      { assertion, create_session: true },
+    );
+  }
+  async upload(blob: Blob): Promise<BlobInfo> {
+    if (this.demo) return this.demo.upload(blob);
+    const res = await fetch(this.base + "/blobs", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/octet-stream", "Plug-RPC": "1" },
+      body: blob,
+    });
+    const data = await body(res);
+    if (!res.ok)
+      throw new PlugError(
+        data.error?.message ?? "Upload failed",
+        "blob_error",
+        res.status,
+      );
+    return data;
+  }
+  async download(digest: string) {
+    if (this.demo) return this.demo.download(digest);
+    const res = await fetch(
+      this.base + "/blobs/" + encodeURIComponent(digest),
+      { credentials: "same-origin" },
+    );
+    if (!res.ok)
+      throw new PlugError(
+        "Unable to download attachment",
+        "blob_error",
+        res.status,
+      );
+    return res.blob();
+  }
+  events(
+    afterRev: number,
+    commit: (rev: number) => void,
+    status: (s: LiveStatus) => void,
+  ) {
+    if (this.demo) {
+      status("Demo");
+      return this.demo.subscribe(commit);
+    }
+    status("Connecting");
+    let revision = afterRev;
+    let closed = false;
+    let timer: ReturnType<typeof setTimeout>;
+    let stream: EventSource;
+    const connect = () => {
+      stream = new EventSource(this.base + "/events?after_rev=" + revision, {
+        withCredentials: true,
+      });
+      const current = stream;
+      const reconnect = () => {
+        if (closed || current !== stream) return;
+        current.close();
+        clearTimeout(timer);
+        status("Reconnecting");
+        timer = setTimeout(connect, 1500);
+      };
+      current.onopen = () => {
+        if (!closed && current === stream) status("Live");
+      };
+      current.addEventListener("commit", (event) => {
+        if (closed || current !== stream) return;
+        try {
+          const entry = JSON.parse(event.data);
+          if (!Number.isSafeInteger(entry.rev)) {
+            reconnect();
+            return;
+          }
+          if (entry.rev <= revision) return;
+          revision = entry.rev;
+          commit(revision);
+        } catch {
+          reconnect();
+        }
+      });
+      current.onerror = reconnect;
+    };
+    connect();
+    return () => {
+      closed = true;
+      clearTimeout(timer);
+      stream.close();
+    };
+  }
+}
