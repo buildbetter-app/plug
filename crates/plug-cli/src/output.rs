@@ -51,7 +51,6 @@ fn human(out: &mut impl Write, value: &Value) -> io::Result<()> {
             .all(|n| n["id"].is_string() && n["fields"].is_object())
         {
             let fields: Vec<_> = [
-                "legacy_id",
                 "title",
                 "name",
                 "version",

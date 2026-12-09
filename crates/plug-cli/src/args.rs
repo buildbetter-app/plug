@@ -134,8 +134,6 @@ pub enum Project {
         #[arg(long)]
         name: String,
         #[arg(long)]
-        legacy_id: Option<String>,
-        #[arg(long)]
         parent: Option<String>,
         #[arg(long)]
         human_manager: Option<String>,
@@ -144,7 +142,7 @@ pub enum Project {
     },
     List,
     Get {
-        id_or_legacy: String,
+        id_or_alias: String,
     },
 }
 #[derive(Subcommand)]
@@ -154,8 +152,6 @@ pub enum Milestone {
         project: String,
         #[arg(long)]
         name: String,
-        #[arg(long)]
-        legacy_id: Option<String>,
         #[arg(long)]
         due: Option<i64>,
     },
@@ -207,7 +203,7 @@ pub enum Task {
         state: Option<String>,
     },
     Get {
-        id_or_legacy: String,
+        id_or_alias: String,
     },
     /// Patch task fields. Repeating --label sets the complete label list.
     Update {

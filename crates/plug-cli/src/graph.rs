@@ -54,7 +54,7 @@ fn looks_like_ulid(s: &str) -> bool {
             .all(|b| matches!(b, b'0'..=b'9' | b'A'..=b'Z') && !matches!(b, b'I' | b'L' | b'O' | b'U'))
 }
 
-pub async fn get(client: &PlugClient, ty: &str, field: &str, value: &str) -> Result<Value> {
+pub async fn get(client: &PlugClient, ty: &str, value: &str) -> Result<Value> {
     if let Ok(id) = value.parse::<NodeId>() {
         match client.node_get(&id.to_string()).await {
             Ok(node) => {
@@ -67,29 +67,53 @@ pub async fn get(client: &PlugClient, ty: &str, field: &str, value: &str) -> Res
             Err(err) => return Err(err.into()),
         }
     }
-    let prefix = encode_tuple(&[TupleValue::Str(value)])?;
-    let index = format!("{ty}_by_{field}");
-    let response = client
-        .node_query(NodeQuery {
-            node_type: Some(ty),
-            index_name: Some(&index),
-            index_prefix: Some(&prefix),
-            limit: Some(1),
-            ..Default::default()
-        })
-        .await?;
-    array(&response, "nodes")?
-        .iter()
-        .find(|n| n["fields"][field] == value)
+    let ontology = client.space_ontology(None).await?;
+    let indexes = ontology["node_types"][ty]["indexes"]
+        .as_array()
         .cloned()
-        .ok_or_else(|| format!("no {ty} with id or {field} '{value}'").into())
+        .unwrap_or_default();
+    let prefix = encode_tuple(&[TupleValue::Str(value)])?;
+    for idx in indexes {
+        if idx["unique"].as_bool() != Some(true) {
+            continue;
+        }
+        let Some(keys) = idx["keys"].as_array() else {
+            continue;
+        };
+        if keys.len() != 1 {
+            continue;
+        }
+        let Some(field) = keys[0].as_str().and_then(|k| k.strip_prefix("fields.")) else {
+            continue;
+        };
+        let Some(index_name) = idx["name"].as_str() else {
+            continue;
+        };
+        let response = client
+            .node_query(NodeQuery {
+                node_type: Some(ty),
+                index_name: Some(index_name),
+                index_prefix: Some(&prefix),
+                limit: Some(1),
+                ..Default::default()
+            })
+            .await?;
+        if let Some(found) = array(&response, "nodes")?
+            .iter()
+            .find(|n| n["fields"][field] == value)
+            .cloned()
+        {
+            return Ok(found);
+        }
+    }
+    Err(format!("no {ty} matching '{value}'").into())
 }
 
 pub async fn project_id(client: &PlugClient, value: &str) -> Result<String> {
     if looks_like_ulid(value) {
         return Ok(value.to_string());
     }
-    Ok(string(&get(client, "project", "legacy_id", value).await?, "id")?.into())
+    Ok(string(&get(client, "project", value).await?, "id")?.into())
 }
 
 pub fn edge_op(op: &str, from: &str, kind: &str, to: &str) -> Value {

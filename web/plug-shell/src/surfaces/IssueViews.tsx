@@ -15,6 +15,7 @@ import type { GraphNode, Spec } from "../api/types";
 import {
   field,
   humanize,
+  indexedAliases,
   nameOf,
   related,
   states,
@@ -106,14 +107,7 @@ function IssueCard({ node, spec }: { node: GraphNode; spec: Spec }) {
       {spec.fields
         ?.filter(
           (k) =>
-            ![
-              "title",
-              "name",
-              "state",
-              "kind",
-              "priority",
-              "legacy_id",
-            ].includes(k),
+            !["title", "name", "state", "kind", "priority"].includes(k),
         )
         .map((k) => (
           <small key={k}>
@@ -175,7 +169,15 @@ export default function IssueViews({ spec }: { spec: Spec }) {
       (!milestone || value(n, "in_milestone") === milestone) &&
       Object.entries(filters).every(([k, v]) => !v || value(n, k) === v) &&
       (!query ||
-        (n.id + " " + field(n, "legacy_id") + " " + nameOf(n))
+        (
+          n.id +
+          " " +
+          indexedAliases(graph, n)
+            .map(([, v]) => v)
+            .join(" ") +
+          " " +
+          nameOf(n)
+        )
           .toLowerCase()
           .includes(query.toLowerCase())),
   );

@@ -130,7 +130,6 @@ export function seed() {
   issues.forEach(([title, state, p, kind, priority, owner], i) => {
     const id = "issue-" + (142 + i);
     add(id, "task", {
-      legacy_id: "PLG-" + (142 + i),
       title,
       kind,
       priority: Number(priority),

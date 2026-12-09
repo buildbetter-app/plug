@@ -54,10 +54,17 @@ export interface Transition {
   from?: string[];
   required_fields?: string[];
 }
+export interface IndexDef {
+  name: string;
+  keys: string[];
+  unique?: boolean;
+  sparse?: boolean;
+}
 export interface TypeDef {
   display_name: string;
   fields_schema: ObjectSchema;
   compose?: { trait: string; config: Fields }[];
+  indexes?: IndexDef[];
 }
 export interface Ontology {
   format: string;

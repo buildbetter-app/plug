@@ -206,7 +206,7 @@ fn assert_tx(call: &Call, ops: Vec<Value>, dry: bool) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn projects_create_atomically_and_list_across_page_boundaries() {
-    let p = node(PROJECT, "project", json!({"name":"Infra","legacy_id":"ops"}));
+    let p = node(PROJECT, "project", json!({"name":"Infra"}));
     let m = Mock::new(vec![
         ok(json!({"revision":4})),
         ok(json!({"nodes":[],"next_cursor":"continue"})),
@@ -217,8 +217,6 @@ async fn projects_create_atomically_and_list_across_page_boundaries() {
         m.json(&[
             "project",
             "create",
-            "--legacy-id",
-            "ops",
             "--name",
             "Infra",
             "--parent",
@@ -234,15 +232,12 @@ async fn projects_create_atomically_and_list_across_page_boundaries() {
         4
     );
     let table = m.output(&["project", "list"]);
-    assert!(table.contains("LEGACY_ID") && table.contains("Infra") && table.contains(PROJECT));
+    assert!(table.contains("NAME") && table.contains("Infra") && table.contains(PROJECT));
     let calls = m.finish();
     assert_tx(
         &calls[0],
         vec![
-            created(
-                "project",
-                json!({"legacy_id":"ops","name":"Infra","archived":false}),
-            ),
+            created("project", json!({"name":"Infra","archived":false})),
             link("$new", "parent_project", TASK),
             link("$new", "human_manager", PROJECT),
             link("$new", "agent_manager", TASK),
@@ -258,11 +253,21 @@ async fn projects_create_atomically_and_list_across_page_boundaries() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn task_create_by_project_key_list_filter_and_transition() {
-    let p = node(PROJECT, "project", json!({"legacy_id":"ops"}));
+async fn task_create_by_project_alias_list_filter_and_transition() {
+    let p = node(PROJECT, "project", json!({"slug":"ops"}));
     let task = node(TASK, "task", json!({"state":"open","title":"Rust"}));
+    let ontology = json!({
+        "node_types": {
+            "project": {
+                "indexes": [
+                    {"name":"project_by_slug","keys":["fields.slug"],"unique":true,"sparse":true}
+                ]
+            }
+        }
+    });
     let m = Mock::new(vec![
         Reply::Error(200, json!({"code":"not_found","message":"project not found","retryable":false})),
+        ok(ontology),
         page(vec![p]),
         ok(json!({"revision":5})),
         page(vec![
@@ -311,9 +316,10 @@ async fn task_create_by_project_key_list_filter_and_transition() {
     ]);
     let calls = m.finish();
     calls[0].rpc("node.get", json!({"node_id":"ops"}));
-    calls[1].rpc("node.query",json!({"node_type":"project","index_name":"project_by_legacy_id","index_prefix":[48,111,112,115,0,0],"limit":1}));
+    calls[1].rpc("space.ontology", json!({}));
+    calls[2].rpc("node.query",json!({"node_type":"project","index_name":"project_by_slug","index_prefix":[48,111,112,115,0,0],"limit":1}));
     assert_tx(
-        &calls[2],
+        &calls[3],
         vec![
             created(
                 "task",
@@ -325,11 +331,11 @@ async fn task_create_by_project_key_list_filter_and_transition() {
         ],
         false,
     );
-    calls[4].rpc(
+    calls[5].rpc(
         "edge.list",
         json!({"node_id":PROJECT,"direction":"in","kind":"in_project"}),
     );
-    calls[5].plugin(
+    calls[6].plugin(
         "std.state_machine",
         "transition",
         json!({"node_id":TASK,"action":"start","reason":"go","patch_fields":{"priority":1}}),
@@ -712,8 +718,6 @@ async fn updates_links_and_milestone_membership_use_model_ops() {
         "launch",
         "--due",
         "100",
-        "--legacy-id",
-        "ms",
     ]);
     m.json(&["task", "update", TASK, "--title", "new", "--clear-labels"]);
     m.json(&["task", "link", TASK, PROJECT, "--kind", "in_project"]);
@@ -732,7 +736,7 @@ async fn updates_links_and_milestone_membership_use_model_ops() {
         vec![
             created(
                 "milestone",
-                json!({"name":"launch","legacy_id":"ms","due_at_ms":100,"state":"planned"}),
+                json!({"name":"launch","due_at_ms":100,"state":"planned"}),
             ),
             link("$new", "in_project", PROJECT),
         ],
@@ -785,17 +789,27 @@ async fn comments_open_on_subjects_reply_to_threads_and_list_discussions() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn raw_calls_preserve_nested_nulls_and_task_legacy_lookup_uses_exact_index() {
+async fn raw_calls_preserve_nested_nulls_and_task_alias_lookup_uses_ontology_index() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("tx.json");
     let changeset =
         json!({"ops":[{"op":"patch_node","target":TASK,"fields":{"description":null}}]});
     fs::write(&path, serde_json::to_vec(&changeset).unwrap()).unwrap();
-    let task = node(TASK, "task", json!({"legacy_id":"v1"}));
+    let task = node(TASK, "task", json!({"external_ref":"v1"}));
+    let ontology = json!({
+        "node_types": {
+            "task": {
+                "indexes": [
+                    {"name":"task_by_external_ref","keys":["fields.external_ref"],"unique":true,"sparse":true}
+                ]
+            }
+        }
+    });
     let m = Mock::new(vec![
         ok(json!({})),
         ok(json!({})),
         Reply::Error(200, json!({"code":"not_found","message":"task not found","retryable":false})),
+        ok(ontology),
         page(vec![task.clone()]),
     ])
     .await;
@@ -806,7 +820,8 @@ async fn raw_calls_preserve_nested_nulls_and_task_legacy_lookup_uses_exact_index
     calls[0].rpc("tx.apply", json!({"changeset":changeset,"dry_run":true}));
     calls[1].plugin("example", "foo", json!({"any":null}), false);
     calls[2].rpc("node.get", json!({"node_id":"v1"}));
-    calls[3].rpc("node.query",json!({"node_type":"task","index_name":"task_by_legacy_id","index_prefix":[48,118,49,0,0],"limit":1}));
+    calls[3].rpc("space.ontology", json!({}));
+    calls[4].rpc("node.query",json!({"node_type":"task","index_name":"task_by_external_ref","index_prefix":[48,118,49,0,0],"limit":1}));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

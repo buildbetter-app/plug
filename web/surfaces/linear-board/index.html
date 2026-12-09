@@ -432,11 +432,14 @@
         return item;
       }
       function render() {
-        const visible = tasks.filter((n) =>
-          (n.id + " " + (n.fields.legacy_id || "") + " " + n.fields.title)
-            .toLowerCase()
-            .includes(search.value.toLowerCase()),
-        );
+        const q = search.value.toLowerCase();
+        const visible = tasks.filter((n) => {
+          if (!q) return true;
+          const extras = Object.values(n.fields)
+            .filter((v) => typeof v === "string" && v.length <= 128)
+            .join(" ");
+          return (n.id + " " + extras).toLowerCase().includes(q);
+        });
         work.replaceChildren();
         work.classList.toggle("list", mode === "list");
         if (mode === "list") {

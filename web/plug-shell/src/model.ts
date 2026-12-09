@@ -40,6 +40,24 @@ export const nameOf = (node?: GraphNode) =>
     : "Unknown";
 export const ticket = (node: GraphNode) =>
   node.id.length <= 20 ? node.id : node.id.slice(0, 8);
+export function indexedAliases(graph: Graph, node: GraphNode): [string, string][] {
+  const indexes = graph.ontology.node_types[node.node_type]?.indexes ?? [];
+  const out: [string, string][] = [];
+  const seen = new Set<string>();
+  for (const idx of indexes) {
+    if (!idx.unique || idx.keys.length !== 1) continue;
+    const key = idx.keys[0];
+    if (!key.startsWith("fields.")) continue;
+    const fieldName = key.slice("fields.".length);
+    if (seen.has(fieldName)) continue;
+    seen.add(fieldName);
+    const val = node.fields[fieldName];
+    if (typeof val === "string" && val.length > 0) {
+      out.push([fieldName, val]);
+    }
+  }
+  return out;
+}
 export interface Graph {
   nodes: GraphNode[];
   byId: Map<string, GraphNode>;

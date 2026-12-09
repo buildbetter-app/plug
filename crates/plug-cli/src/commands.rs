@@ -56,7 +56,6 @@ async fn project(client: &PlugClient, cmd: Project, dry: bool) -> Result<Value> 
     match cmd {
         Project::Create {
             name,
-            legacy_id,
             parent,
             human_manager,
             agent_manager,
@@ -64,7 +63,7 @@ async fn project(client: &PlugClient, cmd: Project, dry: bool) -> Result<Value> 
             create(
                 client,
                 "project",
-                json!({"name":name,"legacy_id":legacy_id,"archived":false}),
+                json!({"name":name,"archived":false}),
                 &[
                     ("parent_project", parent),
                     ("human_manager", human_manager),
@@ -75,23 +74,16 @@ async fn project(client: &PlugClient, cmd: Project, dry: bool) -> Result<Value> 
             .await
         }
         Project::List => Ok(json!(nodes(client, "project").await?)),
-        Project::Get { id_or_legacy } => {
-            graph::get(client, "project", "legacy_id", &id_or_legacy).await
-        }
+        Project::Get { id_or_alias } => graph::get(client, "project", &id_or_alias).await,
     }
 }
 async fn milestone(client: &PlugClient, cmd: Milestone, dry: bool) -> Result<Value> {
     match cmd {
-        Milestone::Create {
-            project,
-            name,
-            legacy_id,
-            due,
-        } => {
+        Milestone::Create { project, name, due } => {
             create(
                 client,
                 "milestone",
-                json!({"name":name,"legacy_id":legacy_id,"due_at_ms":due,"state":"planned"}),
+                json!({"name":name,"due_at_ms":due,"state":"planned"}),
                 &[("in_project", Some(project_id(client, &project).await?))],
                 dry,
             )
@@ -140,7 +132,7 @@ async fn task(client: &PlugClient, cmd: Task, dry: bool) -> Result<Value> {
                 graph::members(client, rows, project, milestone).await?
             ))
         }
-        Task::Get { id_or_legacy } => graph::get(client, "task", "legacy_id", &id_or_legacy).await,
+        Task::Get { id_or_alias } => graph::get(client, "task", &id_or_alias).await,
         Task::Update {
             id,
             title,
