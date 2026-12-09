@@ -18,6 +18,7 @@ import type {
   Ontology,
   Plan,
 } from "../api/types";
+import { randomId } from "../api/plugClient";
 import { field, humanize, nameOf, related, ticket } from "../model";
 import { useWork } from "../workspace";
 
@@ -330,7 +331,7 @@ export function RailPlanReview() {
                 perform: async (assertion) => {
                   await client.rpc(
                     "rail.apply",
-                    { plan, idempotency_key: crypto.randomUUID() },
+                    { plan, idempotency_key: randomId() },
                     assertion,
                   );
                   setReview(null);

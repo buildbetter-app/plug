@@ -1,4 +1,5 @@
 import * as Y from "yjs";
+import { randomId } from "./plugClient";
 import { seed } from "./demoData";
 import type {
   Attestation,
@@ -59,7 +60,7 @@ export class Demo implements DemoTransport {
     return node;
   }
   private add(type: string, fields: Fields) {
-    const id = crypto.randomUUID();
+    const id = randomId();
     this.data.nodes.push({
       id,
       node_type: type,

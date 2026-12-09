@@ -11,7 +11,7 @@ import type {
   TypeDef,
   ViewKind,
 } from "./api/types";
-import type { PlugClient } from "./api/plugClient";
+import { randomId, type PlugClient } from "./api/plugClient";
 
 export const states = ["open", "in_progress", "in_review", "blocked", "done"];
 export const viewNames: Record<ViewKind, string> = {
@@ -146,7 +146,7 @@ export const apply = (client: PlugClient, ops: Op[], node?: GraphNode) => {
   };
   return client.rpc("tx.apply", {
     changeset,
-    idempotency_key: crypto.randomUUID(),
+    idempotency_key: randomId(),
   });
 };
 export async function loadGraph(
