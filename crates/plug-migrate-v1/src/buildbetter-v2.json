@@ -736,7 +736,14 @@
           },
           "target_node_id": {
             "type": "string"
-          }
+          },
+          "prompt": {
+            "type": "string"
+          },
+          "response_schema": {
+            "type": "object"
+          },
+          "resolved_response": {}
         },
         "required": [
           "policy_key",
@@ -957,6 +964,10 @@
           "evidence_uri": {
             "type": "string"
           },
+          "response": {},
+          "note": {
+            "type": "string"
+          },
           "attested_at_ms": {
             "type": "integer"
           }
@@ -1038,7 +1049,8 @@
             "human"
           ],
           "min_approvals": 1,
-          "veto_on_any_reject": true
+          "veto_on_any_reject": true,
+          "allow_custom_response_schema": true
         }
       }
     },
@@ -1173,7 +1185,7 @@
         {
           "id": "review_attestation",
           "effect": "permit",
-          "when": "(action == \"plugin_command\" && (command.plugin_id == \"std.obligations\" && command.name in [\"obligation.attest\"]) && node_get(command.params.obligation_id).fields.policy_key == \"code_review\" || action == \"patch_node\" && node.type == \"_obligation\" && node.fields.policy_key == \"code_review\" && changed_fields.all(f, f == \"status\") || action in [\"link_edge\", \"patch_edge\"] && edge.kind == \"_attests\" && node_get(edge.to.value).fields.policy_key == \"code_review\") && has(actor.claims.principal_node_id) && [node_get(actor.claims.principal_node_id)].exists(p, p != null && p.fields.active && (p.type == \"agent\" && p.fields.role == \"reviewer\"))"
+          "when": "(action == \"plugin_command\" && (command.plugin_id == \"std.obligations\" && command.name in [\"obligation.attest\"]) && node_get(command.params.obligation_id).fields.policy_key == \"code_review\" || action == \"patch_node\" && node.type == \"_obligation\" && node.fields.policy_key == \"code_review\" && changed_fields.all(f, f in [\"status\", \"resolved_response\"]) || action in [\"link_edge\", \"patch_edge\"] && edge.kind == \"_attests\" && node_get(edge.to.value).fields.policy_key == \"code_review\") && has(actor.claims.principal_node_id) && [node_get(actor.claims.principal_node_id)].exists(p, p != null && p.fields.active && (p.type == \"agent\" && p.fields.role == \"reviewer\"))"
         }
       ]
     }

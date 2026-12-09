@@ -29,6 +29,89 @@ pub struct ObligationPolicyDef {
     pub veto_on_any_reject: bool,
     #[serde(default)]
     pub exclude_creator: bool,
+    #[serde(default)]
+    pub response_schema: Option<Value>,
+    #[serde(default)]
+    pub allow_custom_response_schema: bool,
+    #[serde(default)]
+    pub require_matching_response: bool,
+}
+
+struct LocalSchemas;
+impl jsonschema::Retrieve for LocalSchemas {
+    fn retrieve(
+        &self,
+        _: &jsonschema::Uri<String>,
+    ) -> Result<Value, Box<dyn std::error::Error + Send + Sync>> {
+        Err("obligation response_schema must be self-contained".into())
+    }
+}
+
+pub(super) fn compile_response_schema(schema: &Value) -> Result<jsonschema::Validator, ApiError> {
+    if !schema.is_object() {
+        return Err(ApiError::new(
+            ErrorCode::OntologyViolation,
+            "obligation response_schema must be a JSON Schema object",
+        ));
+    }
+    jsonschema::draft202012::meta::validate(schema).map_err(|e| {
+        ApiError::new(
+            ErrorCode::OntologyViolation,
+            format!("invalid obligation response_schema: {e}"),
+        )
+    })?;
+    jsonschema::draft202012::options()
+        .with_retriever(LocalSchemas)
+        .build(schema)
+        .map_err(|e| {
+            ApiError::new(
+                ErrorCode::OntologyViolation,
+                format!("invalid obligation response_schema: {e}"),
+            )
+        })
+}
+
+pub(super) fn effective_response_schema<'a>(
+    obligation: &'a Node,
+    policy: &'a ObligationPolicyDef,
+) -> Option<&'a Value> {
+    obligation
+        .fields
+        .get("response_schema")
+        .or(policy.response_schema.as_ref())
+}
+
+pub(super) fn validate_response_value(
+    obligation: &Node,
+    policy: &ObligationPolicyDef,
+    is_approve: bool,
+    response: Option<&Value>,
+) -> Result<(), ApiError> {
+    let Some(schema) = effective_response_schema(obligation, policy) else {
+        if response.is_some() {
+            return Err(ApiError::new(
+                ErrorCode::InvalidRequest,
+                "obligation has no response_schema; use note for freeform comments",
+            ));
+        }
+        return Ok(());
+    };
+    let Some(value) = response else {
+        if is_approve {
+            return Err(ApiError::new(
+                ErrorCode::InvalidRequest,
+                "attestation requires a response matching the obligation's response_schema",
+            ));
+        }
+        return Ok(());
+    };
+    let validator = compile_response_schema(schema)?;
+    validator.validate(value).map_err(|e| {
+        ApiError::new(
+            ErrorCode::InvalidRequest,
+            format!("attestation response failed schema validation: {e}"),
+        )
+    })
 }
 
 pub(super) fn policy(

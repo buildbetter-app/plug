@@ -2316,6 +2316,7 @@ name = "plug-std-obligations"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "jsonschema",
  "plug-kernel",
  "plug-model",
  "plug-plugin-api",

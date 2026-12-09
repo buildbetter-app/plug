@@ -116,6 +116,120 @@ it("shows policy, epoch, digest, and binds a veto to that exact obligation", asy
     (await w.client.rpc("node.get", { node_id: "go" })).fields.status,
   ).toBe("vetoed");
 });
+it("renders structured obligation response schemas (radio cards, multi-select, text) and submits validated response", async () => {
+  const demo = new Demo();
+  const client = new PlugClient("demo", demo);
+  const graph = await loadGraph(client);
+  const structuredNode = {
+    id: "decision-1",
+    node_type: "_obligation",
+    rev: 1,
+    fields: {
+      policy_key: "human_decision",
+      status: "pending",
+      epoch: 1,
+      target_node_id: "issue-142",
+      prompt: "Redis at 81% — choose mitigation",
+      response_schema: {
+        type: "object",
+        properties: {
+          action: {
+            type: "string",
+            title: "Mitigation",
+            enum: ["xtrim", "scale", "wait"],
+            "x-options": [
+              {
+                value: "xtrim",
+                label: "One-time XTRIM",
+                description: "Immediate ~300 MB relief",
+                recommended: true,
+              },
+              { value: "scale", label: "Scale cluster" },
+              { value: "wait", label: "Wait for code fix" },
+            ],
+          },
+          notify: {
+            type: "array",
+            title: "Notify teams",
+            items: { type: "string", enum: ["ops", "eng", "exec"] },
+            uniqueItems: true,
+          },
+          reason: {
+            type: "string",
+            title: "Reason",
+            placeholder: "Optional context",
+          },
+        },
+        required: ["action"],
+      },
+    },
+  };
+  graph.nodes = [structuredNode, ...graph.nodes];
+  graph.byId.set(structuredNode.id, structuredNode);
+  const command = vi.spyOn(client, "command").mockResolvedValue({
+    revision: 99,
+    results: [],
+  });
+  const work: Work = {
+    client,
+    graph,
+    session: await client.me(),
+    project: "",
+    milestone: "",
+    inspect: vi.fn(),
+    create: vi.fn(),
+    stepUp: vi.fn(),
+    run: async (action) => {
+      await action();
+      return true;
+    },
+  };
+  render(
+    <Workspace.Provider value={work}>
+      <DeclarativeRenderer
+        spec={{ kind: "approval_inbox", node_type: "_obligation" }}
+      />
+    </Workspace.Provider>,
+  );
+  const card = screen
+    .getByText("Redis at 81% — choose mitigation")
+    .closest("article")!;
+  // Submitting without required radio choice shows inline error and does not send command
+  fireEvent.click(within(card).getByRole("button", { name: "Submit" }));
+  expect(within(card).getByRole("alert").textContent).toContain("Mitigation");
+  expect(command).not.toHaveBeenCalled();
+
+  // Pick single-choice card, toggle multi-choice chips, enter text, add note, and submit
+  fireEvent.click(within(card).getByRole("radio", { name: /One-time XTRIM/ }));
+  fireEvent.click(within(card).getByRole("button", { name: "Ops" }));
+  fireEvent.click(within(card).getByRole("button", { name: "Eng" }));
+  fireEvent.change(within(card).getByLabelText("Reason"), {
+    target: { value: "safe immediate relief" },
+  });
+  fireEvent.click(within(card).getByRole("button", { name: "Add note" }));
+  fireEvent.change(within(card).getByLabelText("Note (optional)"), {
+    target: { value: "run off-peak" },
+  });
+  fireEvent.click(within(card).getByRole("button", { name: "Submit" }));
+  await waitFor(() =>
+    expect(command).toHaveBeenCalledWith(
+      "std.obligations",
+      "obligation.attest",
+      {
+        obligation_id: "decision-1",
+        expected_epoch: 1,
+        outcome: "approve",
+        response: {
+          action: "xtrim",
+          notify: ["ops", "eng"],
+          reason: "safe immediate relief",
+        },
+        note: "run off-peak",
+      },
+      undefined,
+    ),
+  );
+});
 it("shows release ancestry, deploy state, shipped tasks, milestones and release gate", async () => {
   await show("timeline");
   expect(screen.getByText("staging")).toBeTruthy();

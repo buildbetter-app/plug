@@ -524,3 +524,275 @@ async fn spaces_can_use_their_own_edge_types_without_installing_obligations() {
         .await
         .unwrap();
 }
+
+#[tokio::test]
+async fn structured_response_schema_validates_resolves_and_resets_on_new_epoch() {
+    let s = Space::new(json!({
+        "eligible_node_types": ["human"],
+        "min_approvals": 1,
+        "veto_on_any_reject": true,
+        "allow_custom_response_schema": true
+    }))
+    .await;
+    let target = s.create(&author(), "task").await;
+    let voter = s.create(&author(), "human").await;
+    let schema = json!({
+        "type": "object",
+        "properties": {
+            "action": {
+                "type": "string",
+                "title": "Action",
+                "enum": ["xtrim", "scale", "wait"],
+                "default": "xtrim"
+            },
+            "notify": {
+                "type": "array",
+                "items": { "type": "string", "enum": ["ops", "eng", "exec"] },
+                "uniqueItems": true
+            },
+            "reason": { "type": "string", "minLength": 3 }
+        },
+        "required": ["action"],
+        "additionalProperties": false
+    });
+    let open = s
+        .cmd(
+            &author(),
+            "obligation.open",
+            json!({
+                "target_id": target,
+                "policy_key": "review",
+                "prompt": "Redis at 81% — choose mitigation",
+                "response_schema": schema
+            }),
+        )
+        .await
+        .unwrap();
+    let ob_id = open.results[0].node.as_ref().unwrap().id;
+
+    // Missing response on approve is rejected.
+    assert_eq!(
+        s.attest(&caller(voter, false), ob_id, 1, "approve")
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::InvalidRequest
+    );
+    // Schema-invalid response on approve is rejected.
+    assert_eq!(
+        s.cmd(
+            &caller(voter, false),
+            "obligation.attest",
+            json!({
+                "obligation_id": ob_id,
+                "expected_epoch": 1,
+                "outcome": "approve",
+                "response": { "action": "invalid_option" }
+            }),
+        )
+        .await
+        .unwrap_err()
+        .code,
+        ErrorCode::InvalidRequest
+    );
+    // Direct patch of prompt, response_schema, or resolved_response is rejected.
+    for (field, val, code) in [
+        ("prompt", json!("tampered"), ErrorCode::OntologyViolation),
+        (
+            "response_schema",
+            json!({"type": "object"}),
+            ErrorCode::OntologyViolation,
+        ),
+        (
+            "resolved_response",
+            json!({"action": "scale"}),
+            ErrorCode::OwnedFieldProtected,
+        ),
+    ] {
+        let err = s
+            .tx(
+                &author(),
+                vec![Op::PatchNode {
+                    target: NodeRef::Id(ob_id),
+                    fields: [(field.to_owned(), val)].into_iter().collect(),
+                }],
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, code);
+    }
+
+    // Valid structured response satisfies the obligation and sets resolved_response.
+    let answer = json!({
+        "action": "xtrim",
+        "notify": ["ops", "eng"],
+        "reason": "safe immediate relief"
+    });
+    let attested = s
+        .cmd(
+            &caller(voter, false),
+            "obligation.attest",
+            json!({
+                "obligation_id": ob_id,
+                "expected_epoch": 1,
+                "outcome": "approve",
+                "response": answer,
+                "note": "run during off-peak"
+            }),
+        )
+        .await
+        .unwrap();
+    let ob = attested.results[1].node.as_ref().unwrap();
+    assert_eq!(ob.fields["status"], "satisfied");
+    assert_eq!(ob.fields["resolved_response"], answer);
+    assert!(s.satisfied(target).await);
+
+    // Veto does not require a response, records note, clears stale response & resolved_response.
+    s.cmd(
+        &caller(voter, false),
+        "obligation.attest",
+        json!({
+            "obligation_id": ob_id,
+            "expected_epoch": 1,
+            "outcome": "veto",
+            "note": "wait for metrics first"
+        }),
+    )
+    .await
+    .unwrap();
+    let ob_node = s.snapshot().await.get_node(ob_id).await.unwrap().unwrap();
+    assert_eq!(ob_node.fields["status"], "vetoed");
+    assert!(!ob_node.fields.contains_key("resolved_response"));
+    let edges = s
+        .snapshot()
+        .await
+        .list_edges_in(&Endpoint::Local(ob_id), Some(&"_attests".into()))
+        .await
+        .unwrap();
+    assert!(!edges[0].props.contains_key("response"));
+    assert_eq!(edges[0].props["note"], "wait for metrics first");
+
+    // Re-approve, then start new_epoch with updated schema; resolved_response resets.
+    s.cmd(
+        &caller(voter, false),
+        "obligation.attest",
+        json!({
+            "obligation_id": ob_id,
+            "expected_epoch": 1,
+            "outcome": "approve",
+            "response": { "action": "scale" }
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        s.snapshot()
+            .await
+            .get_node(ob_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .fields["resolved_response"],
+        json!({ "action": "scale" })
+    );
+    let next_schema = json!({
+        "type": "object",
+        "properties": { "tier": { "enum": ["r7g.large", "r7g.xlarge"] } },
+        "required": ["tier"]
+    });
+    let reset = s
+        .cmd(
+            &author(),
+            "obligation.new_epoch",
+            json!({
+                "obligation_id": ob_id,
+                "prompt": "Pick target instance size",
+                "response_schema": next_schema
+            }),
+        )
+        .await
+        .unwrap();
+    let ob = reset.results[0].node.as_ref().unwrap();
+    assert_eq!(ob.fields["epoch"], 2);
+    assert_eq!(ob.fields["status"], "pending");
+    assert!(!ob.fields.contains_key("resolved_response"));
+    assert_eq!(ob.fields["prompt"], "Pick target instance size");
+}
+
+#[tokio::test]
+async fn policy_controls_custom_schema_and_matching_response_consensus() {
+    // Disallow custom response_schema by default, enforce policy-level schema + consensus.
+    let s = Space::new(json!({
+        "eligible_node_types": ["human"],
+        "min_approvals": 2,
+        "veto_on_any_reject": true,
+        "require_matching_response": true,
+        "response_schema": {
+            "type": "object",
+            "properties": { "choice": { "enum": ["a", "b"] } },
+            "required": ["choice"],
+            "additionalProperties": false
+        }
+    }))
+    .await;
+    let target = s.create(&author(), "task").await;
+    let h1 = s.create(&author(), "human").await;
+    let h2 = s.create(&author(), "human").await;
+
+    // Custom response_schema is rejected when allow_custom_response_schema is false.
+    assert_eq!(
+        s.cmd(
+            &author(),
+            "obligation.open",
+            json!({
+                "target_id": target,
+                "policy_key": "review",
+                "response_schema": { "type": "object" }
+            }),
+        )
+        .await
+        .unwrap_err()
+        .code,
+        ErrorCode::OntologyViolation
+    );
+
+    let ob_id = s.open(target).await;
+    // Two approvers choosing different options do not reach consensus.
+    s.cmd(
+        &caller(h1, false),
+        "obligation.attest",
+        json!({ "obligation_id": ob_id, "expected_epoch": 1, "outcome": "approve", "response": { "choice": "a" } }),
+    )
+    .await
+    .unwrap();
+    s.cmd(
+        &caller(h2, false),
+        "obligation.attest",
+        json!({ "obligation_id": ob_id, "expected_epoch": 1, "outcome": "approve", "response": { "choice": "b" } }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(s.status(ob_id).await, "pending");
+    assert!(!s.satisfied(target).await);
+
+    // Once h2 aligns on "a", consensus is met and resolved_response is {"choice": "a"}.
+    s.clock.advance_ms(10);
+    s.cmd(
+        &caller(h2, false),
+        "obligation.attest",
+        json!({ "obligation_id": ob_id, "expected_epoch": 1, "outcome": "approve", "response": { "choice": "a" } }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(s.status(ob_id).await, "satisfied");
+    assert_eq!(
+        s.snapshot()
+            .await
+            .get_node(ob_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .fields["resolved_response"],
+        json!({ "choice": "a" })
+    );
+}

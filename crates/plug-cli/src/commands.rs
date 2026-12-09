@@ -193,22 +193,49 @@ async fn obligation(client: &PlugClient, cmd: Obligation, dry: bool) -> Result<V
             target_id,
             policy,
             digest,
+            prompt,
+            response_schema,
         } => (
             "obligation.open",
-            json!({"target_id":target_id,"policy_key":policy,"sealed_digest":digest}),
+            json!({
+                "target_id": target_id,
+                "policy_key": policy,
+                "sealed_digest": digest,
+                "prompt": prompt,
+                "response_schema": response_schema
+            }),
         ),
         Obligation::Attest {
             ob_id,
             epoch,
             outcome,
             evidence,
+            response,
+            note,
         } => (
             "obligation.attest",
-            json!({"obligation_id":ob_id,"expected_epoch":epoch,"outcome":outcome,"evidence_uri":evidence}),
+            json!({
+                "obligation_id": ob_id,
+                "expected_epoch": epoch,
+                "outcome": outcome,
+                "evidence_uri": evidence,
+                "response": response,
+                "note": note
+            }),
         ),
-        Obligation::NewEpoch { ob_id, digest } => (
+        Obligation::NewEpoch {
+            ob_id,
+            digest,
+            prompt,
+            response_schema,
+        } => (
             "obligation.new_epoch",
-            json!({"obligation_id":ob_id,"sealed_digest":digest}),
+            json!({
+                "obligation_id": ob_id,
+                "sealed_digest": digest,
+                "prompt": prompt,
+                "response_schema": response_schema
+            }),
         ),
         Obligation::List { pending } => {
             let mut rows = nodes(client, "_obligation").await?;

@@ -17,10 +17,12 @@ use plug_plugin_api::{
     PluginCommand, PluginCommandPlan, PluginIntent, StorageReader, ValidationPhaseCtx,
 };
 pub use policy::ObligationPolicyDef;
-use policy::{counted_identity, policy, presence, principal};
+use policy::{
+    compile_response_schema, counted_identity, policy, presence, principal, validate_response_value,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub const PLUGIN_ID: &str = "std.obligations";
 const RECORD: &str = "_obligation";
@@ -93,6 +95,8 @@ enum Command {
         target_id: NodeId,
         policy_key: String,
         sealed_digest: Option<String>,
+        prompt: Option<String>,
+        response_schema: Option<Value>,
     },
     #[serde(rename = "obligation.attest")]
     Attest {
@@ -100,11 +104,15 @@ enum Command {
         expected_epoch: u64,
         outcome: Outcome,
         evidence_uri: Option<String>,
+        response: Option<Value>,
+        note: Option<String>,
     },
     #[serde(rename = "obligation.new_epoch")]
     NewEpoch {
         obligation_id: NodeId,
         sealed_digest: Option<String>,
+        prompt: Option<String>,
+        response_schema: Option<Value>,
     },
 }
 
@@ -116,6 +124,10 @@ struct Ballot {
     human_presence_verified: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     evidence_uri: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    response: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    note: Option<String>,
     attested_at_ms: i64,
 }
 
@@ -126,9 +138,45 @@ impl Ballot {
     }
 }
 
+fn canonical_json(value: &Value) -> String {
+    fn write_canonical(value: &Value, out: &mut String) {
+        match value {
+            Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {
+                out.push_str(&serde_json::to_string(value).expect("primitive JSON serializes"));
+            }
+            Value::Array(items) => {
+                out.push('[');
+                for (i, item) in items.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    write_canonical(item, out);
+                }
+                out.push(']');
+            }
+            Value::Object(map) => {
+                out.push('{');
+                let sorted: BTreeMap<&String, &Value> = map.iter().collect();
+                for (i, (k, v)) in sorted.into_iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    out.push_str(&serde_json::to_string(k).expect("key serializes"));
+                    out.push(':');
+                    write_canonical(v, out);
+                }
+                out.push('}');
+            }
+        }
+    }
+    let mut out = String::new();
+    write_canonical(value, &mut out);
+    out
+}
+
 #[derive(Default)]
 struct Tally {
-    approvals: BTreeSet<NodeId>,
+    approvals: BTreeMap<NodeId, (i64, Option<Value>)>,
     veto: bool,
 }
 
@@ -137,19 +185,53 @@ impl Tally {
         if vote.epoch == epoch {
             match vote.outcome {
                 Outcome::Approve => {
-                    self.approvals.insert(vote.counted_identity);
+                    let entry = self
+                        .approvals
+                        .entry(vote.counted_identity)
+                        .or_insert((i64::MIN, None));
+                    if vote.attested_at_ms >= entry.0 {
+                        *entry = (vote.attested_at_ms, vote.response.clone());
+                    }
                 }
                 Outcome::Veto => self.veto = true,
             }
         }
     }
-    fn status(&self, p: &ObligationPolicyDef) -> &'static str {
+    fn resolve(&self, p: &ObligationPolicyDef) -> (&'static str, Option<Value>) {
         if self.veto && p.veto_on_any_reject {
-            "vetoed"
-        } else if self.approvals.len() >= p.min_approvals as usize {
-            "satisfied"
+            return ("vetoed", None);
+        }
+        if p.require_matching_response {
+            let mut buckets: BTreeMap<String, (usize, i64, Option<Value>)> = BTreeMap::new();
+            for (ts, resp) in self.approvals.values() {
+                let key = resp.as_ref().map(canonical_json).unwrap_or_default();
+                let entry = buckets.entry(key).or_insert((0, i64::MIN, resp.clone()));
+                entry.0 += 1;
+                if *ts > entry.1 {
+                    entry.1 = *ts;
+                }
+            }
+            if let Some((_, (_, _, resp))) = buckets
+                .into_iter()
+                .filter(|(_, (count, _, _))| *count >= p.min_approvals as usize)
+                .max_by(|(ka, (ca, ta, _)), (kb, (cb, tb, _))| {
+                    ca.cmp(cb).then_with(|| ta.cmp(tb)).then_with(|| ka.cmp(kb))
+                })
+            {
+                return ("satisfied", resp);
+            }
+            return ("pending", None);
+        }
+        if self.approvals.len() >= p.min_approvals as usize {
+            let resolved = self
+                .approvals
+                .iter()
+                .filter_map(|(id, (ts, resp))| resp.as_ref().map(|r| (*ts, *id, r)))
+                .max_by(|(ta, ia, _), (tb, ib, _)| ta.cmp(tb).then_with(|| ia.cmp(ib)))
+                .map(|(_, _, r)| r.clone());
+            ("satisfied", resolved)
         } else {
-            "pending"
+            ("pending", None)
         }
     }
 }
@@ -221,6 +303,8 @@ async fn plan_attest(
     expected_epoch: u64,
     outcome: Outcome,
     evidence_uri: Option<String>,
+    response: Option<Value>,
+    note: Option<String>,
     now: i64,
 ) -> Result<(Vec<Op>, Value), ApiError> {
     let record = node_by_id(reader, obligation_id).await?;
@@ -229,6 +313,13 @@ async fn plan_attest(
         .get_ontology(meta.ontology_rev)
         .await?
         .ok_or_else(|| invariant("space ontology missing"))?;
+    let pol = policy(&ontology, policy_key(&record)?)?;
+    validate_response_value(
+        &record,
+        &pol,
+        outcome == Outcome::Approve,
+        response.as_ref(),
+    )?;
     let who = principal(actor)?;
     let vote = Ballot {
         epoch: expected_epoch,
@@ -236,6 +327,8 @@ async fn plan_attest(
         counted_identity: counted_identity(reader, &ontology, actor, &record).await?,
         human_presence_verified: presence(actor),
         evidence_uri,
+        response,
+        note,
         attested_at_ms: now.max(meta.last_commit_ts_ms),
     };
     let payload = serde_json::to_value(&vote).map_err(|e| invariant(e.to_string()))?;
@@ -247,9 +340,15 @@ async fn plan_attest(
         .has_edge(who, &kind, &Endpoint::Local(obligation_id))
         .await?
     {
-        // PatchEdge removes a key on JSON null, so a later vote cannot inherit stale evidence.
+        // PatchEdge removes a key on JSON null, so a later vote cannot inherit stale fields.
         if vote.evidence_uri.is_none() {
             props.insert("evidence_uri".into(), Value::Null);
+        }
+        if vote.response.is_none() {
+            props.insert("response".into(), Value::Null);
+        }
+        if vote.note.is_none() {
+            props.insert("note".into(), Value::Null);
         }
         Op::PatchEdge {
             from,
@@ -303,6 +402,9 @@ impl GraphPlugin for ObligationsPlugin {
                     "policy '{key}' refers to unknown dedupe edge '{edge}'"
                 )));
             }
+            if let Some(schema) = &def.response_schema {
+                compile_response_schema(schema)?;
+            }
         }
         Ok(())
     }
@@ -326,6 +428,8 @@ impl GraphPlugin for ObligationsPlugin {
                 target_id,
                 policy_key,
                 sealed_digest,
+                prompt,
+                response_schema,
             } => {
                 let mut fields = JsonMap::from_iter([
                     ("policy_key".into(), json!(policy_key)),
@@ -333,6 +437,12 @@ impl GraphPlugin for ObligationsPlugin {
                 ]);
                 if let Some(digest) = sealed_digest {
                     fields.insert("sealed_digest".into(), json!(digest));
+                }
+                if let Some(prompt) = prompt {
+                    fields.insert("prompt".into(), json!(prompt));
+                }
+                if let Some(schema) = response_schema {
+                    fields.insert("response_schema".into(), schema);
                 }
                 plan.changeset.ops = vec![
                     Op::CreateNode {
@@ -354,6 +464,8 @@ impl GraphPlugin for ObligationsPlugin {
                 expected_epoch,
                 outcome,
                 evidence_uri,
+                response,
+                note,
             } => {
                 if expected_epoch == 0 {
                     return Err(invalid("expected_epoch must be positive"));
@@ -365,6 +477,8 @@ impl GraphPlugin for ObligationsPlugin {
                     expected_epoch,
                     outcome,
                     evidence_uri,
+                    response,
+                    note,
                     now,
                 )
                 .await?;
@@ -374,10 +488,19 @@ impl GraphPlugin for ObligationsPlugin {
             Command::NewEpoch {
                 obligation_id,
                 sealed_digest,
+                prompt,
+                response_schema,
             } => {
+                let mut fields = JsonMap::from_iter([("sealed_digest".into(), json!(sealed_digest))]);
+                if let Some(prompt) = prompt {
+                    fields.insert("prompt".into(), json!(prompt));
+                }
+                if let Some(schema) = response_schema {
+                    fields.insert("response_schema".into(), schema);
+                }
                 plan.changeset.ops.push(Op::PatchNode {
                     target: NodeRef::Id(obligation_id),
-                    fields: JsonMap::from_iter([("sealed_digest".into(), json!(sealed_digest))]),
+                    fields,
                 });
                 plan.intents
                     .push(intent(cmd, Some(obligation_id), Value::Null));
@@ -409,12 +532,23 @@ impl GraphPlugin for ObligationsPlugin {
                     .iter()
                     .any(|k| old.fields.get(*k) != node.fields.get(*k))
                     || (!new_epoch
-                        && old.fields.get("sealed_digest") != node.fields.get("sealed_digest"))
+                        && ["sealed_digest", "prompt", "response_schema"]
+                            .iter()
+                            .any(|k| old.fields.get(*k) != node.fields.get(*k)))
                 {
                     return Err(invariant(
-                        "policy and target are immutable; a changed digest requires a new epoch",
+                        "policy and target are immutable; a changed digest, prompt, or response_schema requires a new epoch",
                     ));
                 }
+            }
+            if let Some(schema) = node.fields.get("response_schema") {
+                let p = policy(ctx.ontology, policy_key(node)?)?;
+                if !p.allow_custom_response_schema {
+                    return Err(invariant(
+                        "policy does not allow per-obligation response_schema",
+                    ));
+                }
+                compile_response_schema(schema)?;
             }
         }
         for intent in ctx.intents {
@@ -441,6 +575,7 @@ impl GraphPlugin for ObligationsPlugin {
                 .ok_or_else(|| invariant("obligation missing from batch"))?;
             let p = policy(ctx.ontology, policy_key(node)?)?;
             let current = epoch(node)?;
+            let had_resolved = node.fields.contains_key("resolved_response");
             match intent.kind.as_str() {
                 "obligation.new_epoch" => {
                     let next = current
@@ -448,6 +583,9 @@ impl GraphPlugin for ObligationsPlugin {
                         .ok_or_else(|| invariant("obligation epoch overflow"))?;
                     ctx.set_owned_field(id, "epoch", json!(next))?;
                     ctx.set_owned_field(id, "status", json!("pending"))?;
+                    if had_resolved {
+                        ctx.set_owned_field(id, "resolved_response", Value::Null)?;
+                    }
                 }
                 "obligation.attest" => {
                     let vote: Ballot = serde_json::from_value(intent.payload.clone())
@@ -458,14 +596,22 @@ impl GraphPlugin for ObligationsPlugin {
                             "stale obligation epoch",
                         ));
                     }
-                    let result = tally(
+                    let (status, resolved) = tally(
                         ctx.reader,
                         id,
                         current,
                         Some((principal(ctx.actor)?, &vote)),
                     )
-                    .await?;
-                    ctx.set_owned_field(id, "status", json!(result.status(&p)))?;
+                    .await?
+                    .resolve(&p);
+                    ctx.set_owned_field(id, "status", json!(status))?;
+                    match resolved {
+                        Some(val) => ctx.set_owned_field(id, "resolved_response", val)?,
+                        None if had_resolved => {
+                            ctx.set_owned_field(id, "resolved_response", Value::Null)?
+                        }
+                        None => {}
+                    }
                 }
                 _ => return Err(invalid("unknown obligation intent")),
             }
@@ -483,8 +629,9 @@ impl GraphPlugin for ObligationsPlugin {
                 ATTESTS => {
                     let id = local_target(edge)?;
                     let record = node_by_id(ctx.reader, id).await?;
+                    let pol = policy(ctx.ontology, policy_key(&record)?)?;
                     let vote = Ballot::from_props(&edge.props)?;
-                    // Recheck the principal, policy, root and epoch against the locked overlay.
+                    // Recheck the principal, policy, root, epoch and response schema against the locked overlay.
                     // This also enforces the invariants on equivalent primitive graph writes.
                     if edge.from != principal(ctx.actor)?
                         || vote.human_presence_verified != presence(ctx.actor)
@@ -503,6 +650,12 @@ impl GraphPlugin for ObligationsPlugin {
                             "attestation epoch or timestamp mismatch",
                         ));
                     }
+                    validate_response_value(
+                        &record,
+                        &pol,
+                        vote.outcome == Outcome::Approve,
+                        vote.response.as_ref(),
+                    )?;
                     affected.insert(id);
                 }
                 REQUIRES => {
@@ -537,12 +690,15 @@ impl GraphPlugin for ObligationsPlugin {
         for id in affected {
             let record = node_by_id(ctx.reader, id).await?;
             let p = policy(ctx.ontology, policy_key(&record)?)?;
-            let expected = tally(ctx.reader, id, epoch(&record)?, None)
-                .await?
-                .status(&p);
-            if record.fields.get("status").and_then(Value::as_str) != Some(expected) {
+            let (expected_status, expected_resolved) =
+                tally(ctx.reader, id, epoch(&record)?, None)
+                    .await?
+                    .resolve(&p);
+            if record.fields.get("status").and_then(Value::as_str) != Some(expected_status)
+                || record.fields.get("resolved_response") != expected_resolved.as_ref()
+            {
                 return Err(invariant(
-                    "obligation status differs from current-epoch attestations",
+                    "obligation status or resolved_response differs from current-epoch attestations",
                 ));
             }
         }

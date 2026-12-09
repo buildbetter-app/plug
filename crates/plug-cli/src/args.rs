@@ -268,6 +268,10 @@ pub enum Obligation {
         policy: String,
         #[arg(long)]
         digest: Option<String>,
+        #[arg(long)]
+        prompt: Option<String>,
+        #[arg(long, value_parser = parse_json)]
+        response_schema: Option<Value>,
     },
     Attest {
         ob_id: String,
@@ -277,11 +281,19 @@ pub enum Obligation {
         outcome: String,
         #[arg(long)]
         evidence: Option<String>,
+        #[arg(long, value_parser = parse_json)]
+        response: Option<Value>,
+        #[arg(long)]
+        note: Option<String>,
     },
     NewEpoch {
         ob_id: String,
         #[arg(long)]
         digest: Option<String>,
+        #[arg(long)]
+        prompt: Option<String>,
+        #[arg(long, value_parser = parse_json)]
+        response_schema: Option<Value>,
     },
     List {
         #[arg(long)]

@@ -645,24 +645,69 @@ pub(super) async fn me(
     Ok(Json(body))
 }
 
+fn canonical_json(value: &Value) -> String {
+    fn write_canonical(value: &Value, out: &mut String) {
+        match value {
+            Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {
+                out.push_str(&serde_json::to_string(value).expect("primitive JSON serializes"));
+            }
+            Value::Array(items) => {
+                out.push('[');
+                for (i, item) in items.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    write_canonical(item, out);
+                }
+                out.push(']');
+            }
+            Value::Object(map) => {
+                out.push('{');
+                let sorted: std::collections::BTreeMap<&String, &Value> = map.iter().collect();
+                for (i, (k, v)) in sorted.into_iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    out.push_str(&serde_json::to_string(k).expect("key serializes"));
+                    out.push(':');
+                    write_canonical(v, out);
+                }
+                out.push('}');
+            }
+        }
+    }
+    let mut out = String::new();
+    write_canonical(value, &mut out);
+    out
+}
+
 #[derive(Deserialize)]
 pub(super) struct AttestTarget {
     obligation_id: NodeId,
     expected_epoch: u64,
     outcome: String,
+    #[serde(default)]
+    response: Option<Value>,
 }
 impl AttestTarget {
     pub fn digest(&self, space: &SpaceId) -> Result<Digest, ApiError> {
         if self.expected_epoch == 0 || !matches!(self.outcome.as_str(), "approve" | "veto") {
             return Err(invalid("invalid obligation attestation target"));
         }
-        Ok(Digest::of_bytes(
-            format!(
+        let payload = match &self.response {
+            Some(resp) => format!(
+                "plug.webauthn.obligation.attest/v1\0{space}\0{}\0{}\0{}\0{}",
+                self.obligation_id,
+                self.expected_epoch,
+                self.outcome,
+                canonical_json(resp)
+            ),
+            None => format!(
                 "plug.webauthn.obligation.attest/v1\0{space}\0{}\0{}\0{}",
                 self.obligation_id, self.expected_epoch, self.outcome
-            )
-            .as_bytes(),
-        ))
+            ),
+        };
+        Ok(Digest::of_bytes(payload.as_bytes()))
     }
 }
 #[derive(Deserialize)]

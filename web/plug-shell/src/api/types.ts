@@ -32,21 +32,45 @@ export interface Lease {
   expires_at_ms: number;
   agent_label?: string;
 }
+export interface OptionMeta {
+  value?: unknown;
+  const?: unknown;
+  label?: string;
+  title?: string;
+  description?: string;
+  recommended?: boolean;
+}
 export interface FieldSchema {
   type?: string | string[];
   enum?: unknown[];
+  oneOf?: OptionMeta[];
+  anyOf?: OptionMeta[];
   title?: string;
   description?: string;
   default?: unknown;
   minimum?: number;
   maximum?: number;
   minLength?: number;
+  maxLength?: number;
+  minItems?: number;
+  maxItems?: number;
+  uniqueItems?: boolean;
   items?: FieldSchema;
+  format?: string;
+  placeholder?: string;
+  "x-options"?: OptionMeta[];
+  "x-multiline"?: boolean;
+  "x-allow-other"?: boolean;
+  "x-placeholder"?: string;
 }
 export interface ObjectSchema {
+  type?: string;
+  title?: string;
+  description?: string;
   properties?: Record<string, FieldSchema>;
   required?: string[];
   allOf?: ObjectSchema[];
+  additionalProperties?: boolean;
 }
 export interface Transition {
   action: string;
@@ -103,6 +127,9 @@ export interface Attestation {
   obligation_id: string;
   expected_epoch: number;
   outcome: "approve" | "veto";
+  evidence_uri?: string;
+  response?: Fields;
+  note?: string;
 }
 export type PresenceTarget =
   { target_digest: string } | { obligation_attest: Attestation };

@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import {
   ArrowDown,
   Check,
@@ -6,6 +6,7 @@ import {
   Flag,
   GitCommitHorizontal,
   GitPullRequest,
+  MessageSquare,
   ShieldCheck,
   X,
 } from "lucide-react";
@@ -14,13 +15,553 @@ import type {
   Assertion,
   Attestation,
   Fields,
+  FieldSchema,
   GraphNode,
+  ObjectSchema,
   Ontology,
+  OptionMeta,
   Plan,
 } from "../api/types";
 import { randomId } from "../api/plugClient";
 import { field, humanize, nameOf, related, ticket } from "../model";
 import { useWork } from "../workspace";
+
+interface ChoiceOption {
+  value: unknown;
+  key: string;
+  label: string;
+  description?: string;
+  recommended?: boolean;
+}
+
+function primaryType(schema?: FieldSchema): string | undefined {
+  if (!schema?.type) return undefined;
+  return Array.isArray(schema.type)
+    ? schema.type.find((t) => t !== "null")
+    : schema.type;
+}
+
+function extractOptions(schema: FieldSchema): ChoiceOption[] {
+  const metaList: OptionMeta[] =
+    schema["x-options"] ?? schema.oneOf ?? schema.anyOf ?? [];
+  const metaByKey = new Map<string, OptionMeta>();
+  for (const m of metaList) {
+    const val = m.const !== undefined ? m.const : m.value;
+    if (val !== undefined) metaByKey.set(String(val), m);
+  }
+  if (schema.enum?.length) {
+    return schema.enum.map((val) => {
+      const m = metaByKey.get(String(val));
+      return {
+        value: val,
+        key: String(val),
+        label: m?.label ?? m?.title ?? humanize(String(val)),
+        description: m?.description,
+        recommended: m?.recommended,
+      };
+    });
+  }
+  if (metaList.length) {
+    return metaList
+      .filter((m) => m.const !== undefined || m.value !== undefined)
+      .map((m) => {
+        const val = m.const !== undefined ? m.const : m.value;
+        return {
+          value: val,
+          key: String(val),
+          label: m.label ?? m.title ?? humanize(String(val)),
+          description: m.description,
+          recommended: m.recommended,
+        };
+      });
+  }
+  return [];
+}
+
+function isMultiChoice(schema: FieldSchema): boolean {
+  return (
+    primaryType(schema) === "array" &&
+    !!schema.items &&
+    extractOptions(schema.items).length > 0
+  );
+}
+
+function initialDraft(schema: ObjectSchema): Fields {
+  const draft: Fields = {};
+  for (const [k, s] of Object.entries(schema.properties ?? {})) {
+    if (s.default !== undefined) {
+      draft[k] = structuredClone(s.default);
+    } else if (isMultiChoice(s)) {
+      draft[k] = [];
+    } else if (primaryType(s) === "boolean") {
+      draft[k] = false;
+    }
+  }
+  return draft;
+}
+
+function buildResponsePayload(
+  schema: ObjectSchema,
+  draft: Fields,
+): { payload: Fields; missing: string[] } {
+  const payload: Fields = {};
+  const required = new Set(schema.required ?? []);
+  const missing: string[] = [];
+  for (const [k, s] of Object.entries(schema.properties ?? {})) {
+    const raw = draft[k];
+    const label = s.title ?? humanize(k);
+    const t = primaryType(s);
+    if (isMultiChoice(s)) {
+      const arr = Array.isArray(raw) ? raw : [];
+      if (arr.length > 0) {
+        payload[k] = arr;
+      } else if (required.has(k) || (s.minItems ?? 0) > 0) {
+        missing.push(label);
+      }
+      if (s.minItems && arr.length < s.minItems && !missing.includes(label)) {
+        missing.push(`${label} (select at least ${s.minItems})`);
+      }
+    } else if (t === "boolean") {
+      if (typeof raw === "boolean") payload[k] = raw;
+      else if (required.has(k)) missing.push(label);
+    } else if (t === "integer" || t === "number") {
+      if (raw !== undefined && raw !== "" && raw !== null) {
+        const num = Number(raw);
+        if (Number.isNaN(num)) missing.push(`${label} (must be a number)`);
+        else payload[k] = num;
+      } else if (required.has(k)) {
+        missing.push(label);
+      }
+    } else {
+      const isEmpty =
+        raw === undefined ||
+        raw === null ||
+        (typeof raw === "string" && raw.trim() === "");
+      if (!isEmpty) {
+        payload[k] = raw;
+      } else if (required.has(k)) {
+        missing.push(label);
+      }
+    }
+  }
+  return { payload, missing };
+}
+
+function formatResponseSummary(val: unknown): string {
+  if (!val || typeof val !== "object") return String(val ?? "");
+  return Object.entries(val as Fields)
+    .map(([k, v]) => `${humanize(k)}: ${Array.isArray(v) ? v.join(", ") : String(v)}`)
+    .join(" · ");
+}
+
+function ObligationCard({
+  n,
+  policyDef,
+  busy,
+  onSubmit,
+}: {
+  n: GraphNode;
+  policyDef?: Fields;
+  busy: boolean;
+  onSubmit: (
+    n: GraphNode,
+    outcome: Attestation["outcome"],
+    presence: boolean,
+    response?: Fields,
+    note?: string,
+  ) => void;
+}) {
+  const { graph, inspect } = useWork();
+  const policy = field(n, "policy_key");
+  const target = graph.byId.get(field(n, "target_node_id"));
+  const votes = (graph.incoming.get(n.id) ?? []).filter(
+    (e) => e.kind === "_attests",
+  );
+  const presence = Boolean(
+    policyDef?.require_human_presence ??
+      n.fields.require_human_presence ??
+      ["prod_release_go", "security_signoff"].includes(policy),
+  );
+  const promptText = field(n, "prompt");
+  const schema = useMemo<ObjectSchema | undefined>(() => {
+    const raw =
+      (n.fields.response_schema as ObjectSchema | undefined) ??
+      (policyDef?.response_schema as ObjectSchema | undefined);
+    return raw && typeof raw === "object" && raw.properties ? raw : undefined;
+  }, [n.fields.response_schema, policyDef?.response_schema]);
+
+  const [draft, setDraft] = useState<Fields>(() =>
+    schema ? initialDraft(schema) : {},
+  );
+  const [otherActive, setOtherActive] = useState<Record<string, boolean>>({});
+  const [noteOpen, setNoteOpen] = useState(false);
+  const [note, setNote] = useState("");
+  const [formError, setFormError] = useState<string | null>(null);
+
+  const setField = (key: string, value: unknown) => {
+    setFormError(null);
+    setDraft((prev) => ({ ...prev, [key]: value }));
+  };
+
+  const handleAction = (outcome: Attestation["outcome"]) => {
+    setFormError(null);
+    const trimmedNote = note.trim() || undefined;
+    if (outcome === "approve" && schema) {
+      const { payload, missing } = buildResponsePayload(schema, draft);
+      if (missing.length > 0) {
+        setFormError("Required: " + missing.join(", "));
+        return;
+      }
+      onSubmit(n, outcome, presence, payload, trimmedNote);
+      return;
+    }
+    onSubmit(n, outcome, presence, undefined, trimmedNote);
+  };
+
+  const schemaProps = Object.entries(schema?.properties ?? {});
+  const requiredSet = new Set(schema?.required ?? []);
+
+  return (
+    <article className="reviewCard">
+      <div className="sectionHead">
+        <span className="eyeline">
+          <ShieldCheck size={15} />
+          {policy}
+        </span>
+        <span className="tag">Epoch {field(n, "epoch")}</span>
+      </div>
+      <h2>
+        {target ? (
+          <button className="bare cardTitleBtn" onClick={() => inspect(target)}>
+            {nameOf(target)}
+          </button>
+        ) : (
+          field(n, "target_node_id")
+        )}
+      </h2>
+      <p className="muted">
+        {target
+          ? humanize(target.node_type) +
+            " · " +
+            (related(graph, target, "in_project")
+              .map((p) => nameOf(p))
+              .join(", ") || target.id)
+          : "Target unavailable"}
+      </p>
+      {promptText && <p className="obligationPrompt">{promptText}</p>}
+      {schema && schemaProps.length > 0 && (
+        <div className="responseForm">
+          {schemaProps.map(([key, s]) => {
+            const label = s.title ?? humanize(key);
+            const isReq = requiredSet.has(key);
+            const t = primaryType(s);
+            const options = extractOptions(s);
+
+            if (isMultiChoice(s) && s.items) {
+              const itemOptions = extractOptions(s.items);
+              const selected = Array.isArray(draft[key])
+                ? (draft[key] as unknown[])
+                : [];
+              const toggle = (val: unknown) => {
+                const exists = selected.some((x) => String(x) === String(val));
+                const next = exists
+                  ? selected.filter((x) => String(x) !== String(val))
+                  : [...selected, val];
+                setField(key, next);
+              };
+              return (
+                <fieldset className="responseField" key={key}>
+                  <legend>
+                    {label}
+                    {isReq && <span className="reqMark"> *</span>}
+                  </legend>
+                  {s.description && (
+                    <p className="fieldHint">{s.description}</p>
+                  )}
+                  <div className="choiceChips" role="group" aria-label={label}>
+                    {itemOptions.map((opt) => {
+                      const active = selected.some(
+                        (x) => String(x) === opt.key,
+                      );
+                      return (
+                        <button
+                          key={opt.key}
+                          type="button"
+                          aria-pressed={active}
+                          className={
+                            active ? "choiceChip active" : "choiceChip"
+                          }
+                          disabled={busy}
+                          onClick={() => toggle(opt.value)}
+                        >
+                          <span className="choiceChipTitle">
+                            {opt.label}
+                            {opt.recommended && (
+                              <span className="recBadge">Recommended</span>
+                            )}
+                          </span>
+                          {opt.description && (
+                            <span className="choiceDesc">
+                              {opt.description}
+                            </span>
+                          )}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </fieldset>
+              );
+            }
+
+            if (options.length > 0) {
+              const current = draft[key];
+              const allowOther =
+                Boolean(s["x-allow-other"]) && !s.enum?.length;
+              const isOther = Boolean(otherActive[key]);
+              return (
+                <fieldset className="responseField" key={key}>
+                  <legend>
+                    {label}
+                    {isReq && <span className="reqMark"> *</span>}
+                  </legend>
+                  {s.description && (
+                    <p className="fieldHint">{s.description}</p>
+                  )}
+                  <div
+                    className="choiceCards"
+                    role="radiogroup"
+                    aria-label={label}
+                  >
+                    {options.map((opt) => {
+                      const active =
+                        !isOther &&
+                        current !== undefined &&
+                        String(current) === opt.key;
+                      return (
+                        <button
+                          key={opt.key}
+                          type="button"
+                          role="radio"
+                          aria-checked={active}
+                          className={
+                            active ? "choiceCard active" : "choiceCard"
+                          }
+                          disabled={busy}
+                          onClick={() => {
+                            setOtherActive((prev) => ({
+                              ...prev,
+                              [key]: false,
+                            }));
+                            setField(key, opt.value);
+                          }}
+                        >
+                          <span className="choiceCardHead">
+                            <strong>{opt.label}</strong>
+                            {opt.recommended && (
+                              <span className="recBadge">Recommended</span>
+                            )}
+                          </span>
+                          {opt.description && (
+                            <span className="choiceDesc">
+                              {opt.description}
+                            </span>
+                          )}
+                        </button>
+                      );
+                    })}
+                    {allowOther && (
+                      <button
+                        type="button"
+                        role="radio"
+                        aria-checked={isOther}
+                        className={
+                          isOther ? "choiceCard active" : "choiceCard"
+                        }
+                        disabled={busy}
+                        onClick={() => {
+                          setOtherActive((prev) => ({ ...prev, [key]: true }));
+                          setField(key, "");
+                        }}
+                      >
+                        <span className="choiceCardHead">
+                          <strong>Other…</strong>
+                        </span>
+                      </button>
+                    )}
+                  </div>
+                  {allowOther && isOther && (
+                    <input
+                      type="text"
+                      className="otherInput"
+                      placeholder={
+                        s["x-placeholder"] ?? s.placeholder ?? "Enter custom value…"
+                      }
+                      value={typeof current === "string" ? current : ""}
+                      disabled={busy}
+                      onChange={(e) => setField(key, e.target.value)}
+                    />
+                  )}
+                </fieldset>
+              );
+            }
+
+            if (t === "boolean") {
+              return (
+                <label className="boolField" key={key}>
+                  <input
+                    type="checkbox"
+                    checked={Boolean(draft[key])}
+                    disabled={busy}
+                    onChange={(e) => setField(key, e.target.checked)}
+                  />
+                  <span>
+                    {label}
+                    {s.description && (
+                      <small className="fieldHint"> — {s.description}</small>
+                    )}
+                  </span>
+                </label>
+              );
+            }
+
+            if (t === "integer" || t === "number") {
+              return (
+                <label className="responseField" key={key}>
+                  <span>
+                    {label}
+                    {isReq && <span className="reqMark"> *</span>}
+                  </span>
+                  {s.description && (
+                    <small className="fieldHint">{s.description}</small>
+                  )}
+                  <input
+                    type="number"
+                    min={s.minimum}
+                    max={s.maximum}
+                    step={t === "integer" ? 1 : "any"}
+                    value={draft[key] === undefined ? "" : String(draft[key])}
+                    placeholder={s["x-placeholder"] ?? s.placeholder}
+                    disabled={busy}
+                    onChange={(e) => setField(key, e.target.value)}
+                  />
+                </label>
+              );
+            }
+
+            const multiline =
+              Boolean(s["x-multiline"]) ||
+              s.format === "multiline" ||
+              (s.maxLength ?? 0) > 120 ||
+              ["reason", "notes", "note", "details", "instructions", "comment"].includes(
+                key,
+              );
+            return (
+              <label className="responseField" key={key}>
+                <span>
+                  {label}
+                  {isReq && <span className="reqMark"> *</span>}
+                </span>
+                {s.description && (
+                  <small className="fieldHint">{s.description}</small>
+                )}
+                {multiline ? (
+                  <textarea
+                    rows={3}
+                    value={typeof draft[key] === "string" ? draft[key] : ""}
+                    placeholder={s["x-placeholder"] ?? s.placeholder}
+                    disabled={busy}
+                    onChange={(e) => setField(key, e.target.value)}
+                  />
+                ) : (
+                  <input
+                    type="text"
+                    value={typeof draft[key] === "string" ? draft[key] : ""}
+                    placeholder={s["x-placeholder"] ?? s.placeholder}
+                    disabled={busy}
+                    onChange={(e) => setField(key, e.target.value)}
+                  />
+                )}
+              </label>
+            );
+          })}
+        </div>
+      )}
+      {formError && (
+        <p className="formError" role="alert">
+          {formError}
+        </p>
+      )}
+      {field(n, "sealed_digest") && (
+        <label>
+          Sealed digest
+          <code className="digest">{field(n, "sealed_digest")}</code>
+        </label>
+      )}
+      <div className="votes">
+        {votes.length
+          ? votes.map((e) => (
+              <span key={e.from} className="tag">
+                {graph.byId.has(e.from)
+                  ? nameOf(graph.byId.get(e.from))
+                  : e.from}{" "}
+                · {String(e.props.outcome)} · epoch {String(e.props.epoch)}
+                {e.props.response
+                  ? " · " + formatResponseSummary(e.props.response)
+                  : ""}
+                {e.props.note ? " — " + String(e.props.note) : ""}
+              </span>
+            ))
+          : "No attestations yet"}
+      </div>
+      {noteOpen ? (
+        <label className="responseField">
+          Note (optional)
+          <textarea
+            rows={2}
+            placeholder="Add context or reason…"
+            value={note}
+            disabled={busy}
+            onChange={(e) => setNote(e.target.value)}
+          />
+        </label>
+      ) : (
+        <button
+          type="button"
+          className="bare noteToggle"
+          onClick={() => setNoteOpen(true)}
+        >
+          <MessageSquare size={13} />
+          Add note
+        </button>
+      )}
+      <div className="reviewActions">
+        {presence && (
+          <small>
+            <Fingerprint size={14} />
+            Passkey required
+          </small>
+        )}
+        <button
+          type="button"
+          disabled={busy}
+          onClick={() => handleAction("veto")}
+        >
+          <X size={14} />
+          Veto
+        </button>
+        <button
+          type="button"
+          className="primary"
+          disabled={busy}
+          onClick={() => handleAction("approve")}
+        >
+          <Check size={14} />
+          {busy ? "Saving…" : schema ? "Submit" : "Approve"}
+        </button>
+      </div>
+    </article>
+  );
+}
 
 export function ApprovalInbox() {
   const { graph, client, run, stepUp } = useWork();
@@ -30,109 +571,57 @@ export function ApprovalInbox() {
     (n) => n.node_type === "_obligation" && n.fields.status === "pending",
   );
   const policies = graph.ontology.plugins?.["std.obligations"]?.policies as
-    Record<string, Fields> | undefined;
+    | Record<string, Fields>
+    | undefined;
+
+  const submit = (
+    n: GraphNode,
+    outcome: Attestation["outcome"],
+    presence: boolean,
+    response?: Fields,
+    note?: string,
+  ) => {
+    const params: Attestation = {
+      obligation_id: n.id,
+      expected_epoch: Number(n.fields.epoch),
+      outcome,
+      ...(response !== undefined ? { response } : {}),
+      ...(note ? { note } : {}),
+    };
+    const perform = async (assertion?: Assertion) => {
+      setBusyId(n.id);
+      try {
+        await client.command(
+          "std.obligations",
+          "obligation.attest",
+          params,
+          assertion,
+        );
+      } finally {
+        setBusyId(null);
+      }
+    };
+    const policy = field(n, "policy_key");
+    if (presence)
+      stepUp({
+        title: (outcome === "approve" ? "Approve " : "Veto ") + policy,
+        target: { obligation_attest: params },
+        perform,
+      });
+    else void run(perform);
+  };
+
   return (
     <div className="reviewList">
-      {obligations.slice(0, limit).map((n) => {
-        const policy = field(n, "policy_key"),
-          target = graph.byId.get(field(n, "target_node_id")),
-          votes = (graph.incoming.get(n.id) ?? []).filter(
-            (e) => e.kind === "_attests",
-          );
-        const presence = Boolean(
-          policies?.[policy]?.require_human_presence ??
-          n.fields.require_human_presence ??
-          ["prod_release_go", "security_signoff"].includes(policy),
-        );
-        const vote = (outcome: Attestation["outcome"]) => {
-          const params: Attestation = {
-            obligation_id: n.id,
-            expected_epoch: Number(n.fields.epoch),
-            outcome,
-          };
-          const perform = async (assertion?: Assertion) => {
-            setBusyId(n.id);
-            try {
-              await client.command(
-                "std.obligations",
-                "obligation.attest",
-                params,
-                assertion,
-              );
-            } finally {
-              setBusyId(null);
-            }
-          };
-          if (presence)
-            stepUp({
-              title: (outcome === "approve" ? "Approve " : "Veto ") + policy,
-              target: { obligation_attest: params },
-              perform,
-            });
-          else void run(perform);
-        };
-        const busy = busyId === n.id;
-        return (
-          <article className="reviewCard" key={n.id}>
-            <div className="sectionHead">
-              <span className="eyeline">
-                <ShieldCheck size={15} />
-                {policy}
-              </span>
-              <span className="tag">Epoch {field(n, "epoch")}</span>
-            </div>
-            <h2>{target ? nameOf(target) : field(n, "target_node_id")}</h2>
-            <p className="muted">
-              {target
-                ? humanize(target.node_type) +
-                  " · " +
-                  (related(graph, target, "in_project")
-                    .map((n) => nameOf(n))
-                    .join(", ") || target.id)
-                : "Target unavailable"}
-            </p>
-            <label>
-              Sealed digest
-              <code className="digest">
-                {field(n, "sealed_digest") || "Unsealed"}
-              </code>
-            </label>
-            <div className="votes">
-              {votes.length
-                ? votes.map((e) => (
-                    <span key={e.from} className="tag">
-                      {graph.byId.has(e.from)
-                        ? nameOf(graph.byId.get(e.from))
-                        : e.from}{" "}
-                      · {String(e.props.outcome)} · epoch{" "}
-                      {String(e.props.epoch)}
-                    </span>
-                  ))
-                : "No attestations yet"}
-            </div>
-            <div className="reviewActions">
-              {presence && (
-                <small>
-                  <Fingerprint size={14} />
-                  Passkey required
-                </small>
-              )}
-              <button disabled={busy} onClick={() => vote("veto")}>
-                <X size={14} />
-                Veto
-              </button>
-              <button
-                className="primary"
-                disabled={busy}
-                onClick={() => vote("approve")}
-              >
-                <Check size={14} />
-                {busy ? "Saving…" : "Approve"}
-              </button>
-            </div>
-          </article>
-        );
-      })}
+      {obligations.slice(0, limit).map((n) => (
+        <ObligationCard
+          key={n.id + ":" + String(n.fields.epoch)}
+          n={n}
+          policyDef={policies?.[field(n, "policy_key")]}
+          busy={busyId === n.id}
+          onSubmit={submit}
+        />
+      ))}
       {obligations.length > limit && (
         <button className="bare" onClick={() => setLimit((n) => n + 30)}>
           Show more ({obligations.length - limit} remaining)

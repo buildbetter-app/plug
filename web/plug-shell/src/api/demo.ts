@@ -326,8 +326,13 @@ export class Demo implements DemoTransport {
         this.link("nikhil", "_attests", id, {
           outcome: vote.outcome,
           epoch: vote.expected_epoch,
+          ...(vote.response !== undefined ? { response: vote.response } : {}),
+          ...(vote.note ? { note: vote.note } : {}),
         });
         n.fields.status = vote.outcome === "approve" ? "satisfied" : "vetoed";
+        if (vote.outcome === "approve" && vote.response !== undefined)
+          n.fields.resolved_response = vote.response;
+        else delete n.fields.resolved_response;
         break;
       }
       case "crdt.apply_update": {

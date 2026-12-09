@@ -12,7 +12,7 @@ import {
   Timer,
   X,
 } from "lucide-react";
-import type { GraphNode, Op } from "../api/types";
+import type { Fields, GraphNode, Op } from "../api/types";
 import {
   apply,
   field,
@@ -644,11 +644,31 @@ export default function Detail({ node }: { node: GraphNode }) {
             <ShieldCheck />
             Obligations
           </h3>
-          {obligations.map((n) => (
-            <span className="tag" key={n.id}>
-              {field(n, "policy_key")} · {field(n, "status")}
-            </span>
-          ))}
+          <div className="obligationList">
+            {obligations.map((n) => {
+              const resolved = n.fields.resolved_response as Fields | undefined;
+              return (
+                <div className="obligationRow" key={n.id}>
+                  <span className="tag">
+                    {field(n, "policy_key")} · {field(n, "status")}
+                  </span>
+                  {field(n, "prompt") && (
+                    <span className="muted">{field(n, "prompt")}</span>
+                  )}
+                  {resolved && typeof resolved === "object" && (
+                    <code className="digest">
+                      {Object.entries(resolved)
+                        .map(
+                          ([k, v]) =>
+                            `${humanize(k)}: ${Array.isArray(v) ? v.join(", ") : String(v)}`,
+                        )
+                        .join(" · ")}
+                    </code>
+                  )}
+                </div>
+              );
+            })}
+          </div>
         </section>
       )}
       {traits.includes("std.attachable") && <Artifacts node={node} />}

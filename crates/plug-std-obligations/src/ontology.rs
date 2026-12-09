@@ -19,7 +19,8 @@ pub fn default_ontology_fragment() -> OntologyDocument {
             }],
             fields_schema: json!({"type":"object","properties":{
             "policy_key":text,"epoch":epoch,"status":{"enum":["pending","satisfied","vetoed"]},
-            "sealed_digest":text,"target_node_id":text
+            "sealed_digest":text,"target_node_id":text,
+            "prompt":text,"response_schema":{"type":"object"},"resolved_response":{}
         },"required":["policy_key","epoch","status","target_node_id"]}),
             indexes: vec![],
         },
@@ -36,7 +37,8 @@ pub fn default_ontology_fragment() -> OntologyDocument {
     doc.edge_types.insert(ATTESTS.into(),EdgeTypeDef {
         to_types:vec![RECORD.into()],props_schema:json!({"type":"object","properties":{
             "epoch":epoch,"outcome":{"enum":["approve","veto"]},"counted_identity":text,
-            "human_presence_verified":{"type":"boolean"},"evidence_uri":text,"attested_at_ms":{"type":"integer"}
+            "human_presence_verified":{"type":"boolean"},"evidence_uri":text,
+            "response":{},"note":text,"attested_at_ms":{"type":"integer"}
         },"required":["epoch","outcome","counted_identity","human_presence_verified","attested_at_ms"],"additionalProperties":false}),
         ..Default::default()
     });
@@ -68,7 +70,7 @@ pub(super) fn manifest() -> GraphPluginManifest {
             owner_plugin: Some(PLUGIN_ID.into()),
             config_schema: json!({"type":["object","null"]}),
             fields_schema: json!({"type":"object"}),
-            owned_fields: vec!["status".into(), "epoch".into()],
+            owned_fields: vec!["status".into(), "epoch".into(), "resolved_response".into()],
             allow_direct_write: false,
             indexes: vec![],
         }],
@@ -79,19 +81,19 @@ pub(super) fn manifest() -> GraphPluginManifest {
                 "obligation.open",
                 "Open a pending obligation",
                 &["target_id", "policy_key"],
-                json!({"target_id":text,"policy_key":text,"sealed_digest":text}),
+                json!({"target_id":text,"policy_key":text,"sealed_digest":text,"prompt":text,"response_schema":{"type":"object"}}),
             ),
             command(
                 "obligation.attest",
                 "Record a principal's attestation for an epoch",
                 &["obligation_id", "expected_epoch", "outcome"],
-                json!({"obligation_id":text,"expected_epoch":{"type":"integer","minimum":1},"outcome":{"enum":["approve","veto"]},"evidence_uri":text}),
+                json!({"obligation_id":text,"expected_epoch":{"type":"integer","minimum":1},"outcome":{"enum":["approve","veto"]},"evidence_uri":text,"response":{},"note":text}),
             ),
             command(
                 "obligation.new_epoch",
                 "Start a new epoch with no counted attestations",
                 &["obligation_id"],
-                json!({"obligation_id":text,"sealed_digest":text}),
+                json!({"obligation_id":text,"sealed_digest":text,"prompt":text,"response_schema":{"type":"object"}}),
             ),
         ],
     }
