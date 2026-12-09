@@ -39,7 +39,7 @@ export const nameOf = (node?: GraphNode) =>
       )
     : "Unknown";
 export const ticket = (node: GraphNode) =>
-  field(node, "legacy_id") || node.id.slice(0, 8);
+  node.id.length <= 20 ? node.id : node.id.slice(0, 8);
 export interface Graph {
   nodes: GraphNode[];
   byId: Map<string, GraphNode>;

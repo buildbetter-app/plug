@@ -495,6 +495,9 @@ export default function Detail({ node }: { node: GraphNode }) {
       <div className="sectionHead">
         <span className="ticket">
           {ticket(node)} · {humanize(node.node_type)}
+          {field(node, "legacy_id") && (
+            <> · legacy {field(node, "legacy_id")}</>
+          )}
         </span>
         <button className="bare" onClick={() => setEditing(!editing)}>
           <Pencil size={13} />

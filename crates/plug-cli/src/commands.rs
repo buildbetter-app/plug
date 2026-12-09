@@ -55,8 +55,8 @@ async fn transition(client: &PlugClient, t: Transition, dry: bool) -> Result<Val
 async fn project(client: &PlugClient, cmd: Project, dry: bool) -> Result<Value> {
     match cmd {
         Project::Create {
-            key,
             name,
+            legacy_id,
             parent,
             human_manager,
             agent_manager,
@@ -64,7 +64,7 @@ async fn project(client: &PlugClient, cmd: Project, dry: bool) -> Result<Value> 
             create(
                 client,
                 "project",
-                json!({"key":key,"name":name,"archived":false}),
+                json!({"name":name,"legacy_id":legacy_id,"archived":false}),
                 &[
                     ("parent_project", parent),
                     ("human_manager", human_manager),
@@ -75,7 +75,9 @@ async fn project(client: &PlugClient, cmd: Project, dry: bool) -> Result<Value> 
             .await
         }
         Project::List => Ok(json!(nodes(client, "project").await?)),
-        Project::Get { id_or_key } => graph::get(client, "project", "key", &id_or_key).await,
+        Project::Get { id_or_legacy } => {
+            graph::get(client, "project", "legacy_id", &id_or_legacy).await
+        }
     }
 }
 async fn milestone(client: &PlugClient, cmd: Milestone, dry: bool) -> Result<Value> {
@@ -83,13 +85,13 @@ async fn milestone(client: &PlugClient, cmd: Milestone, dry: bool) -> Result<Val
         Milestone::Create {
             project,
             name,
-            key,
+            legacy_id,
             due,
         } => {
             create(
                 client,
                 "milestone",
-                json!({"key":key,"name":name,"due_at_ms":due,"state":"planned"}),
+                json!({"name":name,"legacy_id":legacy_id,"due_at_ms":due,"state":"planned"}),
                 &[("in_project", Some(project_id(client, &project).await?))],
                 dry,
             )

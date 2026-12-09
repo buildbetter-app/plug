@@ -8,8 +8,8 @@ pub mod tx;
 pub use error::{ApiError, ErrorCode};
 pub use graph::{Edge, Endpoint, EndpointInput, Node, SpaceMeta};
 pub use ids::{
-    ActionKey, ActorId, Digest, EdgeKindKey, Epoch, IdempotencyKey, Incarnation, NodeId, NodeRef,
-    PluginId, Revision, SpaceId, TraitKey, TypeKey,
+    ActionKey, ActorId, Digest, EdgeKindKey, Epoch, IdempotencyKey, Incarnation, MAX_NODE_ID_LEN,
+    NodeId, NodeRef, PluginId, Revision, SpaceId, TraitKey, TypeKey,
 };
 pub use ontology::{
     EdgeTypeDef, IndexDef, NodeTypeDef, OnDeletePolicy, OntologyDocument, TraitDef, TraitUse,

@@ -15,6 +15,7 @@ pub use plug_std_artifacts as artifacts;
 pub use plug_std_auth as auth;
 pub use plug_std_cel as cel;
 pub use plug_std_crdt as crdt;
+pub use plug_std_ids as ids;
 pub use plug_std_obligations as obligations;
 pub use plug_std_principals as principals;
 pub use plug_std_scopes as scopes;
@@ -35,6 +36,7 @@ pub struct StdBundle {
     pub evaluator: Arc<dyn ExprEvaluator>,
     pub cel_graph: Arc<cel::CelGraphPlugin>,
     pub cel_authz: Arc<cel::CelAuthorizationPlugin>,
+    pub ids: Arc<ids::IdsPlugin>,
     pub scopes: Arc<scopes::ScopesPlugin>,
     pub scopes_authz: Arc<scopes::ScopesOverlayAuthorizationPlugin>,
     pub principals: Arc<principals::PrincipalsPlugin>,
@@ -69,6 +71,7 @@ impl StdBundle {
     ) -> Result<Self, ApiError> {
         let evaluator: Arc<dyn ExprEvaluator> = Arc::new(cel::CelEvaluator);
         let cel_graph = Arc::new(cel::CelGraphPlugin);
+        let ids = Arc::new(ids::IdsPlugin::new(Some(evaluator.clone())));
         let cel_authz = Arc::new(
             cel::CelAuthorizationPlugin::with_fallback(fallback_policies)?
                 .with_clock(clock.clone()),
@@ -92,6 +95,7 @@ impl StdBundle {
         let crdt = Arc::new(crdt::CrdtPlugin::new(store.clone()));
 
         let base_plugins: Vec<Arc<dyn GraphPlugin>> = vec![
+            ids.clone(),
             cel_graph.clone(),
             scopes.clone(),
             principals.clone(),
@@ -111,6 +115,7 @@ impl StdBundle {
             evaluator,
             cel_graph,
             cel_authz,
+            ids,
             scopes,
             scopes_authz,
             principals,
@@ -132,6 +137,7 @@ impl StdBundle {
     /// All standard `GraphPlugin` instances in deterministic registration order.
     pub fn graph_plugins(&self) -> Vec<Arc<dyn GraphPlugin>> {
         vec![
+            self.ids.clone(),
             self.cel_graph.clone(),
             self.scopes.clone(),
             self.principals.clone(),

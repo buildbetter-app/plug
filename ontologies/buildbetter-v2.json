@@ -127,7 +127,7 @@
       "fields_schema": {
         "type": "object",
         "properties": {
-          "key": {
+          "legacy_id": {
             "type": "string"
           },
           "name": {
@@ -142,7 +142,6 @@
           }
         },
         "required": [
-          "key",
           "name",
           "archived"
         ],
@@ -172,12 +171,12 @@
       ],
       "indexes": [
         {
-          "name": "project_by_key",
+          "name": "project_by_legacy_id",
           "keys": [
-            "fields.key"
+            "fields.legacy_id"
           ],
           "unique": true,
-          "sparse": false
+          "sparse": true
         }
       ]
     },
@@ -186,7 +185,7 @@
       "fields_schema": {
         "type": "object",
         "properties": {
-          "key": {
+          "legacy_id": {
             "type": "string"
           },
           "name": {
@@ -265,9 +264,9 @@
       ],
       "indexes": [
         {
-          "name": "milestone_by_key",
+          "name": "milestone_by_legacy_id",
           "keys": [
-            "fields.key"
+            "fields.legacy_id"
           ],
           "unique": true,
           "sparse": true
@@ -974,6 +973,36 @@
     }
   },
   "plugins": {
+    "std.ids": {
+      "space_prefix": "bb",
+      "separator": "-",
+      "types": {
+        "task": {
+          "prefix": "task",
+          "scheme": "auto_increment"
+        },
+        "project": {
+          "prefix": "proj",
+          "scheme": "auto_increment"
+        },
+        "milestone": {
+          "prefix": "mile",
+          "scheme": "auto_increment"
+        },
+        "release": {
+          "prefix": "rel",
+          "scheme": "auto_increment"
+        },
+        "human": {
+          "prefix": "human",
+          "scheme": "auto_increment"
+        },
+        "agent": {
+          "prefix": "agent",
+          "scheme": "auto_increment"
+        }
+      }
+    },
     "std.threads": {},
     "std.artifacts": {},
     "std.obligations": {

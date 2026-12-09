@@ -2218,6 +2218,7 @@ dependencies = [
  "plug-std-auth",
  "plug-std-cel",
  "plug-std-crdt",
+ "plug-std-ids",
  "plug-std-obligations",
  "plug-std-principals",
  "plug-std-scopes",
@@ -2290,6 +2291,24 @@ dependencies = [
  "serde_json",
  "tokio",
  "yrs",
+]
+
+[[package]]
+name = "plug-std-ids"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "hex",
+ "plug-kernel",
+ "plug-model",
+ "plug-plugin-api",
+ "plug-std-cel",
+ "plug-store-sqlite",
+ "ring",
+ "serde",
+ "serde_json",
+ "tokio",
+ "ulid",
 ]
 
 [[package]]

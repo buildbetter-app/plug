@@ -122,7 +122,7 @@ it("shows release ancestry, deploy state, shipped tasks, milestones and release 
   expect(screen.getByText("production")).toBeTruthy();
   expect(screen.getByText("prod_release_go · pending")).toBeTruthy();
   expect(
-    screen.getByText(/PLG-151 · Land the space wire contract/),
+    screen.getByText(/issue-151 · Land the space wire contract/),
   ).toBeTruthy();
   expect(screen.getByText("Promoted from")).toBeTruthy();
   expect(screen.getByText("Layer 3")).toBeTruthy();

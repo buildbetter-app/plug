@@ -77,6 +77,80 @@ pub struct OntologyCompileView<'a> {
     pub ontology: &'a OntologyDocument,
 }
 
+/// Context passed to `GraphPlugin::allocate_node_id` inside the Commit Sequencer
+/// before a new node is staged into the transaction overlay.
+pub struct NodeIdAllocationCtx<'a> {
+    pub space_id: &'a SpaceId,
+    pub actor: &'a ActorContext,
+    pub now_ms: i64,
+    pub ontology: &'a OntologyDocument,
+    pub reader: &'a dyn StorageReader,
+    pub plugin_id: PluginId,
+    pub node_type: &'a TypeKey,
+    pub fields: &'a serde_json::Map<String, serde_json::Value>,
+    pub plugin_state_ops: &'a mut Vec<PluginStateOp>,
+}
+
+impl<'a> NodeIdAllocationCtx<'a> {
+    /// Reads plugin-private state, seeing any writes staged earlier in the same
+    /// transaction before falling back to committed storage.
+    pub async fn get_plugin_state(&self, key: &[u8]) -> Result<Option<Vec<u8>>, ApiError> {
+        for op in self.plugin_state_ops.iter().rev() {
+            match op {
+                PluginStateOp::Set {
+                    plugin_id,
+                    key: op_key,
+                    value,
+                    expires_at_ms,
+                } if plugin_id == &self.plugin_id && op_key.as_slice() == key => {
+                    if expires_at_ms.is_some_and(|exp| exp <= self.now_ms) {
+                        return Ok(None);
+                    }
+                    return Ok(Some(value.clone()));
+                }
+                PluginStateOp::Delete {
+                    plugin_id,
+                    key: op_key,
+                } if plugin_id == &self.plugin_id && op_key.as_slice() == key => {
+                    return Ok(None);
+                }
+                _ => {}
+            }
+        }
+        self.reader
+            .get_plugin_state(&self.plugin_id, key, self.now_ms)
+            .await
+            .map_err(Into::into)
+    }
+
+    pub fn set_plugin_state(
+        &mut self,
+        key: Vec<u8>,
+        value: Vec<u8>,
+        expires_at_ms: Option<i64>,
+    ) {
+        self.plugin_state_ops.push(PluginStateOp::Set {
+            plugin_id: self.plugin_id.clone(),
+            key,
+            value,
+            expires_at_ms,
+        });
+    }
+
+    pub fn delete_plugin_state(&mut self, key: Vec<u8>) {
+        self.plugin_state_ops.push(PluginStateOp::Delete {
+            plugin_id: self.plugin_id.clone(),
+            key,
+        });
+    }
+
+    /// Checks whether a candidate `NodeId` already exists in committed storage
+    /// or was created earlier in the current transaction overlay.
+    pub async fn node_exists(&self, id: NodeId) -> Result<bool, ApiError> {
+        Ok(self.reader.get_node(id).await?.is_some())
+    }
+}
+
 /// Phase 1 (`before_commit_mutate`) context: plugins may write ONLY their own `owned_fields`
 /// and stage plugin-private `plugin_state_ops` / `pin_blobs`.
 pub struct MutationPhaseCtx<'a> {
@@ -187,6 +261,16 @@ pub trait GraphPlugin: Send + Sync {
 
     fn validate_ontology(&self, _ctx: &OntologyCompileView<'_>) -> Result<(), ApiError> {
         Ok(())
+    }
+
+    /// Optional hook called inside the Commit Sequencer during `Op::CreateNode`
+    /// to allocate a `NodeId` for the new node. Return `Ok(None)` to abstain and
+    /// let the next plugin (or the kernel's ULID fallback) allocate the ID.
+    async fn allocate_node_id(
+        &self,
+        _ctx: &mut NodeIdAllocationCtx<'_>,
+    ) -> Result<Option<NodeId>, ApiError> {
+        Ok(None)
     }
 
     /// Phase 1: mutate only disjoint `owned_fields` and stage plugin-private `plugin_state` ops.

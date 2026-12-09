@@ -175,7 +175,7 @@ export default function IssueViews({ spec }: { spec: Spec }) {
       (!milestone || value(n, "in_milestone") === milestone) &&
       Object.entries(filters).every(([k, v]) => !v || value(n, k) === v) &&
       (!query ||
-        (ticket(n) + " " + nameOf(n))
+        (n.id + " " + field(n, "legacy_id") + " " + nameOf(n))
           .toLowerCase()
           .includes(query.toLowerCase())),
   );

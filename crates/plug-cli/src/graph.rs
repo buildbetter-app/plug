@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 
-use plug_cli::{PlugClient, client::NodeQuery};
-use plug_model::{NodeId, TupleValue, encode_tuple};
+use plug_cli::{ClientError, PlugClient, client::NodeQuery};
+use plug_model::{ErrorCode, NodeId, TupleValue, encode_tuple};
 use serde_json::{Value, json};
 
 use crate::Result;
@@ -48,13 +48,24 @@ pub async fn nodes(client: &PlugClient, ty: &str) -> Result<Vec<Value>> {
     }
 }
 
+fn looks_like_ulid(s: &str) -> bool {
+    s.len() == 26
+        && s.bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'A'..=b'Z') && !matches!(b, b'I' | b'L' | b'O' | b'U'))
+}
+
 pub async fn get(client: &PlugClient, ty: &str, field: &str, value: &str) -> Result<Value> {
     if let Ok(id) = value.parse::<NodeId>() {
-        let node = client.node_get(&id.to_string()).await?;
-        if node["node_type"] != ty {
-            return Err(format!("{id} is not a {ty}").into());
+        match client.node_get(&id.to_string()).await {
+            Ok(node) => {
+                if node["node_type"] != ty {
+                    return Err(format!("{id} is not a {ty}").into());
+                }
+                return Ok(node);
+            }
+            Err(ClientError::Api(api)) if api.code == ErrorCode::NotFound => {}
+            Err(err) => return Err(err.into()),
         }
-        return Ok(node);
     }
     let prefix = encode_tuple(&[TupleValue::Str(value)])?;
     let index = format!("{ty}_by_{field}");
@@ -71,14 +82,14 @@ pub async fn get(client: &PlugClient, ty: &str, field: &str, value: &str) -> Res
         .iter()
         .find(|n| n["fields"][field] == value)
         .cloned()
-        .ok_or_else(|| format!("no {ty} with {field} '{value}'").into())
+        .ok_or_else(|| format!("no {ty} with id or {field} '{value}'").into())
 }
 
 pub async fn project_id(client: &PlugClient, value: &str) -> Result<String> {
-    if let Ok(id) = value.parse::<NodeId>() {
-        return Ok(id.to_string());
+    if looks_like_ulid(value) {
+        return Ok(value.to_string());
     }
-    Ok(string(&get(client, "project", "key", value).await?, "id")?.into())
+    Ok(string(&get(client, "project", "legacy_id", value).await?, "id")?.into())
 }
 
 pub fn edge_op(op: &str, from: &str, kind: &str, to: &str) -> Value {

@@ -124,7 +124,7 @@ async fn exercise_helpers() {
     }
     for expr in [
         "edge_count(a,'side','relation')",
-        "node_get('invalid')",
+        "node_get('bad/id')",
         "node_get()",
         "open_incoming_edges(c,'relation',[1])",
         "root_along(b,'relation',0)",

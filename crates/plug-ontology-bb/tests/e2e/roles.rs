@@ -11,10 +11,10 @@ async fn edge_filtered_claim_next_and_worker_workflow() {
     let coord = &f.actors["coordinator"];
     let worker = &f.actors["worker"];
     let p = f
-        .create(coord, "project", json!({"key":"p","name":"P"}))
+        .create(coord, "project", json!({"name":"P"}))
         .await;
     let other = f
-        .create(coord, "project", json!({"key":"q","name":"Q"}))
+        .create(coord, "project", json!({"name":"Q"}))
         .await;
     let outside = f.create(coord, "task", task_fields("Outside")).await;
     let t = f.create(coord, "task", task_fields("Inside")).await;
@@ -276,7 +276,7 @@ async fn domain_writes_comments_artifacts_and_read_only_observers() {
     let reviewer = &f.actors["reviewer"];
     let observer = &f.actors["observer"];
     let p = f
-        .create(member, "project", json!({"key":"p","name":"Project"}))
+        .create(member, "project", json!({"name":"Project"}))
         .await;
     let t = f.create(member, "task", task_fields("Main task")).await;
     let rel = f
@@ -303,7 +303,7 @@ async fn domain_writes_comments_artifacts_and_read_only_observers() {
     .await
     .unwrap();
     let tmp = f
-        .create(member, "project", json!({"key":"temp","name":"Temp"}))
+        .create(member, "project", json!({"name":"Temp"}))
         .await;
     denied(
         f.tx(
@@ -456,7 +456,7 @@ async fn manager_grant_requires_an_authorized_assignment_and_is_revocable() {
     let worker = &f.actors["worker"];
     let coord = &f.actors["coordinator"];
     let p = f
-        .create(coord, "project", json!({"key":"core","name":"Core"}))
+        .create(coord, "project", json!({"name":"Core"}))
         .await;
     let w = f.id("worker");
     let edit = patch(p, json!({"name":"Managed"}));

@@ -12,6 +12,7 @@ plug-std-artifacts = { path = "../plug-std-artifacts" }
 plug-std-auth = { path = "../plug-std-auth" }
 plug-std-cel = { path = "../plug-std-cel" }
 plug-std-crdt = { path = "../plug-std-crdt" }
+plug-std-ids = { path = "../plug-std-ids" }
 plug-std-obligations = { path = "../plug-std-obligations" }
 plug-std-principals = { path = "../plug-std-principals" }
 plug-std-scopes = { path = "../plug-std-scopes" }

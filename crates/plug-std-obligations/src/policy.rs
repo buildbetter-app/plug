@@ -195,7 +195,7 @@ mod tests {
         assert_eq!(principal(&actor).unwrap(), id);
         actor
             .claims
-            .insert("principal_node_id".into(), json!("invalid"));
+            .insert("principal_node_id".into(), json!("bad/id"));
         assert_eq!(principal(&actor).unwrap_err().code, ErrorCode::Forbidden);
     }
 }

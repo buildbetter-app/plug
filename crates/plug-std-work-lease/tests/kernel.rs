@@ -200,11 +200,13 @@ async fn fifty_concurrent_claim_next_commands_each_acquire_a_distinct_node() {
         .await
         .unwrap();
     assert_eq!(state.len(), COUNT);
-    assert!(
-        state
-            .iter()
-            .all(|(k, _)| k.starts_with(b"lease/") && k.len() == 22)
-    );
+    assert!(state.iter().all(|(k, _)| {
+        k.starts_with(b"lease/")
+            && std::str::from_utf8(&k[6..])
+                .ok()
+                .and_then(|id| NodeId::parse(id).ok())
+                .is_some()
+    }));
 }
 
 #[tokio::test]

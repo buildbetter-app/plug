@@ -35,12 +35,15 @@ async fn default_surfaces_attach_to_local_projects_milestones_and_releases() {
     let f = Fixture::new().await;
     let admin = &f.actors["admin"];
     let project = f
-        .create(admin, "project", json!({"name":"Core","key":"core"}))
+        .create(admin, "project", json!({"name":"Core"}))
         .await;
     let milestone = f.create(admin, "milestone", json!({"name":"M1"})).await;
     let release = f
         .create(admin, "release", release_fields("staging", "v1"))
         .await;
+    assert_eq!(project.as_str(), "bb-proj-1");
+    assert_eq!(milestone.as_str(), "bb-mile-1");
+    assert_eq!(release.as_str(), "bb-rel-1");
     assert_eq!(f.node(project).await.fields["archived"], false);
     let specs = default_surfaces();
     assert_eq!(specs.len(), 5);
@@ -77,13 +80,13 @@ async fn graph_constraints_and_milestone_moves_validate_the_final_overlay() {
     let f = Fixture::new().await;
     let coord = &f.actors["coordinator"];
     let p = f
-        .create(coord, "project", json!({"key":"parent","name":"Parent"}))
+        .create(coord, "project", json!({"name":"Parent"}))
         .await;
     let child = f
         .create(
             coord,
             "project",
-            json!({"key":"sub","name":"Sub","archived":true}),
+            json!({"name":"Sub","archived":true}),
         )
         .await;
     let m = f.create(coord, "milestone", json!({"name":"Beta"})).await;
@@ -193,8 +196,8 @@ async fn graph_schema_and_unique_indexes_are_enforced_in_sqlite() {
             "agent",
             json!({"name":"Bot","paseo_agent_id":"unique","role":"worker","active":true}),
         ),
-        ("project", json!({"key":"p","name":"P"})),
-        ("milestone", json!({"key":"m","name":"M"})),
+        ("project", json!({"legacy_id":"proj-p","name":"P"})),
+        ("milestone", json!({"legacy_id":"mile-m","name":"M"})),
         (
             "task",
             json!({"title":"Issue","kind":"issue","priority":4,"labels":[],"legacy_id":"123"}),
@@ -243,7 +246,7 @@ async fn task_dependencies_release_membership_and_assignment_properties() {
     let coord = &f.actors["coordinator"];
     let admin = &f.actors["admin"];
     let p = f
-        .create(coord, "project", json!({"name":"Core","key":"core"}))
+        .create(coord, "project", json!({"name":"Core"}))
         .await;
     let m = f.create(coord, "milestone", json!({"name":"M1"})).await;
     let t = f.create(coord, "task", task_fields("Build")).await;

@@ -44,7 +44,7 @@ struct StoredLease {
 }
 
 fn key(id: NodeId) -> Vec<u8> {
-    [PREFIX, &id.as_bytes()].concat()
+    [PREFIX, id.as_bytes()].concat()
 }
 
 fn decode(bytes: &[u8]) -> Result<StoredLease, ApiError> {
@@ -675,7 +675,7 @@ mod tests {
             json!([]),
             json!({"ttl_ms":"10"}),
             json!({"force":true}),
-            json!({"scope_id":"bad-id"}),
+            json!({"scope_id":"bad/id"}),
         ] {
             assert!(parse("lease.claim_next", &params).is_err(), "{params}");
         }

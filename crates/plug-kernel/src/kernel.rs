@@ -12,9 +12,9 @@ use plug_model::{
 use plug_plugin_api::{
     ActionAvailability, ActorContext, AuthenticationPlugin, AuthenticationRequest,
     AuthorizationAction, AuthorizationPlugin, AuthorizationResource, Clock, CommitBatch,
-    GraphPlugin, HookPlugin, IdempotencyRecord, IndexEntry, MutationPhaseCtx, NodeMutationDiff,
-    PluginCommand, PluginIntent, PluginStateOp, QueryPredicate, StorageDriver, StorageReader,
-    SystemClock, ValidationPhaseCtx,
+    GraphPlugin, HookPlugin, IdempotencyRecord, IndexEntry, MutationPhaseCtx, NodeIdAllocationCtx,
+    NodeMutationDiff, PluginCommand, PluginIntent, PluginStateOp, QueryPredicate, StorageDriver,
+    StorageReader, SystemClock, ValidationPhaseCtx,
 };
 use tokio::sync::Mutex as AsyncMutex;
 
@@ -1426,7 +1426,32 @@ impl Kernel {
 
                     check_owned_fields_direct_write(ctype, fields)?;
 
-                    let id = NodeId::new();
+                    let mut allocated_id = None;
+                    for plugin in &self.graph_plugins {
+                        let pid = plugin.manifest().plugin_id;
+                        let mut alloc_ctx = NodeIdAllocationCtx {
+                            space_id,
+                            actor,
+                            now_ms: commit_ts_ms,
+                            ontology: &compiled.doc,
+                            reader: &overlay,
+                            plugin_id: pid,
+                            node_type,
+                            fields,
+                            plugin_state_ops: &mut plugin_state_ops,
+                        };
+                        if let Some(candidate) = plugin.allocate_node_id(&mut alloc_ctx).await? {
+                            if overlay.get_node(candidate).await?.is_some() {
+                                return Err(ApiError::new(
+                                    ErrorCode::AlreadyExists,
+                                    format!("allocated node_id '{candidate}' already exists"),
+                                ));
+                            }
+                            allocated_id = Some(candidate);
+                            break;
+                        }
+                    }
+                    let id = allocated_id.unwrap_or_else(NodeId::new);
                     if let Some(tk) = temp_key {
                         if !tk.starts_with('$') {
                             return Err(ApiError::new(

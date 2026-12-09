@@ -17,9 +17,9 @@ pub use authorization::{
 pub use clock::{Clock, SimClock, SystemClock};
 pub use expr::{ExprEvalCtx, ExprEvaluator};
 pub use graph_plugin::{
-    ActionAvailability, GraphPlugin, GraphPluginManifest, MutationPhaseCtx, NodeMutationDiff,
-    OntologyCompileView, PluginCommand, PluginCommandPlan, PluginCommandSpec, PluginIntent,
-    ValidationPhaseCtx,
+    ActionAvailability, GraphPlugin, GraphPluginManifest, MutationPhaseCtx, NodeIdAllocationCtx,
+    NodeMutationDiff, OntologyCompileView, PluginCommand, PluginCommandPlan, PluginCommandSpec,
+    PluginIntent, ValidationPhaseCtx,
 };
 pub use hook::HookPlugin;
 pub use storage::{

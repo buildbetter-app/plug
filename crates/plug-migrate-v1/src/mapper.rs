@@ -24,8 +24,7 @@ impl Key {
     pub(crate) fn field(&self) -> &'static str {
         match self.ty.as_str() {
             "human" => "handle",
-            "task" => "legacy_id",
-            _ => "key",
+            _ => "legacy_id",
         }
     }
 }
@@ -242,8 +241,7 @@ pub fn plan(snapshot: &Snapshot, hierarchy: &Hierarchy, obligations: bool) -> Re
     for proj in &snapshot.data.projects {
         let key = Key::new("project", project_key(project_scope(proj)?)?);
         ensure!(projects.insert(key.clone()), "duplicate project {}", key.id);
-        let mut fields =
-            json!({"key":key.id,"name":proj["name"].as_str().unwrap_or(&key.id),"archived":false});
+        let mut fields = json!({"legacy_id":key.id,"name":proj["name"].as_str().unwrap_or(&key.id),"archived":false});
         if let Some(d) = proj["description"].as_str() {
             fields["description"] = json!(d);
         }
@@ -365,7 +363,7 @@ pub fn plan(snapshot: &Snapshot, hierarchy: &Hierarchy, obligations: bool) -> Re
         count(&mut p.source_statuses, &item.status);
         count(&mut p.items_by_project, &project.id);
         let mut f = if milestone {
-            json!({"key":item.id,"name":item.title})
+            json!({"legacy_id":item.id,"name":item.title})
         } else {
             let mut labels = item.labels.clone();
             let kind = match item.kind.as_str() {

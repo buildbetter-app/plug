@@ -7,6 +7,7 @@ members = [
     "crates/plug-store-sqlite",
     "crates/plug-store-postgres",
     "crates/plug-std-cel",
+    "crates/plug-std-ids",
     "crates/plug-std-scopes",
     "crates/plug-std-principals",
     "crates/plug-std-auth",

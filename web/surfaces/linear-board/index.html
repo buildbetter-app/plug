@@ -307,7 +307,7 @@
           let cursor;
           do {
             const page = await rpc("node.query", {
-              limit: 250,
+              limit: 1000,
               ...(cursor == null ? {} : { cursor }),
             });
             all.push(...page.nodes);
@@ -318,24 +318,41 @@
             if (current !== generation) return;
           } while (cursor != null);
           const issues = all.filter((n) => n.node_type === "task"),
-            relationships = new Map();
-          let index = 0;
-          async function readLinks() {
-            while (index < issues.length && generation === current) {
-              const node = issues[index++];
-              const result = await rpc("edge.list", {
-                node_id: node.id,
-                direction: "out",
-              });
-              relationships.set(
-                node.id,
-                result.edges.filter((e) => e.to.kind === "local"),
+            relationships = new Map(issues.map((n) => [n.id, []]));
+          if (issues.length > 0) {
+            try {
+              for (let i = 0; i < issues.length; i += 500) {
+                if (generation !== current) return;
+                const result = await rpc("edge.list_batch", {
+                  node_ids: issues.slice(i, i + 500).map((n) => n.id),
+                  direction: "out",
+                });
+                for (const edge of result.edges) {
+                  if (edge.to.kind !== "local") continue;
+                  const bucket = relationships.get(edge.from);
+                  if (bucket) bucket.push(edge);
+                }
+              }
+            } catch {
+              let index = 0;
+              async function readLinks() {
+                while (index < issues.length && generation === current) {
+                  const node = issues[index++];
+                  const result = await rpc("edge.list", {
+                    node_id: node.id,
+                    direction: "out",
+                  });
+                  relationships.set(
+                    node.id,
+                    result.edges.filter((e) => e.to.kind === "local"),
+                  );
+                }
+              }
+              await Promise.all(
+                Array.from({ length: Math.min(6, issues.length) }, readLinks),
               );
             }
           }
-          await Promise.all(
-            Array.from({ length: Math.min(6, issues.length) }, readLinks),
-          );
           if (current !== generation) return;
           nodes = new Map(all.map((n) => [n.id, n]));
           edges = relationships;
@@ -358,7 +375,11 @@
           item = element("article");
         const meta = element("div", "meta");
         meta.append(
-          element("span", "key", fields.legacy_id || node.id.slice(0, 8)),
+          element(
+            "span",
+            "key",
+            node.id.length <= 20 ? node.id : node.id.slice(0, 8),
+          ),
           element(
             "span",
             "pill",
@@ -412,7 +433,7 @@
       }
       function render() {
         const visible = tasks.filter((n) =>
-          ((n.fields.legacy_id || n.id) + " " + n.fields.title)
+          (n.id + " " + (n.fields.legacy_id || "") + " " + n.fields.title)
             .toLowerCase()
             .includes(search.value.toLowerCase()),
         );

@@ -249,7 +249,7 @@ async fn parity_detects_count_preserving_corruption_missing_unique_index_and_bad
         .unwrap();
     sqlx::raw_sql(r#"
       DELETE FROM edges WHERE kind='in_project' AND from_id=(SELECT id FROM nodes WHERE json_extract(fields_json,'$.legacy_id')='b');
-      UPDATE edges SET to_id=(SELECT id FROM nodes WHERE json_extract(fields_json,'$.key')='m2') WHERE kind='in_milestone';
+      UPDATE edges SET to_id=(SELECT id FROM nodes WHERE json_extract(fields_json,'$.legacy_id')='m2') WHERE kind='in_milestone';
       UPDATE edges SET to_id=(SELECT id FROM nodes WHERE json_extract(fields_json,'$.legacy_id')='h') WHERE kind='blocks' AND from_id=(SELECT id FROM nodes WHERE json_extract(fields_json,'$.legacy_id')='a');
       UPDATE nodes SET fields_json=json_set(fields_json,'$.body','edited') WHERE node_type='comment';
       DELETE FROM node_indexes WHERE index_name='task_by_legacy_id';

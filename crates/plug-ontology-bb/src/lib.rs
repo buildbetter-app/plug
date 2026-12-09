@@ -82,7 +82,7 @@ pub fn default_surfaces() -> Vec<DeclarativeSpec> {
         spec(
             Table,
             "task",
-            &["legacy_id", "title", "kind", "priority", "labels", "state"],
+            &["title", "kind", "priority", "labels", "state"],
             &["start", "block", "defer"],
         ),
         spec(
@@ -97,6 +97,6 @@ pub fn default_surfaces() -> Vec<DeclarativeSpec> {
             &["policy_key", "status", "epoch", "target_node_id"],
             &["obligation.attest"],
         ),
-        spec(RailPlanReview, "project", &["key", "name"], &[]),
+        spec(RailPlanReview, "project", &["name"], &[]),
     ]
 }

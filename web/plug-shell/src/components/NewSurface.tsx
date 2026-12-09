@@ -8,7 +8,11 @@ export default function NewSurface({ done }: { done: (id?: string) => void }) {
     [view, setView] = useState<ViewKind>("board"),
     [type, setType] = useState("task"),
     [file, setFile] = useState<File | null>(null),
-    [methods, setMethods] = useState(["node.query", "edge.list"]),
+    [methods, setMethods] = useState([
+      "node.query",
+      "edge.list",
+      "edge.list_batch",
+    ]),
     [busy, setBusy] = useState(false),
     [scope, setScope] = useState("");
   return (
@@ -103,7 +107,8 @@ export default function NewSurface({ done }: { done: (id?: string) => void }) {
           </label>
           <fieldset>
             <legend>Allow bridge methods</legend>
-            {["node.query", "edge.list", "plugin.command"].map((m) => (
+            {["node.query", "edge.list", "edge.list_batch", "plugin.command"].map(
+              (m) => (
               <label className="check" key={m}>
                 <input
                   type="checkbox"

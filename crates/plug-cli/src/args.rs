@@ -132,9 +132,9 @@ pub enum Space {
 pub enum Project {
     Create {
         #[arg(long)]
-        key: String,
-        #[arg(long)]
         name: String,
+        #[arg(long)]
+        legacy_id: Option<String>,
         #[arg(long)]
         parent: Option<String>,
         #[arg(long)]
@@ -144,7 +144,7 @@ pub enum Project {
     },
     List,
     Get {
-        id_or_key: String,
+        id_or_legacy: String,
     },
 }
 #[derive(Subcommand)]
@@ -155,7 +155,7 @@ pub enum Milestone {
         #[arg(long)]
         name: String,
         #[arg(long)]
-        key: Option<String>,
+        legacy_id: Option<String>,
         #[arg(long)]
         due: Option<i64>,
     },
