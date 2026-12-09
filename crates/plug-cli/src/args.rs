@@ -1,0 +1,352 @@
+use clap::{Args, Subcommand};
+use serde_json::Value;
+use std::path::PathBuf;
+
+#[derive(Subcommand)]
+pub enum Command {
+    /// Check the server and its storage driver.
+    Health,
+    /// Show the authenticated actor and principal.
+    Whoami,
+    /// Create a space or inspect its metadata and ontology.
+    #[command(subcommand)]
+    Space(Space),
+    /// Create, list, and look up projects.
+    #[command(subcommand)]
+    Project(Project),
+    /// Create and list project milestones.
+    #[command(subcommand)]
+    Milestone(Milestone),
+    /// Manage tasks, transitions, and relationships.
+    #[command(subcommand)]
+    Task(Task),
+    /// List open tasks with no active lease or unfinished blocker.
+    Ready {
+        #[arg(long)]
+        project: Option<String>,
+        #[arg(long)]
+        limit: Option<usize>,
+    },
+    /// Acquire a task lease.
+    Claim {
+        task_id: String,
+        #[command(flatten)]
+        options: LeaseOptions,
+    },
+    /// Atomically claim the next matching task and return its lease.
+    ClaimNext {
+        #[arg(long)]
+        project: Option<String>,
+        #[arg(long, default_value = "open")]
+        state: String,
+        #[command(flatten)]
+        options: LeaseOptions,
+    },
+    Heartbeat {
+        task_id: String,
+        #[arg(long,value_parser=clap::value_parser!(i64).range(1..))]
+        ttl_ms: Option<i64>,
+    },
+    ReleaseLease {
+        task_id: String,
+        #[arg(long)]
+        force: bool,
+    },
+    Leases,
+    /// Track releases and deployments.
+    #[command(subcommand)]
+    Release(Release),
+    /// Open a discussion on a node, or reply when given a thread ID.
+    Comment {
+        node_id: String,
+        #[arg(long)]
+        body: String,
+    },
+    /// Show threads discussing this node.
+    Threads {
+        node_id: String,
+    },
+    /// Upload a file and attach it to a node.
+    Attach {
+        node_id: String,
+        #[arg(long)]
+        file: PathBuf,
+        #[arg(long)]
+        kind: String,
+        #[arg(long, default_value = "application/octet-stream")]
+        media_type: String,
+        #[arg(long)]
+        summary: Option<String>,
+    },
+    /// Open obligations and record attestations.
+    #[command(subcommand)]
+    Obligation(Obligation),
+    /// Plan and apply ontology changes.
+    #[command(subcommand)]
+    Rail(Rail),
+    /// Manage declarative views and HTML bundles.
+    #[command(subcommand)]
+    Surface(Surface),
+    /// Mint and revoke API keys.
+    #[command(subcommand)]
+    Auth(Auth),
+    /// Read committed history, or stream live SSE commits with --follow.
+    Events {
+        #[arg(long, default_value_t = 0)]
+        after_rev: u64,
+        #[arg(long)]
+        follow: bool,
+    },
+    /// Submit a raw ChangeSet.
+    Tx {
+        #[arg(long)]
+        file: PathBuf,
+    },
+    /// Invoke a plugin command directly.
+    Cmd {
+        plugin_id: String,
+        name: String,
+        #[arg(long,value_parser=parse_json)]
+        params: Value,
+    },
+}
+
+fn parse_json(s: &str) -> Result<Value, String> {
+    serde_json::from_str(s).map_err(|e| e.to_string())
+}
+#[derive(Subcommand)]
+pub enum Space {
+    Create {
+        #[arg(long)]
+        ontology: PathBuf,
+        #[arg(long)]
+        bootstrap: Option<PathBuf>,
+    },
+    Meta,
+    Ontology {
+        #[arg(long)]
+        version: Option<u64>,
+    },
+}
+#[derive(Subcommand)]
+pub enum Project {
+    Create {
+        #[arg(long)]
+        key: String,
+        #[arg(long)]
+        name: String,
+        #[arg(long)]
+        parent: Option<String>,
+        #[arg(long)]
+        human_manager: Option<String>,
+        #[arg(long)]
+        agent_manager: Option<String>,
+    },
+    List,
+    Get {
+        id_or_key: String,
+    },
+}
+#[derive(Subcommand)]
+pub enum Milestone {
+    Create {
+        #[arg(long)]
+        project: String,
+        #[arg(long)]
+        name: String,
+        #[arg(long)]
+        key: Option<String>,
+        #[arg(long)]
+        due: Option<i64>,
+    },
+    List {
+        #[arg(long)]
+        project: Option<String>,
+    },
+}
+
+#[derive(Args)]
+pub struct TaskFields {
+    #[arg(long,value_parser=["task","issue","bug","decision","epic","spike","chore"])]
+    pub kind: Option<String>,
+    #[arg(long,value_parser=clap::value_parser!(u8).range(0..=4))]
+    pub priority: Option<u8>,
+    #[arg(long)]
+    pub description: Option<String>,
+    #[arg(long)]
+    pub label: Vec<String>,
+}
+
+#[derive(Args)]
+pub struct Link {
+    pub from: String,
+    pub to: String,
+    #[arg(long,value_parser=["blocks","shipped_in","owned_by","in_milestone","in_project"])]
+    pub kind: String,
+}
+#[derive(Subcommand)]
+pub enum Task {
+    Create {
+        #[arg(long)]
+        title: String,
+        #[arg(long)]
+        project: String,
+        #[arg(long)]
+        milestone: Option<String>,
+        #[arg(long)]
+        owner: Option<String>,
+        #[command(flatten)]
+        fields: TaskFields,
+    },
+    List {
+        #[arg(long)]
+        project: Option<String>,
+        #[arg(long)]
+        milestone: Option<String>,
+        #[arg(long)]
+        state: Option<String>,
+    },
+    Get {
+        id_or_legacy: String,
+    },
+    /// Patch task fields. Repeating --label sets the complete label list.
+    Update {
+        id: String,
+        #[arg(long)]
+        title: Option<String>,
+        #[command(flatten)]
+        fields: TaskFields,
+        #[arg(long, conflicts_with = "label")]
+        clear_labels: bool,
+    },
+    Transition(Transition),
+    Link(Link),
+    Unlink(Link),
+}
+
+#[derive(Args)]
+pub struct Transition {
+    pub id: String,
+    pub action: String,
+    #[arg(long)]
+    pub reason: Option<String>,
+    #[arg(long,value_parser=parse_json)]
+    pub patch: Option<Value>,
+}
+
+#[derive(Args)]
+pub struct LeaseOptions {
+    #[arg(long,value_parser=clap::value_parser!(i64).range(1..))]
+    pub ttl_ms: Option<i64>,
+    #[arg(long)]
+    pub worktree: Option<String>,
+    #[arg(long)]
+    pub branch: Option<String>,
+    #[arg(long)]
+    pub label: Option<String>,
+}
+
+#[derive(Subcommand)]
+pub enum Release {
+    Create {
+        #[arg(long)]
+        version: String,
+        #[arg(long,value_parser=["staging","production"])]
+        env: String,
+        #[arg(long)]
+        sha: String,
+        #[arg(long)]
+        promoted_from: Option<String>,
+        #[arg(long)]
+        owner: Option<String>,
+    },
+    List,
+    Transition(Transition),
+}
+
+#[derive(Subcommand)]
+pub enum Obligation {
+    Open {
+        target_id: String,
+        #[arg(long)]
+        policy: String,
+        #[arg(long)]
+        digest: Option<String>,
+    },
+    Attest {
+        ob_id: String,
+        #[arg(long)]
+        epoch: u64,
+        #[arg(long,value_parser=["approve","veto"])]
+        outcome: String,
+        #[arg(long)]
+        evidence: Option<String>,
+    },
+    NewEpoch {
+        ob_id: String,
+        #[arg(long)]
+        digest: Option<String>,
+    },
+    List {
+        #[arg(long)]
+        pending: bool,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum Rail {
+    Plan {
+        #[arg(long)]
+        ontology: PathBuf,
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    Apply {
+        #[arg(long)]
+        plan: PathBuf,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum Surface {
+    List,
+    UpsertDeclarative {
+        #[arg(long, visible_alias = "file")]
+        spec: PathBuf,
+        #[arg(long)]
+        id: Option<String>,
+        #[arg(long)]
+        target: Option<String>,
+    },
+    UpsertBundle {
+        #[arg(long)]
+        file: PathBuf,
+        #[arg(long, required = true, value_delimiter = ',')]
+        bridge_methods: Vec<String>,
+        #[arg(long)]
+        target: Option<String>,
+        #[arg(long)]
+        id: Option<String>,
+        #[arg(long, default_value = "index.html")]
+        entry_path: String,
+    },
+    Delete {
+        id: String,
+    },
+}
+#[derive(Subcommand)]
+pub enum Auth {
+    Mint {
+        #[arg(long)]
+        actor: String,
+        #[arg(long)]
+        principal: Option<String>,
+        #[arg(long,value_parser=clap::value_parser!(i64).range(1..))]
+        ttl_ms: Option<i64>,
+        #[arg(long, value_delimiter = ',')]
+        actions: Vec<String>,
+    },
+    Revoke {
+        prefix: String,
+    },
+}
