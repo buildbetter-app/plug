@@ -12,6 +12,7 @@ pub struct PluginRequestContext<'a> {
     pub method: Method,
     pub path: &'a str,
     pub body: Bytes,
+    pub query: BTreeMap<String, String>,
 }
 
 pub struct PluginQueryContext<'a> {
@@ -25,6 +26,8 @@ pub struct PluginQueryContext<'a> {
 #[async_trait]
 pub trait PluginExtension: Send + Sync {
     fn plugin_id(&self) -> &str;
+
+    fn start(&self, _kernel: Arc<Kernel>, _stop: tokio::sync::watch::Receiver<bool>) {}
 
     /// Dispatch a GET or POST in this extension's namespace.
     async fn http(&self, _ctx: PluginRequestContext<'_>) -> Result<Value, ApiError> {
@@ -64,6 +67,7 @@ pub(super) async fn handle(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     method: Method,
+    axum::extract::Query(query): axum::extract::Query<BTreeMap<String, String>>,
     body: Bytes,
 ) -> Result<Json<Value>, HttpError> {
     let space = SpaceId::parse(space)?;
@@ -80,6 +84,7 @@ pub(super) async fn handle(
             method,
             path: &path,
             body,
+            query,
         })
         .await?;
     Ok(Json(value))

@@ -1271,6 +1271,16 @@
           "id": "manager_upload_blob",
           "effect": "permit",
           "when": "action == \"create_node\" && blob_digest != null && has(actor.claims.principal_node_id) && [node_get(actor.claims.principal_node_id)].exists(p, p != null && p.type == \"agent\" && p.fields.active && edge_count(p.id, \"in\", \"agent_manager\") > 0)"
+        },
+        {
+          "id": "subscription_commands",
+          "effect": "permit",
+          "when": "action == \"plugin_command\" && command.plugin_id == \"plug.subscriptions\" && command.name in [\"subscribe\",\"unsubscribe\",\"pause\",\"resume\",\"ack\"] && has(actor.claims.principal_node_id) && [node_get(actor.claims.principal_node_id)].exists(p, p != null && p.fields.active && p.type in [\"agent\",\"human\"] && (!has(command.params.subscriber_id) || command.params.subscriber_id == p.id || (p.type == \"human\" && p.fields.role == \"admin\" || p.type == \"agent\" && p.fields.role == \"coordinator\") || (p.type == \"human\" && node_get(command.params.subscriber_id) != null && node_get(command.params.subscriber_id).type == \"agent\" && (has_edge(command.params.subscriber_id,\"delegated_by\",p.id) || ancestors(command.params.subscriber_id,[\"assigned_to\",\"parent_project\"],16).exists(project,has_edge(project,\"human_manager\",p.id))))))"
+        },
+        {
+          "id": "subscription_worker_checkpoint",
+          "effect": "permit",
+          "when": "action == \"plugin_command\" && command.plugin_id == \"plug.subscriptions\" && command.name == \"checkpoint\" && actor.authentication_plugin == \"kernel.system\" && actor.id == \"system:plug-subscriptions\""
         }
       ],
       "placement_guards": [
@@ -1281,6 +1291,57 @@
             "in_milestone"
           ],
           "when": "!has(actor.claims.principal_node_id) || [node_get(actor.claims.principal_node_id)].exists(p, p.type != \"agent\" || p.fields.role == \"coordinator\" || has_edge(node.id, \"agent_manager\", p.id) || previous_parents.exists(parent, ([parent] + ancestors(parent, [\"in_thread\", \"discusses\", \"attached_to\", \"in_milestone\", \"in_project\", \"parent_project\"], 16)).exists(project, has_edge(project, \"agent_manager\", p.id))))"
+        }
+      ]
+    },
+    "plug.subscriptions": {
+      "anchor_edges": [
+        "in_thread",
+        "discusses",
+        "in_milestone",
+        "in_project",
+        "parent_project"
+      ],
+      "list_all_when": "has(actor.claims.principal_node_id) && [node_get(actor.claims.principal_node_id)].exists(p, p != null && p.fields.active && (p.type == \"human\" && p.fields.role == \"admin\" || p.type == \"agent\" && p.fields.role == \"coordinator\"))",
+      "manage_when": "has(actor.claims.principal_node_id) && [node_get(actor.claims.principal_node_id)].exists(p, p != null && p.fields.active && ((p.type == \"human\" && p.fields.role == \"admin\" || p.type == \"agent\" && p.fields.role == \"coordinator\") || (p.type == \"human\" && node_get(subscriber_id) != null && node_get(subscriber_id).type == \"agent\" && (has_edge(subscriber_id,\"delegated_by\",p.id) || ancestors(subscriber_id,[\"assigned_to\",\"parent_project\"],16).exists(project,has_edge(project,\"human_manager\",p.id))))))",
+      "agent_when": "commit.principal_id != null && [node_get(commit.principal_id)].exists(p,p != null && p.type == \"agent\" && p.fields.active)",
+      "implied": [
+        {
+          "id": "task-activity-to-project-manager",
+          "label": "Task activity",
+          "watch": {
+            "node_types": [
+              "task",
+              "comment",
+              "milestone"
+            ],
+            "events": [
+              "create_node",
+              "patch_node",
+              "link_edge"
+            ]
+          },
+          "when": "commit.principal_id != null && [node_get(commit.principal_id)].exists(p,p != null && p.type == \"agent\" && p.fields.active)",
+          "recipients_expr": "[ancestors(node.id,[\"in_thread\", \"discusses\", \"in_milestone\", \"in_project\", \"parent_project\"],16).filter(p, edge_count(p,\"out\",\"agent_manager\") > 0)].map(projects, size(projects) == 0 ? [] : ancestors(projects[0],[\"agent_manager\"],1))[0]",
+          "coalesce_ms": 30000,
+          "sink": "paseo"
+        },
+        {
+          "id": "project-manager-chat",
+          "label": "Project discussion",
+          "watch": {
+            "node_types": [
+              "comment"
+            ],
+            "events": [
+              "create_node",
+              "link_edge"
+            ]
+          },
+          "when": "commit.principal_id != null && [node_get(commit.principal_id)].exists(p,p != null && p.type == \"human\" && p.fields.active) && ancestors(node.id,[\"in_thread\",\"discusses\"],2).exists(n,node_get(n).type == \"project\")",
+          "recipients_expr": "[ancestors(node.id,[\"in_thread\", \"discusses\", \"in_milestone\", \"in_project\", \"parent_project\"],16).filter(p, edge_count(p,\"out\",\"agent_manager\") > 0)].map(projects, size(projects) == 0 ? [] : ancestors(projects[0],[\"agent_manager\"],1))[0]",
+          "coalesce_ms": 5000,
+          "sink": "paseo"
         }
       ]
     }

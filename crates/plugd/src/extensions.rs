@@ -6,6 +6,48 @@ use plug_plugin_editorial_guard::{
 use plug_plugin_paseo::{PaseoBridge, PaseoConfig};
 use std::{collections::BTreeMap, fs, path::PathBuf, sync::Arc};
 
+use plug_plugin_api::StorageReader;
+use plug_plugin_subscriptions::{
+    DeliveryOutcome, DeliveryRequest, DeliverySink, SubscriptionsPlugin,
+};
+
+struct PaseoDeliverySink(Arc<PaseoBridge>);
+#[async_trait::async_trait]
+impl DeliverySink for PaseoDeliverySink {
+    fn id(&self) -> &str {
+        "paseo"
+    }
+    async fn deliver(&self, req: &DeliveryRequest<'_>) -> Result<DeliveryOutcome, String> {
+        let node = req
+            .reader
+            .get_node(req.subscriber_id)
+            .await
+            .map_err(|_| "recipient unavailable")?;
+        let Some(id) = node
+            .as_ref()
+            .filter(|n| n.node_type.as_str() == "agent")
+            .and_then(|n| n.fields.get("paseo_agent_id"))
+            .and_then(|v| v.as_str())
+            .filter(|id| {
+                !id.is_empty()
+                    && !id.starts_with('-')
+                    && id.len() <= 128
+                    && id
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
+            })
+        else {
+            return Ok(DeliveryOutcome::Skipped);
+        };
+        let prompt = serde_json::to_string(req.notification).map_err(|_| "invalid notification")?;
+        self.0
+            .send_prompt(id, &prompt)
+            .await
+            .map_err(|_| "delivery failed".to_string())?;
+        Ok(DeliveryOutcome::Delivered)
+    }
+}
+
 #[derive(clap::Args)]
 pub(super) struct ExtensionOptions {
     /// Path to Paseo CLI binary (auto-discovered on PATH / ~/.local/bin/paseo when omitted).
@@ -14,6 +56,9 @@ pub(super) struct ExtensionOptions {
     /// Disable Paseo live agent routing and delivery bridge.
     #[arg(long, env = "PLUG_NO_PASEO")]
     no_paseo: bool,
+    /// Disable expression-based subscriptions and their delivery worker.
+    #[arg(long, env = "PLUG_NO_SUBSCRIPTIONS")]
+    no_subscriptions: bool,
     /// Omit the editorial guard and its HTTP and query endpoints.
     #[arg(long, env = "PLUG_NO_EDITORIAL_GUARD")]
     no_editorial_guard: bool,
@@ -56,12 +101,20 @@ pub(super) struct ExtensionOptions {
 }
 impl ExtensionOptions {
     pub(super) fn mount(self, cfg: &mut Config) -> Result<(), Failure> {
+        let mut sinks: Vec<Arc<dyn DeliverySink>> = vec![];
         if !self.no_paseo {
-            cfg.plugin_extensions
-                .push(Arc::new(PaseoBridge::new(PaseoConfig {
-                    bin: self.paseo_bin,
-                    ..Default::default()
-                })));
+            let bridge = Arc::new(PaseoBridge::new(PaseoConfig {
+                bin: self.paseo_bin,
+                ..Default::default()
+            }));
+            sinks.push(Arc::new(PaseoDeliverySink(bridge.clone())));
+            cfg.plugin_extensions.push(bridge);
+        }
+        if !self.no_subscriptions {
+            let plugin = Arc::new(SubscriptionsPlugin::new(sinks));
+            cfg.extra_graph_plugins.push(plugin.clone());
+            cfg.extra_hook_plugins.push(plugin.clone());
+            cfg.plugin_extensions.push(plugin);
         }
         if self.no_editorial_guard {
             return Ok(());

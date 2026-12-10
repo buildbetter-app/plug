@@ -343,7 +343,7 @@ impl Server {
             "history.list" => {
                 let after = optional(params, "after_rev")?.unwrap_or(Revision::ZERO);
                 let limit = optional(params, "limit")?.unwrap_or(100);
-                let entries = self.history(actor, space, after, limit).await?;
+                let entries = self.kernel.history(actor, space, after, limit).await?;
                 Ok(json!({"entries": entries}))
             }
             "rail.plan" => Ok(json!(
@@ -472,54 +472,4 @@ impl Server {
         }
     }
 
-    pub(super) async fn history(
-        &self,
-        actor: &ActorContext,
-        space: &SpaceId,
-        after: Revision,
-        limit: usize,
-    ) -> Result<Vec<CommittedEntry>, ApiError> {
-        let mut entries = self.kernel.history(actor, space, after, limit).await?;
-        if entries.is_empty() {
-            return Ok(entries);
-        }
-        // The kernel checks the after-image for updates. A policy can change
-        // visibility across that update, so separately guard the before-image.
-        let r = self.kernel.storage().snapshot(space).await?;
-        for e in &mut entries {
-            for d in &mut e.node_diffs {
-                if d.after.is_some()
-                    && let Some(n) = &d.before
-                    && !self
-                        .visible(
-                            actor,
-                            space,
-                            r.as_ref(),
-                            AuthorizationAction::ReadNode,
-                            AuthorizationResource::Node(n),
-                        )
-                        .await?
-                {
-                    d.before = None
-                }
-            }
-            for d in &mut e.edge_diffs {
-                if d.after.is_some()
-                    && let Some(edge) = &d.before
-                    && !self
-                        .visible(
-                            actor,
-                            space,
-                            r.as_ref(),
-                            AuthorizationAction::ReadEdge,
-                            AuthorizationResource::Edge(edge),
-                        )
-                        .await?
-                {
-                    d.before = None
-                }
-            }
-        }
-        Ok(entries)
-    }
 }

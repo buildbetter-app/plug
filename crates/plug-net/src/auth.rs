@@ -381,7 +381,16 @@ impl Login {
         match self {
             Self::Token(token) => {
                 req.bearer_token = Some(token.clone());
-                app.kernel.authenticate(&req).await
+                let mut actor = app.kernel.authenticate(&req).await?;
+                if actor.authentication_plugin == "builtin.api_key"
+                    && let Some((prefix, _)) = token.split_once('.')
+                {
+                    actor.claims.insert(
+                        "credential_ref".into(),
+                        json!(Digest::of_bytes(prefix.as_bytes()).to_string()),
+                    );
+                }
+                Ok(actor)
             }
             Self::Passkey {
                 subject,

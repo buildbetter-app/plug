@@ -248,7 +248,7 @@ async fn two_stage_decision_gate_feedback_llm_explain_and_guide() {
         .json()
         .await
         .unwrap();
-    assert_eq!(plugins, json!({"plugins":["editorial.guard"]}));
+    assert_eq!(plugins, json!({"plugins":["editorial.guard","plug.subscriptions"]}));
 
     // 1. Policy guide returns active rubrics & never leaks API keys.
     let guide: Value = f
@@ -450,6 +450,7 @@ exit 1
         &[
             "--allow-anonymous-loopback",
             "--no-editorial-guard",
+            "--no-subscriptions",
             "--paseo-bin",
             fake_paseo.to_str().unwrap(),
         ],

@@ -553,6 +553,68 @@ pub async fn execute(client: &PlugClient, cmd: Command, dry: bool) -> Result<Val
             .await
         }
         Command::Obligation(cmd) => obligation(client, cmd, dry).await,
+        Command::Subscription(cmd) => {
+            const ID: &str = "plug.subscriptions";
+            if !client.plugins().await?["plugins"]
+                .as_array()
+                .is_some_and(|rows| rows.iter().any(|v| v == ID))
+            {
+                return Err("plug.subscriptions is not installed in this space".into());
+            }
+            let (name, params, write) = match cmd {
+                Subscription::List => ("list", json!({}), false),
+                Subscription::Subscribe { params } => ("subscribe", params, true),
+                Subscription::Unsubscribe { id, subscriber_id } => (
+                    "unsubscribe",
+                    json!({ "id":id,"subscriber_id":subscriber_id }),
+                    true,
+                ),
+                Subscription::Pause { id, subscriber_id } => (
+                    "pause",
+                    json!({ "id":id,"subscriber_id":subscriber_id }),
+                    true,
+                ),
+                Subscription::Resume { id, subscriber_id } => (
+                    "resume",
+                    json!({ "id":id,"subscriber_id":subscriber_id }),
+                    true,
+                ),
+                Subscription::Ack { id, subscriber_id } => (
+                    "ack",
+                    json!({ "id":id,"subscriber_id":subscriber_id }),
+                    true,
+                ),
+                Subscription::Inbox { after, limit } => {
+                    ("inbox", json!({ "after":after,"limit":limit }), false)
+                }
+                Subscription::Deliveries {
+                    subscription_id,
+                    subscriber_id,
+                    limit,
+                } => (
+                    "deliveries",
+                    json!({ "subscription_id":subscription_id,"subscriber_id":subscriber_id,"limit":limit }),
+                    false,
+                ),
+                Subscription::Test {
+                    scope,
+                    target_expr,
+                    node_id,
+                    anchor_id,
+                    after_rev,
+                    limit,
+                } => (
+                    "test",
+                    json!({"scope":scope,"target_expr":target_expr,"node_id":node_id,"anchor_id":anchor_id,"after_rev":after_rev,"limit":limit}),
+                    false,
+                ),
+            };
+            if write {
+                plugin(client, ID, name, params, dry).await
+            } else {
+                Ok(client.plugin_query(ID, name, compact(params)).await?)
+            }
+        }
         Command::Plugin(Plugin::List) => Ok(client.plugins().await?),
         Command::Plugin(Plugin::Query {
             plugin_id,

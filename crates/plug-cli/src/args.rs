@@ -86,6 +86,9 @@ pub enum Command {
     /// Discover extensions and run read-only plugin queries.
     #[command(subcommand)]
     Plugin(Plugin),
+    /// Manage agent subscriptions and read coalesced notifications.
+    #[command(subcommand)]
+    Subscription(Subscription),
     // Compatibility spelling for clients that already use "policy guide".
     #[command(subcommand, hide = true)]
     Policy(Policy),
@@ -130,6 +133,63 @@ pub enum Plugin {
         name: String,
         #[arg(long, value_parser=parse_json, default_value="{}")]
         params: Value,
+    },
+}
+#[derive(Subcommand)]
+pub enum Subscription {
+    List,
+    /// Register a subscription definition as a JSON object.
+    Subscribe {
+        #[arg(long, value_parser=parse_json)]
+        params: Value,
+    },
+    Unsubscribe {
+        id: String,
+        #[arg(long)]
+        subscriber_id: Option<String>,
+    },
+    Pause {
+        id: String,
+        #[arg(long)]
+        subscriber_id: Option<String>,
+    },
+    Resume {
+        id: String,
+        #[arg(long)]
+        subscriber_id: Option<String>,
+    },
+    Ack {
+        id: String,
+        #[arg(long)]
+        subscriber_id: Option<String>,
+    },
+    Inbox {
+        #[arg(long)]
+        after: Option<String>,
+        #[arg(long)]
+        limit: Option<u32>,
+    },
+    Deliveries {
+        #[arg(long)]
+        subscription_id: Option<String>,
+        #[arg(long)]
+        subscriber_id: Option<String>,
+        #[arg(long)]
+        limit: Option<u32>,
+    },
+    Test {
+        #[arg(long)]
+        scope: String,
+        #[arg(long)]
+        target_expr: Option<String>,
+        #[arg(long)]
+        node_id: Option<String>,
+        #[arg(long)]
+        anchor_id: Option<String>,
+        #[arg(long)]
+        after_rev: Option<u64>,
+        #[arg(long)]
+        limit: Option<u32>,
     },
 }
 #[derive(Subcommand)]

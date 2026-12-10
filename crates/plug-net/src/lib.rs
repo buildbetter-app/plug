@@ -130,7 +130,7 @@ impl Server {
             }
             Kernel::new(store, authentication, authorization.clone(), graph, hooks)
         });
-        Ok(Arc::new(Self {
+        let app = Arc::new(Self {
             kernel,
             bundle,
             authorization,
@@ -143,7 +143,11 @@ impl Server {
             driver: config.driver,
             web_dir: config.web_dir,
             secure_cookie,
-        }))
+        });
+        for ext in app.extensions.values() {
+            ext.start(app.kernel.clone(), app.stopping.subscribe());
+        }
+        Ok(app)
     }
 
     pub fn shutdown(&self) {
