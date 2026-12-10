@@ -35,6 +35,8 @@ Bare crate names are relative to `crates/`. Paths ending in a slash or starting 
 
 ## Verification
 
+Use `scripts/ci/plug-ci --certify --pr N` on a pushed PR head to run the local commit gate. See [Local CI and PR certification](engdocs/v2/LOCAL_CI.md) for exact-SHA verification, receipts and release exports.
+
 - Run affected Rust tests and builds with `RUSTFLAGS="-D warnings"`. Include `cargo test -p plugd` when changing plugin wiring, and exercise discovery with the extension present and absent.
 - For shell changes, run `npm test -- --run && npm run build` from `web/plug-shell`.
 
