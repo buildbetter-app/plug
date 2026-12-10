@@ -172,6 +172,7 @@ export function useDiscussionChannel(target: GraphNode, managerChat: boolean, me
   // A disappeared binding must never silently retarget an explicit message.
   const addressed = [...new Set([...(value && value !== "plug-only" ? [value] : []), ...mentions])];
   const to = value === "plug-only" || staleSelection ? [] : addressed.length ? addressed : undefined;
+  const addressedNames = to?.map(id => graph.byId.has(id) ? nameOf(graph.byId.get(id)) : id).join(", ");
   const checking = enabled && (!discovery || (selected && providers.length > 0 && !lookup));
   const uncertain = discovery?.error || lookup?.error;
   const panel = (managerChat || enabled || mentions.length > 0) && (
@@ -188,7 +189,11 @@ export function useDiscussionChannel(target: GraphNode, managerChat: boolean, me
         </div>
       )}
       {mentions.length > 0 && to?.length ? (
-        <p className="text-xs text-muted-foreground">Addressed to {to.map(id => graph.byId.has(id) ? nameOf(graph.byId.get(id)) : id).join(", ")}</p>
+        <p role="status" className="text-xs text-muted-foreground">
+          {to.length === 1 && recipient && provider
+            ? `Wakes ${recipient} via ${provider.display_name} · Replies appear here`
+            : `Addressed to ${addressedNames} · ${enabled ? "Space rules determine delivery" : "Saved in Plug"}`}
+        </p>
       ) : checking ? (
         <p className="text-xs text-muted-foreground">Checking agent availability…</p>
       ) : uncertain ? (

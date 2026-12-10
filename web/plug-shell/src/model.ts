@@ -28,6 +28,8 @@ export const viewNames: Record<ViewKind, string> = {
 };
 export const humanize = (s: string) =>
   s.replaceAll("_", " ").replace(/^./, (c) => c.toUpperCase());
+export const typeLabel = (ontology: Ontology | undefined, key: string) =>
+  ontology?.node_types[key]?.display_name || humanize(key);
 export const field = (node: GraphNode | undefined, key: string) =>
   String(node?.fields[key] ?? "");
 export const nameOf = (node?: GraphNode) =>
@@ -105,7 +107,7 @@ export function fieldOptions(schema?: FieldSchema) {
 
 export function kindName(type: TypeDef | undefined, value: string) {
   return fieldOptions(flatten(type?.fields_schema ?? {}).properties?.kind)
-    ?.find(o => o.value === value)?.label ?? (value || type?.display_name || "Work item");
+    ?.find(o => o.value === value)?.label ?? (value || type?.display_name || "Task");
 }
 
 export function isTerminalState(type: TypeDef | undefined, state: string) {

@@ -24,7 +24,7 @@ it("shows active board columns, hides terminal work behind Show done, and keeps 
   expect(
     within(screen.getByRole("region", { name: "Done" })).getByText("Land the space wire contract"),
   ).toBeTruthy();
-  expect(screen.getByLabelText("Active work lease")).toBeTruthy();
+  expect(screen.getByLabelText("Active task lease")).toBeTruthy();
   const open = screen.getByRole("region", { name: "Open" });
   fireEvent.click(within(open).getByText("Define the workspace navigation model"));
   expect(w.inspect).toHaveBeenCalledWith(expect.objectContaining({ id: "issue-142" }));

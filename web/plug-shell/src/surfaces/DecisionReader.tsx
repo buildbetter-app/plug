@@ -57,6 +57,7 @@ import {
   related,
   relTime,
   ticket,
+  typeLabel,
 } from "../model";
 import { useWork } from "../workspace";
 import {
@@ -512,6 +513,7 @@ export default function DecisionReader({
   const { client, graph, session, inspect, stepUp, refresh, run } = useWork();
   const n = item.obligation;
   const target = item.target;
+  const targetLabel = target ? typeLabel(graph.ontology, target.node_type).toLowerCase() : "item";
   const epoch = Number(n.fields.epoch);
   const schema: ObjectSchema | undefined = item.schema;
   const pending = field(n, "status") === "pending";
@@ -779,7 +781,7 @@ export default function DecisionReader({
             <span className="text-subtle-foreground">
               {changed === "epoch"
                 ? "The agent reopened this decision (new epoch). Your unsent selection was cleared."
-                : "The underlying work changed. Your unsent selection was cleared."}
+                : "The " + targetLabel + " changed. Your unsent selection was cleared."}
             </span>
           </Callout>
         )}
@@ -1023,7 +1025,7 @@ export default function DecisionReader({
               onClick={() => target && inspect(target)}
             >
               <ExternalLink />
-              {focus ? "Open issue" : "Open full issue"}
+              {(focus ? "Open " : "Open full ") + targetLabel}
             </Button>
             <Button variant="ghost" size={focus ? "touch" : "sm"} disabled={!onSkip} onClick={onSkip}>
               Skip
@@ -1037,7 +1039,7 @@ export default function DecisionReader({
               {item.terminal && <>
                 {mayDismiss && <Button onClick={() => setDismissal([item])}>Dismiss (not approved)…</Button>}
                 <Button variant="outline" onClick={() => void run(() => client.command("std.state_machine", "transition",
-                  { node_id: target.id, action: "reopen" }))}>Reopen work</Button>
+                  { node_id: target.id, action: "reopen" }))}>Reopen {targetLabel}</Button>
               </>}
               {(mayDismiss && !item.terminal || !item.voted && item.terminal) && <DropdownMenu>
                 <DropdownMenuTrigger asChild><Button variant="outline" size="icon" aria-label="More decision actions" disabled={busy}><MoreHorizontal /></Button></DropdownMenuTrigger>
@@ -1125,7 +1127,7 @@ export default function DecisionReader({
       {retro === epoch && item.terminal && pending && <Dialog open onOpenChange={o => { if (!o && !busy) setRetro(undefined); }}>
         <DialogContent>
           <DialogHeader><DialogTitle>Approve retroactively</DialogTitle>
-            <DialogDescription>This records your approval after the work has already closed.</DialogDescription></DialogHeader>
+            <DialogDescription>This records your approval after the {targetLabel} has already closed.</DialogDescription></DialogHeader>
           <DialogBody className="grid gap-3">{schema && Object.entries(schema.properties ?? {}).map(([key, s]) =>
             <ResponseField key={key} name={key} schema={s} required={schema.required?.includes(key) ?? false}
               value={draft[key]} other={!!other[key]} disabled={busy} onChange={v => setField(key, v)}

@@ -1,4 +1,5 @@
 import { memo, useContext, useEffect, useState } from "react";
+import { formatHash, parseHash } from "../../route";
 import { Workspace } from "../../workspace";
 import ReactMarkdown, { defaultUrlTransform, type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
@@ -31,7 +32,11 @@ const components: Components = {
     if (mention) {
       try {
         const id = decodeURIComponent(mention[1]);
-        return <a {...props} href={"#/work/list?node=" + encodeURIComponent(id)}>{children}</a>;
+        const route = parseHash(location.hash);
+        const view = route.view ?? { name: "work", mode: "list" };
+        const graphMode = (view.name === "work" || (view.name === "project" && view.tab === "work")) && view.mode === "graph";
+        const href = formatHash({ ...route, view, ...(graphMode ? { detail: id } : { node: id }) });
+        return <a {...props} href={href}>{children}</a>;
       } catch { return <span>{children}</span>; }
     }
     return <a {...props} href={href} target="_blank" rel="noreferrer noopener">{children}</a>;

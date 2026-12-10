@@ -19,6 +19,7 @@ it("binds individual occurrences to IDs and drops addresses edited into plain te
   const edited = editDraft(second, second.text.replace("A [B]", "X"), 2);
   expect(messageBody(edited)).toBe("@X [@A \\[B\\]](plug:node/supplier-2)");
   expect(mentionAt({ text: "mail@example", mentions: [] }, 12)).toBeUndefined();
+  expect(mentionAt({ text: "meet @ 5pm", mentions: [] }, 10)).toBeUndefined();
   expect(mentionAt(first, first.text.length)).toBeUndefined();
 });
 

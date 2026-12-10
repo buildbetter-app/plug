@@ -16,6 +16,7 @@ import { useWork } from "../workspace";
 import { LAZY_NODE_TYPES, nodePages } from "../model";
 import { editDraft, insertMention, matchMentions, mentionAt, type Draft } from "../mentions";
 import { mentionSettings } from "../shellManifest";
+import { PlugError } from "../api/plugClient";
 import type { GraphNode } from "../api/types";
 import { Avatar } from "./Avatar";
 import { Textarea } from "./ui/textarea";
@@ -37,15 +38,14 @@ export function MentionTextarea({
   const { client, graph } = useWork();
   const settings = useMemo(() => mentionSettings(graph.ontology), [graph.ontology]);
   const [caret, setCaret] = useState(-1);
-  const [index, setIndex] = useState(0);
-  const [dismissed, setDismissed] = useState(false);
+  const [activeId, setActiveId] = useState<string>();
+  const [dismissedAt, setDismissedAt] = useState<number>();
+  const [scanTerm, setScanTerm] = useState<string>();
   const restoreCaret = useRef<number | null>(null);
   const listId = useId();
   const selectedElement = useRef<HTMLDivElement>(null);
-  const token =
-    !props.disabled && !dismissed && caret >= 0 && settings.types?.size !== 0
-      ? mentionAt(draft, caret)
-      : undefined;
+  const candidate = !props.disabled && caret >= 0 && settings.types?.size !== 0 ? mentionAt(draft, caret) : undefined;
+  const token = candidate?.start === dismissedAt ? undefined : candidate;
   const term = token?.query;
   const local = useMemo(
     () =>
@@ -60,17 +60,26 @@ export function MentionTextarea({
     [graph, settings, term],
   );
   const [extra, setExtra] = useState<{ source: typeof local; nodes: GraphNode[]; error?: boolean }>();
-  // Comments and threads are intentionally absent from the shell snapshot. Search their
-  // authorized pages on demand, stopping once this result list is full or the query changes.
-  const searchMore = !client.demo && !!term?.trim() && !local.some((m) => m.node.id === term);
+  // Large discussions stay off the typing path. A pasted ID needs a single lookup;
+  // a full text search through older discussions starts only on request.
+  const lazyTypes = useMemo(() => [...LAZY_NODE_TYPES].filter(type =>
+    graph.ontology.node_types[type] && (!settings.types || settings.types.has(type))
+  ), [graph.ontology, settings]);
+  const canSearch = !client.demo && !!term?.trim() && lazyTypes.length > 0 && !local.some(m => m.node.id === term);
+  const scan = canSearch && term === scanTerm;
+  const searchMore = canSearch && (scan || !/\s/.test(term!));
   useEffect(() => {
     if (!searchMore || !term) return;
     let active = true;
     const timer = setTimeout(async () => {
       const nodes: GraphNode[] = [];
       try {
-        for (const type of LAZY_NODE_TYPES) {
-          if (!graph.ontology.node_types[type] || (settings.types && !settings.types.has(type))) continue;
+        if (!scan) {
+          const node = await client.rpc("node.get", { node_id: term });
+          if (active) setExtra({ source: local, nodes: lazyTypes.includes(node.node_type) ? [node] : [] });
+          return;
+        }
+        for (const type of lazyTypes) {
           for await (const page of nodePages(client, () => active, type, 200)) {
             if (!active) return;
             nodes.push(
@@ -83,15 +92,16 @@ export function MentionTextarea({
           if (nodes.length >= limit) break;
         }
         if (active) setExtra({ source: local, nodes });
-      } catch {
-        if (active) setExtra({ source: local, nodes, error: true });
+      } catch (err) {
+        const missed = !scan && err instanceof PlugError && ["not_found", "invalid_argument", "forbidden", "invalid_params"].includes(String(err.code));
+        if (active) setExtra({ source: local, nodes, error: !missed });
       }
     }, 175);
     return () => {
       active = false;
       clearTimeout(timer);
     };
-  }, [searchMore, client, term, local, graph.ontology, settings]);
+  }, [searchMore, scan, client, term, local, lazyTypes, settings]);
   const remote = searchMore && extra?.source === local ? extra : undefined;
   const options = remote?.nodes.length
     ? matchMentions(
@@ -101,10 +111,11 @@ export function MentionTextarea({
         (type) => !!graph.ontology.node_types[type]?.compose?.some((t) => t.trait === "std.principal"),
       ).slice(0, limit)
     : local;
-  const current = Math.min(index, options.length - 1);
+  const current = options.length ? Math.max(0, options.findIndex(m => m.node.id === activeId)) : -1;
+  const currentId = options[current]?.node.id;
   useEffect(() => {
     selectedElement.current?.scrollIntoView({ block: "nearest" });
-  }, [current, term]);
+  }, [currentId, term]);
   useLayoutEffect(() => {
     if (restoreCaret.current === null) return;
     input.current?.setSelectionRange(restoreCaret.current, restoreCaret.current);
@@ -119,8 +130,9 @@ export function MentionTextarea({
     const end = start + at.length;
     restoreCaret.current = end;
     setCaret(end);
-    setIndex(0);
-    setDismissed(false);
+    setActiveId(undefined);
+    setDismissedAt(undefined);
+    setScanTerm(undefined);
     field.focus();
     onDraft(editDraft(draft, prefix + at + draft.text.slice(field.selectionEnd), end));
   });
@@ -130,7 +142,7 @@ export function MentionTextarea({
     const inserted = insertMention(draft, token.start, caret, node, label);
     restoreCaret.current = inserted.caret;
     setCaret(inserted.caret);
-    setDismissed(true);
+    setDismissedAt(token.start);
     onDraft(inserted.draft);
     input.current?.focus();
   }
@@ -138,7 +150,7 @@ export function MentionTextarea({
     <Popover.Root
       open={!!token}
       onOpenChange={(open) => {
-        if (!open) setDismissed(true);
+        if (!open) setDismissedAt(candidate?.start);
       }}
     >
       <Popover.Anchor asChild>
@@ -147,8 +159,9 @@ export function MentionTextarea({
           ref={input}
           value={draft.text}
           aria-autocomplete="list"
+          aria-haspopup="listbox"
           aria-controls={token ? listId : undefined}
-          aria-activedescendant={token && current >= 0 ? listId + current : undefined}
+          aria-activedescendant={token && currentId ? listId + currentId : undefined}
           onSelect={(e) =>
             setCaret(
               e.currentTarget.selectionStart === e.currentTarget.selectionEnd
@@ -159,9 +172,11 @@ export function MentionTextarea({
           onChange={(e) => {
             const end = e.currentTarget.selectionEnd;
             setCaret(end);
-            setIndex(0);
-            setDismissed(false);
-            onDraft(editDraft(draft, e.currentTarget.value, end));
+            setActiveId(undefined);
+            const next = editDraft(draft, e.currentTarget.value, end);
+            if (mentionAt(next, end)?.start !== dismissedAt) setDismissedAt(undefined);
+            setScanTerm(undefined);
+            onDraft(next);
           }}
           onKeyDown={(e) => {
             if (e.nativeEvent.isComposing) return;
@@ -169,12 +184,13 @@ export function MentionTextarea({
               if (e.key === "Escape") {
                 e.preventDefault();
                 e.stopPropagation();
-                setDismissed(true);
+                setDismissedAt(token.start);
                 return;
               }
               if (options.length && (e.key === "ArrowDown" || e.key === "ArrowUp")) {
                 e.preventDefault();
-                setIndex((current + (e.key === "ArrowDown" ? 1 : -1) + options.length) % options.length);
+                const next = (current + (e.key === "ArrowDown" ? 1 : -1) + options.length) % options.length;
+                setActiveId(options[next].node.id);
                 return;
               }
               if (options.length && e.key === "Enter") {
@@ -209,12 +225,12 @@ export function MentionTextarea({
             {options.map(({ node, label, principal }, i) => (
               <div
                 key={node.id}
-                id={listId + i}
+                id={listId + node.id}
                 role="option"
                 aria-selected={i === current}
                 ref={i === current ? selectedElement : undefined}
                 title={label + " · " + node.id}
-                className="flex min-h-10 cursor-pointer items-center gap-2 rounded px-2 py-1 text-sm hover:bg-accent aria-selected:bg-accent"
+                className="flex min-h-10 cursor-pointer items-center gap-2 rounded px-2 py-1 text-sm hover:bg-foreground/5 aria-selected:bg-foreground/10"
                 onMouseDown={(e) => e.preventDefault()}
                 onClick={() => choose(i)}
               >
@@ -233,6 +249,9 @@ export function MentionTextarea({
               </div>
             ))}
           </div>
+          {options.length > 0 && <span className="sr-only" role="status">{options.length} suggestions. Use the arrow keys to choose.</span>}
+          {canSearch && !scan && <button type="button" className="w-full rounded px-2 py-1.5 text-left text-xs underline" onMouseDown={e => e.preventDefault()}
+            onClick={() => { setExtra(undefined); setScanTerm(term); input.current?.focus(); }}>Search comments and threads</button>}
           {!options.length && (
             <p role="status" className="p-2 text-xs text-muted-foreground">
               {searchMore && !remote

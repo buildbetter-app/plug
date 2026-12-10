@@ -167,11 +167,11 @@ it("warns before a retroactive approval and shows the resolved gate accurately",
   const cmd = vi.spyOn(w.client, "command").mockResolvedValue({ revision: 4, results: [] });
   const ui = <Decisions selectedId="wire-gate" onSelect={vi.fn()} />;
   const v = renderWork(w, ui);
-  await screen.findByRole("button", { name: "Reopen work" });
+  await screen.findByRole("button", { name: "Reopen task" });
   fireEvent.keyDown(screen.getByRole("button", { name: "More decision actions" }), { key: "Enter" });
   fireEvent.click(await screen.findByRole("menuitem", { name: "Approve retroactively" }));
   const modal = within(await screen.findByRole("dialog"));
-  expect(modal.getByText(/approval after the work has already closed/)).toBeTruthy();
+  expect(modal.getByText(/approval after the task has already closed/)).toBeTruthy();
   expect(cmd).not.toHaveBeenCalled();
   fireEvent.click(modal.getByRole("button", { name: "Confirm retroactive approval" }));
   await waitFor(() =>
@@ -182,7 +182,7 @@ it("warns before a retroactive approval and shows the resolved gate accurately",
   );
   v.rerenderWork({ ...w, graph: graphOf(resolved, w.graph.edges, [], w.graph.ontology) });
   expect(await screen.findByText("Already resolved")).toBeTruthy();
-  expect(screen.queryByRole("button", { name: "Reopen work" })).toBeNull();
+  expect(screen.queryByRole("button", { name: "Reopen task" })).toBeNull();
   v.rerenderWork({
     ...w,
     graph: graphOf(

@@ -57,6 +57,7 @@ import {
   related,
   specOf,
   surfaceTitle,
+  typeLabel,
   ticket,
   type Graph,
 } from "./model";
@@ -98,14 +99,14 @@ function ConnectionDot({ status, label }: { status: LiveStatus; label?: boolean 
   );
 }
 
-const viewTitle = (view: View | undefined, surface?: GraphNode) => {
+const viewTitle = (view: View | undefined, tasksLabel: string, surface?: GraphNode) => {
   switch (view?.name) {
     case "activity": return "Activity";
     case "automations": return "Automations";
     case "decisions":
       return "Decisions";
     case "work":
-      return "Work";
+      return tasksLabel;
     case "releases":
       return "Releases & Milestones";
     case "admin":
@@ -381,18 +382,20 @@ function Shell({
         : [],
     [graph],
   );
-  const title = viewTitle(view, surface);
+  const taskLabel = typeLabel(graph?.ontology, "task");
+  const tasksLabel = taskLabel + "s";
+  const title = viewTitle(view, tasksLabel, surface);
   const cachedDetail = drawerId ? graph?.byId.get(drawerId) : undefined;
-  const [fetchedDetail, setFetchedDetail] = useState<{ id: string; rev: number; node?: GraphNode }>();
+  const [fetchedDetail, setFetchedDetail] = useState<{ id: string; client: PlugClient; node?: GraphNode }>();
   useEffect(() => {
     if (!drawerId || cachedDetail || !graph) return;
     let active = true;
     client.rpc("node.get", { node_id: drawerId }).then(node => {
-      if (active) setFetchedDetail({ id: drawerId, rev: revision, node });
-    }).catch(() => { if (active) setFetchedDetail({ id: drawerId, rev: revision }); });
+      if (active) setFetchedDetail({ id: drawerId, client, node });
+    }).catch(() => { if (active) setFetchedDetail({ id: drawerId, client }); });
     return () => { active = false; };
   }, [drawerId, cachedDetail, client, graph, revision]);
-  const fetched = fetchedDetail?.id === drawerId && fetchedDetail?.rev === revision ? fetchedDetail : undefined;
+  const fetched = fetchedDetail?.client === client && fetchedDetail.id === drawerId ? fetchedDetail : undefined;
   const detailNode = cachedDetail ?? fetched?.node;
   const searchable = view?.name === "decisions" || view?.name === "work";
 
@@ -606,7 +609,7 @@ function Shell({
         <Button
           variant="ghost"
           size={desktop ? "icon-sm" : "icon-touch"}
-          aria-label={view?.name === "decisions" ? "Search and filter decisions" : "Search " + (graph?.ontology.node_types.task?.display_name.toLowerCase() || "work item") + "s"}
+          aria-label={view?.name === "decisions" ? "Search and filter decisions" : "Search " + tasksLabel.toLowerCase()}
           onClick={() => window.dispatchEvent(new Event(SEARCH_EVENT))}
         >
           <Search />
@@ -616,13 +619,13 @@ function Shell({
         <Button
           size={desktop ? "sm" : "icon-touch"}
           variant={desktop ? "default" : "ghost"}
-          aria-label={"New " + graph.ontology.node_types.task?.display_name.toLowerCase()}
+          aria-label={"New " + taskLabel.toLowerCase()}
           onClick={() => create("task")}
         >
           <Plus />
           {desktop && (
             <>
-              New {graph.ontology.node_types.task?.display_name.toLowerCase()} <Kbd className="border-primary-foreground/20 bg-primary-foreground/10 text-primary-foreground">C</Kbd>
+              New {taskLabel.toLowerCase()} <Kbd className="border-primary-foreground/20 bg-primary-foreground/10 text-primary-foreground">C</Kbd>
             </>
           )}
         </Button>
@@ -639,7 +642,7 @@ function Shell({
       {(
         [
           ["Decide", <Hand key="i" />, view?.name === "decisions", () => go({ name: "decisions" }), needsYou],
-          ["Work", <Columns3 key="i" />, view?.name === "work", () => go({ name: "work", mode: view?.name === "work" ? view.mode : "board" }), 0],
+          [tasksLabel, <Columns3 key="i" />, view?.name === "work", () => go({ name: "work", mode: view?.name === "work" ? view.mode : "board" }), 0],
           ["Projects", <Layers key="i" />, sheet === "projects" || !!route.project, () => setSheet("projects"), 0],
           ["More", <Menu key="i" />, sheet === "more" || ["releases", "admin", "surface", "activity", "automations"].includes(view?.name ?? ""), () => setSheet("more"), 0],
         ] as const

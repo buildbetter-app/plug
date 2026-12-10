@@ -21,7 +21,7 @@ export class Demo implements DemoTransport {
   private history: CommittedEntry[] = [];
   private previous: Pick<ReturnType<typeof seed>, "nodes" | "edges"> = {nodes: [], edges: []};
   private rules = new Map<string, Fields>([["demo-task-watch", {
-    id: "demo-task-watch", label: "Work updates", watch: {events: ["patch_node"], node_types: ["task"]},
+    id: "demo-task-watch", label: "Task updates", watch: {events: ["patch_node"], node_types: ["task"]},
     sink: "pull", subscriber_id: "nikhil", coalesce_ms: 30000, max_per_hour: 20, paused: false,
   }]]);
   private deliveries: Fields[] = [];

@@ -505,7 +505,7 @@ export default function Decisions({
         select={choose}
         open={closedOpen}
         onOpenChange={setClosedOpen}
-        hint="The work is done or cancelled. These decisions are still pending."
+        hint="These decisions are still pending on items that are done or cancelled."
         action={bulkItems.length > 0 && (
           <Button size="xs" variant="outline" className="m-1.5" onClick={() => setBatch(bulkItems)}>
             {eligible.length > 50 ? "Dismiss next" : bulkItems.length === closed.length ? "Dismiss all" : "Dismiss eligible"} ({bulkItems.length})…

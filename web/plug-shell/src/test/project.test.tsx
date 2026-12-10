@@ -121,10 +121,10 @@ it("opens naturally sorted milestones and shows inherited manager and status fal
   expect(screen.getByRole("heading", { name: "Identity" })).toBeTruthy();
   expect(screen.getAllByText(/Inherited from Runtime/).length).toBeGreaterThan(0);
   expect(screen.getByText("Authentication, principals, and permissions")).toBeTruthy();
-  const rows = screen.getAllByRole("button", { name: /View work for M/ });
+  const rows = screen.getAllByRole("button", { name: /View tasks for M/ });
   expect(rows.map((e) => e.getAttribute("aria-label"))).toEqual([
-    "View work for M2 Review",
-    "View work for M10 Migration",
+    "View tasks for M2 Review",
+    "View tasks for M10 Migration",
   ]);
   fireEvent.click(rows[0]);
   expect(open).toHaveBeenCalledWith("identity", "work", "m-1");
@@ -245,7 +245,7 @@ it("addresses a manager-chat comment through std.threads and reads its subscript
 it("hides deprecated create choices and preserves existing kind labels", async () => {
   const w = await demoWork();
   const type = w.graph.ontology.node_types.task;
-  type.display_name = "Work item";
+  type.display_name = "Ticket";
   type.fields_schema.properties!.kind = {
     default: "legacy",
     oneOf: [
@@ -256,7 +256,7 @@ it("hides deprecated create choices and preserves existing kind labels", async (
   const view = renderWork(w, <SchemaForm type="task" />);
   expect(screen.queryByRole("option", { name: "Legacy issue" })).toBeNull();
   expect((screen.getByLabelText("Kind") as HTMLSelectElement).value).toBe("work");
-  expect(screen.getByRole("button", { name: "Create work item" })).toBeTruthy();
+  expect(screen.getByRole("button", { name: "Create ticket" })).toBeTruthy();
   view.unmount();
   const node = { ...w.graph.byId.get("issue-142")!, fields: { kind: "legacy", title: "Old" } };
   renderWork(w, <SchemaForm type="task" node={node} />);

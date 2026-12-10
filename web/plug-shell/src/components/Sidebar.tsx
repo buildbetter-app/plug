@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { Activity, Workflow, Cable, ChevronDown, ChevronRight, Columns3, Flag, Folder, GitPullRequest, Hand, Layers, Plus, Wrench } from "lucide-react";
 import type { GraphNode, Session } from "../api/types";
 import { cn } from "../lib/utils";
-import { field, nameOf, related, type Graph } from "../model";
+import { field, nameOf, related, typeLabel, type Graph } from "../model";
 import type { View, Route, ProjectTab } from "../route";
 import { compareProjects, handleProjectShortcut, ProjectMenu, reorderProject, setProjectArchived, useProjectDrag, type UndoProjectMove } from "../projects";
 import { useWork, type Work } from "../workspace";
@@ -15,8 +15,9 @@ import { Collapsible, CollapsibleTrigger, CollapsibleContent } from "./ui/collap
 export function CreateMenu({ project, milestone, create, label, full = false }: {
   project: string; milestone?: string; create: Work["create"]; label: string; full?: boolean;
 }) {
-  const options = milestone ? [["task", "Work item"]] : [
-    ["project", "Subproject"], ["milestone", "Milestone"], ["task", "Work item"], ...(full ? [["decision", "Decision"]] : []),
+  const task = typeLabel(useWork().graph.ontology, "task");
+  const options = milestone ? [["task", task]] : [
+    ["project", "Subproject"], ["milestone", "Milestone"], ["task", task], ...(full ? [["decision", "Decision"]] : []),
   ];
   return <DropdownMenu>
     <DropdownMenuTrigger asChild>
@@ -412,7 +413,7 @@ export function Sidebar({ side = "left", hasSubscriptions, graph, session, view,
           />
           <NavItem
             icon={<Columns3 />}
-            label="Work"
+            label={typeLabel(graph?.ontology, "task") + "s"}
             active={view?.name === "work"}
             onClick={() =>
               go({ name: "work", mode: view?.name === "work" ? view.mode : "board" })

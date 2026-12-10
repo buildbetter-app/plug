@@ -37,7 +37,7 @@ export function editDraft(draft: Draft, text: string, caret: number): Draft {
 
 export function mentionAt(draft: Draft, caret: number) {
   const match = /(?:^|[\s([{])@([^@\n]{0,100})$/u.exec(draft.text.slice(0, caret));
-  if (!match) return;
+  if (!match || /^\s/.test(match[1])) return;
   const start = caret - match[1].length - 1;
   if (draft.mentions.some((m) => start >= m.start && start < m.end)) return;
   return { start, query: match[1] };

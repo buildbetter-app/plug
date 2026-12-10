@@ -45,7 +45,7 @@ export async function readProjectContents(client: PlugClient, graph: Graph, proj
   }
   const ofKind = (kind: string) => sources(members, kind).map(id => nodes.get(id)!);
   const work = ofKind("in_project");
-  if (work.some(n => !["milestone", "task"].includes(n.node_type))) throw new Error("This project contains a protected work item. Archive it instead.");
+  if (work.some(n => !["milestone", "task"].includes(n.node_type))) throw new Error("This project contains a protected item. Archive it instead.");
   const milestones = work.filter(n => n.node_type === "milestone");
   const threads = sources(incoming.edges, "discusses");
   const [commentEdges, milestoneTasks] = await Promise.all([

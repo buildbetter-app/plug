@@ -24,6 +24,7 @@ import {
   related,
   relTime,
   touchedAt,
+  typeLabel,
   type Graph,
 } from "../model";
 import type { ProjectTab } from "../route";
@@ -178,7 +179,7 @@ function MilestoneRow({ node, open }: { node: GraphNode; open: () => void }) {
   const due = new Date(Number(node.fields.due_at_ms));
   return (
     <article className="milestone-row-card">
-      <button type="button" className="milestone-link" onClick={open} aria-label={"View work for " + name}>
+      <button type="button" className="milestone-link" onClick={open} aria-label={"View " + typeLabel(graph.ontology, "task").toLowerCase() + "s for " + name}>
         <span className="milestone-top">
           <span className="milestone-id-title">
             {code && (
@@ -252,6 +253,8 @@ function projectTasks(graph: Graph, id: string, descendants: boolean) {
 function OverviewBody({ node, openProject }: { node: GraphNode; openProject: OpenProject }) {
   const { graph, create, inspect } = useWork();
   const [include, setInclude] = useState(false);
+  const taskLabel = typeLabel(graph.ontology, "task").toLowerCase();
+  const tasksLabel = taskLabel + "s";
   const tasks = useMemo(() => projectTasks(graph, node.id, include), [graph, node.id, include]);
   const milestones = related(graph, node, "in_project", "in")
     .filter((n) => n.node_type === "milestone")
@@ -295,6 +298,7 @@ function OverviewBody({ node, openProject }: { node: GraphNode; openProject: Ope
             <h2 className="section-title">Subprojects</h2>
             <div className="subprojects-row">
               {children.map((child) => {
+                const count = projectTasks(graph, child.id, true).length;
                 const manager =
                   projectManager(graph, child)?.agent ?? related(graph, child, "human_manager")[0];
                 return (
@@ -303,7 +307,7 @@ function OverviewBody({ node, openProject }: { node: GraphNode; openProject: Ope
                     <Health node={child} />
                     <small>
                       {manager && <><Avatar node={manager} size="xs" full /> · </>}
-                      {projectTasks(graph, child.id, true).length} items
+                      {count} {count === 1 ? taskLabel : tasksLabel}
                     </small>
                   </button>
                 );
@@ -323,7 +327,7 @@ function OverviewBody({ node, openProject }: { node: GraphNode; openProject: Ope
         )}
         <section className="section">
           <div className="section-head">
-            <h2 className="section-title">Direct work</h2>
+            <h2 className="section-title">Direct {tasksLabel}</h2>
             <label className="section-meta flex items-center gap-2">
               <input type="checkbox" checked={include} onChange={(e) => setInclude(e.target.checked)} />
               Include subprojects
@@ -340,14 +344,14 @@ function OverviewBody({ node, openProject }: { node: GraphNode; openProject: Ope
               {nameOf(t)}
             </button>
           ))}
-          {!tasks.length && <p className="section-meta">No work items yet.</p>}
+          {!tasks.length && <p className="section-meta">No {tasksLabel} yet.</p>}
           <Button
             variant="link"
             size="xs"
             className="justify-self-start self-start"
             onClick={() => openProject(node.id, "work")}
           >
-            View work <ChevronRight />
+            View {tasksLabel} <ChevronRight />
           </Button>
         </section>
       </div>
@@ -399,7 +403,7 @@ export default function ProjectOverview({
         <TabsList className="tab-bar" aria-label="Project sections">
           {tabs.map((t) => (
             <TabsTrigger className="tab-btn" key={t} value={t}>
-              {humanize(t)}
+              {t === "work" ? typeLabel(graph.ontology, "task") + "s" : humanize(t)}
             </TabsTrigger>
           ))}
         </TabsList>
