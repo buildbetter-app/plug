@@ -74,6 +74,25 @@ it("restores, clamps, adjusts and resets the sidebar width", async () => {
   expect(restored.getAttribute("aria-valuenow")).toBe("268");
 });
 
+it("expands manager chat and restores its custom width without losing the draft", async () => {
+  vi.spyOn(Element.prototype, "clientWidth", "get").mockReturnValue(1000);
+  localStorage.setItem("plug.managerChat.width", "350");
+  const w = await demoWork({ project: "runtime" });
+  renderWork(w, <ProjectOverview node={w.graph.byId.get("runtime")!} tab="overview" openProject={vi.fn()} />);
+  const rail = within(screen.getByRole("complementary", { name: "Manager chat" }));
+  const handle = rail.getByRole("separator", { name: "Resize manager chat" });
+  const draft = rail.getByRole("textbox", { name: "Project message" });
+  fireEvent.change(draft, { target: { value: "A draft for the manager" } });
+  fireEvent.keyDown(handle, { key: "ArrowLeft" });
+  expect(handle.getAttribute("aria-valuenow")).toBe("366");
+  fireEvent.click(rail.getByRole("button", { name: "Expand manager chat" }));
+  expect(handle.getAttribute("aria-valuenow")).toBe(handle.getAttribute("aria-valuemax"));
+  fireEvent.click(rail.getByRole("button", { name: "Restore manager chat width" }));
+  expect(handle.getAttribute("aria-valuenow")).toBe("366");
+  expect((draft as HTMLTextAreaElement).value).toBe("A draft for the manager");
+  localStorage.removeItem("plug.managerChat.width");
+});
+
 it("opens naturally sorted milestones and shows inherited manager and status fallback", async () => {
   const w = await demoWork({ project: "identity" });
   const project = w.graph.byId.get("identity")!;

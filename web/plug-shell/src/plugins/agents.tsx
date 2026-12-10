@@ -176,11 +176,11 @@ export function useDiscussionChannel(target: GraphNode, managerChat: boolean) {
   const checking = enabled && (!discovery || (selected && providers.length > 0 && !lookup));
   const uncertain = discovery?.error || lookup?.error;
   const panel = (managerChat || enabled) && (
-    <div className="grid gap-1.5">
+    <div className="grid min-w-0 grid-cols-1 gap-1.5">
       {enabled && providers.length > 0 && (
         <div className="flex items-center gap-1.5">
           <AgentPresenceDot presence={presence?.presence} />
-          <PrincipalPicker label="Message target" className="max-w-full text-xs" value={staleSelection ? "plug-only" : value}
+          <PrincipalPicker label="Message target" className="shrink text-xs" value={staleSelection ? "plug-only" : value}
             onChange={id => setSelection({ target: target.id, value: id })} options={[
               { id: "", name: manager ? nameOf(manager) : "Default route", node: manager, avatar: !!manager,
                 label: "To: " + (manager ? nameOf(manager) : "Default route") + (!value && presence ? " (" + presenceLabel(presence.presence) + ")" : "") },
