@@ -392,11 +392,13 @@ export function seed() {
       _surface: type("Surface", {}),
     },
     plugins: {
+      "plug.subscriptions": { anchor_edges: ["in_thread", "discusses", "in_milestone", "in_project", "parent_project"] },
       "std.obligations": {
+        requirements: [{ mode: "must_be_satisfied", policy_key: "human_decision", node_types: ["task"], applies_when: 'node.fields.kind == "decision"' }],
         policies: {
           prod_release_go: { require_human_presence: true },
           security_signoff: { require_human_presence: true },
-          human_decision: { require_human_presence: false },
+          human_decision: { require_human_presence: false, dismiss_reasons: ["proceeded_without_answer", "no_longer_needed", "superseded", "duplicate"] },
           ship_go: { require_human_presence: false },
         },
       },

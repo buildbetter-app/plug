@@ -175,3 +175,119 @@ async fn guards_see_staged_edges_and_can_protect_deletions() {
         Some("Keep the owner link.")
     );
 }
+
+#[tokio::test]
+async fn project_depth_is_eight_parent_edges_and_archived_projects_refuse_new_links() {
+    use plug_std_cel::CelAuthorizationPlugin;
+    let mut doc = ontology(json!({
+        "before_commit":[{
+            "id":"depth","node_types":["record"],
+            "validate":"node == null || ancestors(node.id, ['parent_project'], 9).size() <= 8",
+            "recheck":{"edge_sources":["parent_project"],"incoming":{"kind":"parent_project","max_depth":9}}
+        }],
+        "policies":[{"id":"allow","effect":"permit","when":"true"},
+            {"id":"archived_parent","effect":"forbid","when":"action == 'link_edge' && edge.kind == 'parent_project' && node_get(edge.to.value).fields.archived == true"}]
+    }));
+    doc.edge_types.insert(
+        "parent_project".into(),
+        EdgeTypeDef {
+            acyclic: true,
+            max_out: Some(1),
+            ..Default::default()
+        },
+    );
+    let k = kernel(Arc::new(CelAuthorizationPlugin::default()));
+    k.create_space(&admin(), space(), doc, None).await.unwrap();
+    let created = apply(
+        &k,
+        &admin(),
+        (0..12).map(|_| create(json!({"archived":false}))).collect(),
+    )
+    .await
+    .unwrap();
+    let ids: Vec<_> = created
+        .results
+        .iter()
+        .map(|op| op.node_id.unwrap())
+        .collect();
+    let parent = |child: usize, parent: usize| Op::LinkEdge {
+        from: NodeRef::Id(ids[child]),
+        kind: "parent_project".into(),
+        to: EndpointInput::Local(NodeRef::Id(ids[parent])),
+        props: JsonMap::new(),
+    };
+    let unlink = |child: usize, parent: usize| Op::UnlinkEdge {
+        from: NodeRef::Id(ids[child]),
+        kind: "parent_project".into(),
+        to: EndpointInput::Local(NodeRef::Id(ids[parent])),
+    };
+    // Root through seven edges, then exactly eight, all legal.
+    apply(&k, &admin(), (1..=7).map(|i| parent(i, i - 1)).collect())
+        .await
+        .unwrap();
+    apply(&k, &admin(), vec![parent(8, 7)]).await.unwrap();
+    assert_eq!(
+        apply(&k, &admin(), vec![parent(9, 8)])
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::OntologyViolation
+    );
+    // Moving node 2 under a three-edge path is legal for 2 and its immediate
+    // child, but would put the untouched leaf (8) at depth ten.
+    apply(
+        &k,
+        &admin(),
+        vec![parent(9, 0), parent(10, 9), parent(11, 10)],
+    )
+    .await
+    .unwrap();
+    let err = apply(&k, &admin(), vec![unlink(2, 1), parent(2, 11)])
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::OntologyViolation);
+    let reader = k.storage().snapshot(&space()).await.unwrap();
+    assert!(
+        reader
+            .has_edge(ids[2], &"parent_project".into(), &Endpoint::Local(ids[1]))
+            .await
+            .unwrap()
+    );
+    assert!(
+        !reader
+            .has_edge(ids[2], &"parent_project".into(), &Endpoint::Local(ids[11]))
+            .await
+            .unwrap()
+    );
+    // Archiving an existing parent and editing an existing child remain legal.
+    apply(&k, &admin(), vec![patch(ids[1], json!({"archived":true}))])
+        .await
+        .unwrap();
+    apply(
+        &k,
+        &admin(),
+        vec![patch(ids[2], json!({"title":"existing child"}))],
+    )
+    .await
+    .unwrap();
+    let err = apply(&k, &admin(), vec![unlink(11, 10), parent(11, 1)])
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::Forbidden);
+    // The archived flag is read from the final overlay on same-transaction writes.
+    assert_eq!(
+        apply(
+            &k,
+            &admin(),
+            vec![
+                patch(ids[0], json!({"archived":true})),
+                unlink(11, 10),
+                parent(11, 0)
+            ]
+        )
+        .await
+        .unwrap_err()
+        .code,
+        ErrorCode::Forbidden
+    );
+}

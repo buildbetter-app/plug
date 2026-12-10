@@ -6,10 +6,6 @@ import type {
   DemoTransport,
   Fields,
   LiveStatus,
-  PaseoAgentInfo,
-  PaseoDeliverPayload,
-  PaseoDeliveryReceipt,
-  PaseoRouteInfo,
   PolicyGuide,
   PresenceTarget,
   RpcMethods,
@@ -224,54 +220,8 @@ export class PlugClient {
     );
   }
   plugins() {
-    return this.demo ? Promise.resolve({ plugins: [] as string[] }) :
+    return this.demo ? Promise.resolve({ plugins: ["plug.agents", "plug.subscriptions"] }) :
       this.json<{ plugins: string[] }>(this.base + "/plugins", undefined, AbortSignal.timeout(6000));
-  }
-  paseoAgents() {
-    if (this.demo)
-      return Promise.resolve<{ available: boolean; agents: PaseoAgentInfo[]; error?: string }>({
-        available: false,
-        agents: [],
-      });
-    return this.json<{ available: boolean; agents: PaseoAgentInfo[]; error?: string }>(
-      this.base + "/plugins/paseo.bridge/agents",
-      undefined,
-      AbortSignal.timeout(10000),
-    );
-  }
-  paseoTarget(id: string, kind: "project" | "target") {
-    return this.json<PaseoRouteInfo>(
-      this.base + "/plugins/paseo.bridge/" + kind + "/" + encodeURIComponent(id),
-      undefined, AbortSignal.timeout(10000),
-    );
-  }
-  paseoRoute(obligationId: string) {
-    if (this.demo)
-      return Promise.resolve<PaseoRouteInfo>({
-        available: false,
-        resolution: {
-          status: "unbound",
-          source: "none",
-          fallback_used: false,
-          reason: "Demo mode — Paseo live routing is inactive.",
-        },
-        deliveries: [],
-        live_agents: [],
-      });
-    return this.json<PaseoRouteInfo>(
-      this.base + "/plugins/paseo.bridge/route/" + encodeURIComponent(obligationId),
-      undefined,
-      AbortSignal.timeout(10000),
-    );
-  }
-  paseoDeliver(payload: PaseoDeliverPayload) {
-    if (this.demo)
-      return Promise.reject(new PlugError("Paseo delivery is disabled in demo mode", "demo"));
-    return this.json<{ receipt: PaseoDeliveryReceipt }>(
-      this.base + "/plugins/paseo.bridge/deliver",
-      payload,
-      AbortSignal.timeout(20000),
-    );
   }
   explainDecision(obligationId: string, refresh = false) {
     if (this.demo)

@@ -12,6 +12,11 @@ use sqlx::postgres::PgPoolOptions;
 use sqlx::{PgPool, Postgres, Row, Transaction};
 use tokio::sync::Mutex;
 
+const HISTORY_ASC: &str = "SELECT entry_json, redacted FROM revisions
+    WHERE space_id = $1 AND rev > $2 ORDER BY rev ASC LIMIT $3";
+const HISTORY_DESC: &str = "SELECT entry_json, redacted FROM revisions
+    WHERE space_id = $1 AND rev <= $2 ORDER BY rev DESC LIMIT $3";
+
 const SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS spaces (
     space_id            TEXT PRIMARY KEY,
@@ -563,17 +568,34 @@ impl StorageReader for PgSnapshotReader {
         after_rev: Revision,
         limit: usize,
     ) -> Result<Vec<CommittedEntry>, StorageError> {
+        self.history_range(HISTORY_ASC, after_rev.0, limit).await
+    }
+
+    async fn scan_revisions_desc(
+        &self,
+        before_rev: Option<Revision>,
+        limit: usize,
+    ) -> Result<Vec<CommittedEntry>, StorageError> {
+        let upper = before_rev.map_or(u64::MAX, |r| r.0.saturating_sub(1));
+        self.history_range(HISTORY_DESC, upper, limit).await
+    }
+}
+
+impl PgSnapshotReader {
+    async fn history_range(
+        &self,
+        sql: &'static str,
+        bound: u64,
+        limit: usize,
+    ) -> Result<Vec<CommittedEntry>, StorageError> {
         let mut tx = self.tx.lock().await;
-        let rows = sqlx::query(
-            "SELECT entry_json, redacted FROM revisions \
-             WHERE space_id = $1 AND rev > $2 ORDER BY rev ASC LIMIT $3",
-        )
-        .bind(self.space_id.as_str())
-        .bind(after_rev.0 as i64)
-        .bind(limit as i64)
-        .fetch_all(&mut **tx)
-        .await
-        .map_err(map_sqlx_err)?;
+        let rows = sqlx::query(sql)
+            .bind(self.space_id.as_str())
+            .bind(i64::try_from(bound).unwrap_or(i64::MAX))
+            .bind(i64::try_from(limit).unwrap_or(i64::MAX))
+            .fetch_all(&mut **tx)
+            .await
+            .map_err(map_sqlx_err)?;
         let mut out = Vec::with_capacity(rows.len());
         for r in rows {
             let val: serde_json::Value = r.get("entry_json");

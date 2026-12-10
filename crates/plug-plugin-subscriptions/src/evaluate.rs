@@ -22,6 +22,10 @@ impl Event {
             ("event".into(), json!(self.name)),
             ("node".into(), node_value(&self.node)),
             ("before".into(), self.before.clone()),
+            (
+                "creator_principal_id".into(),
+                json!(self.node.created_by.as_str().strip_prefix("node:")),
+            ),
             ("edge".into(), self.edge.clone()),
             ("changed_fields".into(), json!(self.changed)),
             ("commit".into(), commit),
@@ -82,11 +86,19 @@ pub async fn events(r: &dyn StorageReader, entry: &CommittedEntry) -> Result<Vec
         let Some(e) = d.after.as_ref().or(d.before.as_ref()) else {
             continue;
         };
-        let Some(n) = r.get_node(e.from).await? else {
+        let endpoint = |id| {
+            entry
+                .node_diffs
+                .iter()
+                .find(|d| d.node_id == id && d.after.is_none())
+                .and_then(|d| d.before.clone())
+        };
+        let Some(n) = r.get_node(e.from).await?.or_else(|| endpoint(e.from)) else {
             continue;
         };
         if let Endpoint::Local(id) = e.to
             && r.get_node(id).await?.is_none()
+            && endpoint(id).is_none()
         {
             continue;
         }

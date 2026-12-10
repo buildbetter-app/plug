@@ -381,3 +381,49 @@ fn supplied_ontology_state_actions_and_file_bytes_survive_cli_import() {
     );
     assert_eq!(std::fs::read(&target).unwrap(), db);
 }
+
+#[tokio::test]
+async fn closed_decision_replays_without_fabricating_approval_and_restores_v6() {
+    let mut raw = fixture().json().clone();
+    let decision = raw["items"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|i| i["id"] == "d")
+        .unwrap();
+    decision["status"] = json!("closed");
+    let source = Snapshot::parse(raw).unwrap();
+    let tmp = tempdir().unwrap();
+    let k = open(&tmp.path().join("legacy.sqlite")).await;
+    let id = space();
+    let doc = default_ontology();
+    for _ in 0..2 {
+        let report = migrate(&source, &k, &id, &doc, &options()).await.unwrap();
+        assert!(report.ok, "{:?}", report.mismatches);
+        let reader = k.storage().snapshot(&id).await.unwrap();
+        let rev = reader.space_meta().await.unwrap().ontology_rev;
+        assert_eq!(reader.get_ontology(rev).await.unwrap().unwrap(), doc);
+        let tasks = reader
+            .scan_nodes(Some(&"task".into()), None, 128)
+            .await
+            .unwrap();
+        let decision = tasks
+            .iter()
+            .find(|n| n.fields.get("legacy_id") == Some(&json!("d")))
+            .unwrap();
+        assert_eq!(decision.fields["state"], "done");
+        let gates = reader
+            .list_edges_out(decision.id, Some(&"_requires".into()))
+            .await
+            .unwrap();
+        for gate in gates {
+            let plug_model::Endpoint::Local(to) = gate.to else {
+                panic!("expected local target")
+            };
+            assert_eq!(
+                reader.get_node(to).await.unwrap().unwrap().fields["status"],
+                "pending"
+            );
+        }
+    }
+}

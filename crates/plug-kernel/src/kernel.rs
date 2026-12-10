@@ -582,6 +582,29 @@ impl Kernel {
         })
     }
 
+    pub async fn query_history(
+        &self,
+        actor: &ActorContext,
+        space_id: &SpaceId,
+        query: crate::HistoryQuery,
+    ) -> Result<crate::HistoryQueryResult, ApiError> {
+        let reader = self.authorized_snapshot(actor, space_id).await?;
+        if query.include_empty {
+            run_authorization_chain(
+                &self.authorization_plugins,
+                space_id,
+                actor,
+                AuthorizationAction::SpaceAdmin,
+                AuthorizationResource::Space,
+                reader.inner.as_ref(),
+                self.clock.now_ms(),
+                false,
+            )
+            .await?;
+        }
+        crate::activity::query(&reader, &query).await
+    }
+
     pub async fn history(
         &self,
         actor: &ActorContext,
@@ -1832,6 +1855,7 @@ impl Kernel {
                 reader: &overlay,
                 plugin_id: plugin.manifest().plugin_id,
                 node_diffs: &node_diffs,
+                edge_diffs: &rev_edge_diffs,
                 added_edges: &added_edges,
                 removed_edges: &removed_edges,
             };

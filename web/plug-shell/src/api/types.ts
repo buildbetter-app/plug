@@ -166,6 +166,7 @@ export interface Spec {
 }
 export type Op =
   | { op: "create_node"; node_type: string; temp_key?: string; fields: Fields }
+  | { op: "delete_node"; target: string }
   | { op: "patch_node"; target: string; fields: Fields }
   | {
       op: "link_edge" | "unlink_edge";
@@ -206,7 +207,37 @@ export interface CommittedEntry {
   }[];
   edge_diffs: { before: Edge | null; after: Edge | null }[];
 }
+export type ActivityChange =
+  | { kind: string; op: "created" | "deleted" | "updated"; node_id: string; node_type: string; changed_fields: string[] }
+  | { kind: string; op: "linked" | "unlinked" | "updated"; from: string; edge_kind: string; to: Edge["to"]; changed_props: string[] };
+
+export interface ActivityEntry {
+  rev: number;
+  ontology_rev: number;
+  actor_id: string;
+  timestamp_ms: number;
+  changes: ActivityChange[];
+  changes_truncated: number;
+}
+export interface ActivityQuery {
+  include_empty?: boolean;
+  before_rev?: number;
+  limit?: number;
+  kinds?: string[];
+  node_ids?: string[];
+  within?: { root: string; edges: string[]; max_depth: number };
+  actor_ids?: string[];
+}
+export interface ActivityPage {
+  incarnation: string;
+  head_rev: number;
+  entries: ActivityEntry[];
+  next_before_rev: number | null;
+  scan_limit_reached: boolean;
+}
+
 export interface RpcMethods {
+  "history.query": [ActivityQuery, ActivityPage];
   "space.create": [
     {
       space_id?: string;
@@ -269,66 +300,6 @@ export interface RpcMethods {
   "rail.plan": [{ candidate_ontology: Ontology }, Plan];
   "rail.apply": [{ plan: Plan; idempotency_key?: string }, Commit];
   "plugin.query": [{ plugin_id: string; name: string; params: Fields }, unknown];
-}
-export interface PaseoAgentInfo {
-  id: string;
-  shortId: string;
-  name: string;
-  provider: string;
-  status: string;
-  cwd: string;
-  workspaceId?: string | null;
-  workspaceTitle?: string | null;
-  background?: boolean;
-  labels?: Record<string, string>;
-}
-export interface ResponderResolution {
-  status: "live" | "unreachable" | "unbound" | string;
-  source: "task_assignee" | "obligation_creator" | "project_coordinator" | "none" | string;
-  agent_node_id?: string | null;
-  paseo_agent_id?: string | null;
-  agent_name?: string | null;
-  provider?: string | null;
-  paseo_status?: string | null;
-  workspace_id?: string | null;
-  workspace_title?: string | null;
-  cwd?: string | null;
-  fallback_used: boolean;
-  reason: string;
-}
-export interface PaseoDeliveryReceipt {
-  id: string;
-  space_id: string;
-  obligation_id?: string | null;
-  target_node_id: string;
-  paseo_agent_id: string;
-  agent_name: string;
-  event_kind: string;
-  status: "sent" | "failed" | string;
-  delivered_at_ms: number;
-  message_preview: string;
-  error?: string | null;
-}
-export interface PaseoRouteInfo {
-  available: boolean;
-  error?: string | null;
-  resolution: ResponderResolution;
-  deliveries: PaseoDeliveryReceipt[];
-  live_agents: PaseoAgentInfo[];
-  project_agents?: ResponderResolution[];
-  inherited_from_project_name?: string | null;
-}
-export interface PaseoDeliverPayload {
-  paseo_agent_id: string;
-  event_kind: "decision_attested" | "ask_agent" | "project_message" | "agent_message";
-  message?: string;
-  thread_id?: string;
-  obligation_id?: string;
-  target_node_id: string;
-  decision_label?: string;
-  response?: Fields;
-  note?: string;
-  question?: string;
 }
 export interface DecisionExplanation {
   summary: string;

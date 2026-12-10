@@ -351,3 +351,108 @@ async fn mixed_edge_ancestry_is_breadth_first_and_cycle_safe() {
         assert!(CelEvaluator.eval_value(expr, &ctx).await.is_err());
     }
 }
+
+#[test]
+fn prospective_predicates_are_node_local() {
+    use plug_std_cel::NodePredicateEvaluator;
+    for valid in [
+        "true",
+        "has(node.fields.kind) && node.fields.kind == 'decision'",
+        "node.fields.kinds.exists(k, k == 'decision')",
+    ] {
+        NodePredicateEvaluator.validate_expr(valid).unwrap();
+    }
+    for bad in [
+        "node_get(node.id).fields.ready",
+        "actor.id == node.created_by",
+        "now_ms > 0",
+        "before.fields.done",
+        "node.",
+    ] {
+        assert!(NodePredicateEvaluator.validate_expr(bad).is_err(), "{bad}");
+    }
+}
+
+#[tokio::test]
+async fn obligation_helpers_agree_on_mixed_gates_replacements_and_stale_responses() {
+    let k = initialized(ontology(json!({}))).await;
+    let base = k.storage().snapshot(&space()).await.unwrap();
+    let target = NodeId::parse("task").unwrap();
+    let get_id = |i: usize| NodeId::parse(format!("g{i}")).unwrap();
+    // A number denotes a dismissed predecessor with an explicit pointer to that gate.
+    for (states, expected) in [
+        (vec![], false),
+        (vec!["dismissed"], false),
+        (vec!["satisfied"], true),
+        (vec!["satisfied", "dismissed"], false),
+        (vec!["satisfied", "pending"], false),
+        (vec!["satisfied", "vetoed"], false),
+        (vec!["1", "pending"], false),
+        (vec!["1", "satisfied"], true),
+        (vec!["1", "2", "satisfied", "satisfied"], true),
+        (vec!["1", "0", "satisfied"], false),
+        (vec!["9", "satisfied"], false),
+        (vec!["2", "2", "satisfied"], false),
+        (vec!["1", "other-policy", "satisfied"], false),
+    ] {
+        let mut overlay = OverlayReader::new(base.as_ref());
+        for (i, state) in states.iter().enumerate() {
+            let id = get_id(i);
+            let mut fields =
+                json!({"target_node_id":target, "policy_key":"review", "status":state});
+            if let Ok(next) = state.parse::<usize>() {
+                fields["status"] = json!("dismissed");
+                fields["dismiss_reason"] = json!("superseded");
+                fields["superseded_by"] = json!(get_id(next));
+            } else if *state == "other-policy" {
+                fields["policy_key"] = json!("other");
+                fields["status"] = json!("satisfied");
+            } else if *state == "satisfied" {
+                fields["resolved_response"] = json!("approved");
+            }
+            overlay.stage_put_node(Node {
+                id,
+                space_id: space(),
+                node_type: "_obligation".into(),
+                fields: fields.as_object().unwrap().clone(),
+                rev: Revision(1),
+                created_at_ms: 1,
+                updated_at_ms: 1,
+                created_by: admin().id,
+            });
+            overlay.stage_put_edge(Edge {
+                kind: "_requires".into(),
+                ..edge(target, id)
+            });
+        }
+        let ctx = ExprEvalCtx {
+            actor: &admin(),
+            space_id: &space(),
+            now_ms: 5,
+            ontology: None,
+            reader: &overlay,
+            vars: BTreeMap::from([("t".into(), json!(target))]),
+        };
+        assert_eq!(
+            CelEvaluator
+                .eval_bool("obligation_satisfied(t,'review')", &ctx)
+                .await
+                .unwrap(),
+            expected,
+            "{states:?}"
+        );
+        let response = CelEvaluator
+            .eval_value("obligation_response(t,'review')", &ctx)
+            .await
+            .unwrap();
+        assert_eq!(
+            response,
+            if expected {
+                json!("approved")
+            } else {
+                Value::Null
+            },
+            "{states:?}"
+        );
+    }
+}

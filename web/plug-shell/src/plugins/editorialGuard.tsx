@@ -1,5 +1,6 @@
+import { usePluginQuery } from "./agents";
 import { useState } from "react";
-import { Info, Sparkles } from "lucide-react";
+import { Info, FileText } from "lucide-react";
 import { PlugError } from "../api/plugClient";
 import type { DecisionExplanation } from "../api/types";
 import { Button } from "../components/ui/button";
@@ -37,8 +38,8 @@ export function useEditorialExplanation(id: string, inline: boolean) {
         disabled={busy}
         onClick={() => void request()}
       >
-        <Sparkles className={cn("size-3.5", busy && "animate-pulse")} />
-        {busy ? "Explaining…" : explain ? "Refresh summary" : "Explain for me"}
+        <FileText className={cn("size-3.5 text-muted-foreground", busy && "animate-pulse")} />
+        {busy ? "Explaining…" : explain ? "Refresh summary" : "Plain-English summary"}
       </Button>
     ),
     summary: (
@@ -52,7 +53,7 @@ export function useEditorialExplanation(id: string, inline: boolean) {
           <div className="grid min-w-0 grid-cols-1 gap-3 rounded-lg border border-border bg-card/80 px-4 py-3.5">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <span className="flex items-center gap-1.5 text-[11px] font-semibold tracking-[0.06em] text-muted-foreground uppercase">
-                <Sparkles className="size-3.5 text-attention" />
+                <FileText className="size-3.5 text-muted-foreground" />
                 Plain-English brief
               </span>
               <span className="text-[11px] text-muted-foreground">
@@ -117,4 +118,20 @@ export function useEditorialExplanation(id: string, inline: boolean) {
       </>
     ),
   };
+}
+
+export function EditorialRejectionsNotice() {
+  const { graph, inspect } = useWork();
+  const data = usePluginQuery<{ rejections: { target_id: string; summary: string; at_ms: number }[] }>(
+    "editorial.guard", "rejections",
+  )?.data;
+  if (!data?.rejections.length) return null;
+  return <details className="border-b border-border bg-muted/30 px-3 py-2 text-xs text-muted-foreground">
+    <summary className="cursor-pointer">Recent rejected decision requests ({data.rejections.length})</summary>
+    <ul className="mt-2 grid gap-1">{data.rejections.map((row, i) => {
+      const target = graph.byId.get(row.target_id);
+      return <li key={row.at_ms + ":" + i}>{row.summary} {target &&
+        <Button size="xs" variant="link" onClick={() => inspect(target)}>View target</Button>}</li>;
+    })}</ul>
+  </details>;
 }

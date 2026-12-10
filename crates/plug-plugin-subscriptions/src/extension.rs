@@ -11,7 +11,7 @@ impl PluginExtension for SubscriptionsPlugin {
         ctx: &plug_net::PluginSkillContext<'_>,
     ) -> Vec<plug_plugin_api::SkillFragment> {
         let mut body = String::from(
-            "Inspect subscriptions with `plug subscription list`. Preview a matching rule with `plug subscription test`, then register it with `plug subscription subscribe --params JSON`. Read coalesced notifications with `plug subscription inbox` and acknowledge a notification with `plug subscription ack ID`.",
+            "Inspect subscriptions with `plug subscription list`. The list includes paused watches by default. Query list with include_paused=false for active watches. Preview a matching rule with `plug subscription test`, then register it with `plug subscription subscribe --params JSON`. Read coalesced notifications with `plug subscription inbox` and acknowledge a notification with `plug subscription ack ID`.",
         );
         if let Ok(settings) = Settings::read(ctx.ontology) {
             for rule in settings.implied {
@@ -41,12 +41,17 @@ impl PluginExtension for SubscriptionsPlugin {
         for (key, v) in c.query {
             p[key.as_str()] = if key == "limit" {
                 json!(v.parse::<usize>().map_err(|_| invalid("invalid limit"))?)
+            } else if key == "include_paused" {
+                json!(
+                    v.parse::<bool>()
+                        .map_err(|_| invalid("invalid include_paused"))?
+                )
             } else {
                 Value::String(v)
             };
         }
         match (post, name) {
-            (false, "list" | "deliveries" | "inbox") | (true, "test") => {
+            (false, "list" | "rules" | "explain" | "deliveries" | "inbox") | (true, "test") => {
                 self.query(PluginQueryContext {
                     catalog: c.catalog,
                     kernel: c.kernel,
@@ -114,9 +119,19 @@ impl PluginExtension for SubscriptionsPlugin {
             .transpose()
             .map_err(|_| invalid("invalid subscriber_id"))?;
         let permitted = |id: NodeId| (own == Some(id) || all) && requested.is_none_or(|r| r == id);
+        let include_paused = p
+            .get("include_paused")
+            .map(|v| {
+                v.as_bool()
+                    .ok_or_else(|| invalid("include_paused must be boolean"))
+            })
+            .transpose()?
+            .unwrap_or(true);
         match c.name {
+            "rules" => Ok(audit::rules(&cfg, &state, permitted)),
+            "explain" => audit::explain(self, &c, &view, &cfg, &state, all, now).await,
             "list" => Ok(
-                json!({"subscriptions":state.subscriptions.values().filter(|d|!d.def.paused && permitted(d.def.subscriber_id)).map(|d|&d.def).collect::<Vec<_>>()}),
+                json!({"subscriptions":state.subscriptions.values().filter(|d|(include_paused || !d.def.paused) && permitted(d.def.subscriber_id)).map(|d|&d.def).collect::<Vec<_>>()}),
             ),
             "inbox" => {
                 let own = own.ok_or_else(denied)?;
@@ -132,9 +147,22 @@ impl PluginExtension for SubscriptionsPlugin {
                 let mut cursor = after;
                 for b in pending {
                     cursor = b.inbox_seq;
-                    if b.visible(&view).await? {
+                    let mut context_visible = true;
+                    for id in b
+                        .request
+                        .anchor
+                        .into_iter()
+                        .chain(b.thread_id)
+                        .chain(b.request.reply.as_ref().map(|r| r.node_id))
+                    {
+                        if !b.request.node_ids.contains(&id) && view.get_node(id).await?.is_none() {
+                            context_visible = false;
+                            break;
+                        }
+                    }
+                    if context_visible && b.visible(&view).await? {
                         let mut items = Vec::new();
-                        for (rev, name) in &b.items {
+                        for (i, (rev, name)) in b.items.iter().enumerate() {
                             let history = view
                                 .scan_revisions(Revision(rev.0.saturating_sub(1)), 1)
                                 .await?;
@@ -143,7 +171,10 @@ impl PluginExtension for SubscriptionsPlugin {
                             {
                                 for event in evaluate::events(&view, entry).await? {
                                     if event.name == name
-                                        && b.request.node_ids.contains(&event.node.id)
+                                        && b.sources.get(i).map_or_else(
+                                            || b.request.node_ids.contains(&event.node.id),
+                                            |id| *id == event.node.id,
+                                        )
                                     {
                                         items.push(event.vars(entry, Value::Null));
                                         break;
@@ -164,9 +195,7 @@ impl PluginExtension for SubscriptionsPlugin {
                 }
                 Ok(json!({"after":cursor,"deliveries":rows}))
             }
-            "deliveries" => Ok(
-                json!({"deliveries":state.receipts.iter().rev().filter(|d|permitted(d.subscriber_id) && p.get("subscription_id").and_then(Value::as_str).is_none_or(|id|id==d.subscription_id)).take(limit).collect::<Vec<_>>()}),
-            ),
+            "deliveries" => audit::deliveries(&c, &view, &state, all, limit, now).await,
             _ => Err(ApiError::new(
                 ErrorCode::NotFound,
                 "unknown subscription query",

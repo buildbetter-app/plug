@@ -205,64 +205,22 @@ it("renders authenticated blob images and blocks remote and malformed images", a
   expect(download.mock.calls).toEqual([[digest]]);
 });
 
-it("records a manager chat before notifying a different live agent", async () => {
-  const w = await demoWork({ plugins: ["paseo.bridge"], project: "surfaces" });
+it("addresses a manager-chat comment through std.threads and reads its subscription delivery", async () => {
+  const w = await demoWork({ plugins: ["plug.agents", "plug.subscriptions"], project: "surfaces" });
+  const command = vi.spyOn(w.client, "command");
   const node = w.graph.byId.get("surfaces")!;
-  const agents = ["a", "b"].map((id) => ({
-    id,
-    shortId: id,
-    name: "Agent " + id,
-    provider: "test",
-    status: "idle",
-    cwd: "",
-    workspaceTitle: "Shell",
-  }));
-  vi.spyOn(w.client, "paseoTarget").mockResolvedValue({
-    available: true,
-    live_agents: agents,
-    deliveries: [],
-    resolution: {
-      status: "live",
-      source: "project_coordinator",
-      paseo_agent_id: "a",
-      fallback_used: false,
-      reason: "",
-    },
-  });
-  const send = vi.spyOn(w.client, "paseoDeliver").mockImplementation(async (payload) => {
-    const discussion = await fetchDiscussion(w.client, node.id);
-    expect(discussion.threads[0].fields.anchor).toEqual({ role: "manager_chat" });
-    expect(discussion.latest[0].comment.fields.body).toBe("Review this");
-    return {
-      receipt: {
-        id: "receipt",
-        space_id: "demo",
-        target_node_id: node.id,
-        paseo_agent_id: payload.paseo_agent_id,
-        agent_name: "B",
-        event_kind: "ask_agent",
-        status: "sent",
-        delivered_at_ms: 1,
-        message_preview: "",
-      },
-    };
-  });
   renderWork(w, <ProjectOverview node={node} tab="overview" openProject={vi.fn()} />);
-  const select = await screen.findByRole("button", { name: /^Message target Agent a/ });
-  fireEvent.keyDown(select, { key: "ArrowDown" });
-  const targets = await screen.findAllByRole("menuitemradio");
-  expect(targets.find(o => o.getAttribute("aria-label")?.startsWith("Agent a"))?.getAttribute("aria-checked")).toBe("true");
-  fireEvent.click(targets.find(o => o.getAttribute("aria-label")?.startsWith("Agent b"))!);
-  const composer = screen.getByRole("textbox", { name: "Project message" });
-  fireEvent.change(composer, { target: { value: "Review this" } });
-  fireEvent.click(screen.getByRole("button", { name: "Send" }));
-  expect(await screen.findByText(/Queued in Paseo/)).toBeTruthy();
-  expect(send.mock.calls[0][0]).toMatchObject({
-    paseo_agent_id: "b",
-    event_kind: "project_message",
-    message: "Review this",
-    thread_id: expect.any(String),
-  });
+  const target = await screen.findByRole("button", {name: /^Message target/});
+  fireEvent.keyDown(target, {key: "ArrowDown"});
+  fireEvent.click(await screen.findByRole("menuitemradio", {name: /To: Cody/}));
+  fireEvent.change(screen.getByRole("textbox", {name: "Project message"}), {target: {value: "Review this"}});
+  fireEvent.click(screen.getByRole("button", {name: "Send"}));
+  await screen.findByText("Queued");
+  expect(command).toHaveBeenCalledWith("std.threads", "thread.open", expect.objectContaining({
+    anchor: {role: "manager_chat"}, initial_body: "Review this", to: ["cody"],
+  }), undefined, expect.any(String));
+  const {latest} = await fetchDiscussion(w.client, node.id);
+  expect(latest[0].comment.fields.addressed_to).toEqual(["cody"]);
 });
 
 it("hides deprecated create choices and preserves existing kind labels", async () => {
@@ -315,32 +273,20 @@ it.each([
   });
 });
 
-it("offers directory agents in task discussions when the target route is unavailable", async () => {
-  const w = await demoWork({ plugins: ["paseo.bridge"] });
-  const lookup = vi.spyOn(w.client, "paseoTarget").mockRejectedValue(new Error("Unknown route"));
-  vi.spyOn(w.client, "paseoAgents").mockResolvedValue({
-    available: true,
-    agents: [
-      {
-        id: "peer",
-        shortId: "peer",
-        name: "Peer",
-        provider: "test",
-        status: "idle",
-        workspaceTitle: "QA",
-        cwd: "",
-      },
-      { id: "old", shortId: "old", name: "Old", provider: "test", status: "archived", cwd: "" },
-    ],
-  });
+it("offers bound principals and preserves the composer when agent discovery disappears", async () => {
+  const w = await demoWork({ plugins: ["plug.agents", "plug.subscriptions"] });
   const view = renderWork(w, <Detail node={w.graph.byId.get("issue-148")!} />);
-  const select = await screen.findByRole("button", { name: /^Notify agent in Paseo/ });
-  fireEvent.keyDown(select, { key: "ArrowDown" });
-  expect(lookup).toHaveBeenCalledWith("issue-148", "target");
-  expect(await screen.findByRole("menuitemradio", { name: /Peer · QA/ })).toBeTruthy();
-  expect(screen.queryByRole("menuitemradio", { name: /Old/ })).toBeNull();
+  const select = await screen.findByRole("button", {name: /^Message target/});
+  fireEvent.keyDown(select, {key: "ArrowDown"});
+  expect(await screen.findByRole("menuitemradio", {name: /To: Cody/})).toBeTruthy();
+  fireEvent.click(screen.getByRole("menuitemradio", {name: "Plug discussion only"}));
+  const command = vi.spyOn(w.client, "command");
+  fireEvent.change(screen.getByRole("textbox", {name: "Comment"}), {target: {value: "Discussion only"}});
+  fireEvent.click(screen.getByRole("button", {name: "Send"}));
+  await waitFor(() => expect(command).toHaveBeenCalledWith("std.threads", expect.stringMatching(/^thread\./),
+    expect.objectContaining({to: []}), undefined, expect.any(String)));
   view.rerenderWork({ ...w, plugins: [] });
-  expect(screen.queryByRole("button", { name: /^Notify agent in Paseo/ })).toBeNull();
+  expect(screen.queryByRole("button", { name: /^Message target/ })).toBeNull();
   expect(screen.getByRole("textbox", { name: "Comment" })).toBeTruthy();
 });
 

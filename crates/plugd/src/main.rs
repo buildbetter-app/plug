@@ -201,7 +201,26 @@ async fn run() -> Result<(), Failure> {
         cfg.bearer_verifiers.push(Arc::new(verifier));
     }
     args.extensions.mount(&mut cfg)?;
+    // The standard thread policy uses this server's complete read policy chain.
+    let host = Arc::new(std::sync::OnceLock::<std::sync::Weak<Server>>::new());
+    let reader_host = host.clone();
+    cfg.extra_authorization_plugins
+        .push(Arc::new(plug_std::threads::RecipientReadPolicy::new(
+            move |actor, space| {
+                let app = reader_host.get().and_then(std::sync::Weak::upgrade);
+                async move {
+                    let app = app.ok_or_else(|| {
+                        plug_model::ApiError::new(
+                            plug_model::ErrorCode::InternalError,
+                            "recipient authorization unavailable",
+                        )
+                    })?;
+                    app.kernel().authorized_snapshot(&actor, &space).await
+                }
+            },
+        )));
     let app = Server::new(store, cfg)?;
+    host.set(Arc::downgrade(&app)).expect("new server");
     if let (Some(space), Some(doc)) = (args.bootstrap_space, args.bootstrap_ontology) {
         bootstrap(
             &app,

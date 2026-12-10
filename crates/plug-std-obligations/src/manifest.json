@@ -1,0 +1,113 @@
+{
+  "plugin_id": "std.obligations",
+  "traits": [{
+    "key": "std.obligation_record",
+    "owner_plugin": "std.obligations",
+    "config_schema": {"type": ["object", "null"]},
+    "owned_fields": [
+      "status", "epoch", "resolved_response", "dismiss_reason", "dismiss_note",
+      "dismissed_by", "dismissed_at_ms", "superseded_by"
+    ],
+    "allow_direct_write": false
+  }],
+  "default_node_types": {
+    "_obligation": {
+      "display_name": "Obligation",
+      "compose": [{"trait": "std.obligation_record", "config": {}}],
+      "fields_schema": {
+        "type": "object",
+        "required": ["policy_key", "epoch", "status", "target_node_id"],
+        "properties": {
+          "policy_key": {"type": "string"},
+          "epoch": {"type": "integer", "minimum": 1, "maximum": 18446744073709551615},
+          "status": {"enum": ["pending", "satisfied", "vetoed", "dismissed"]},
+          "sealed_digest": {"type": "string"},
+          "target_node_id": {"type": "string"},
+          "prompt": {"type": "string"},
+          "response_schema": {"type": "object"},
+          "resolved_response": {},
+          "dismiss_reason": {"type": "string"},
+          "dismiss_note": {"type": "string"},
+          "dismissed_by": {"type": "string"},
+          "dismissed_at_ms": {"type": "integer"},
+          "superseded_by": {"type": "string"}
+        }
+      }
+    }
+  },
+  "default_edge_types": {
+    "_requires": {"to_types": ["_obligation"], "on_delete_from": "cascade", "on_delete_to": "detach"},
+    "_attests": {
+      "to_types": ["_obligation"],
+      "props_schema": {
+        "type": "object", "additionalProperties": false,
+        "required": ["epoch", "outcome", "counted_identity", "human_presence_verified", "attested_at_ms"],
+        "properties": {
+          "epoch": {"type": "integer", "minimum": 1, "maximum": 18446744073709551615},
+          "outcome": {"enum": ["approve", "veto"]},
+          "counted_identity": {"type": "string"},
+          "human_presence_verified": {"type": "boolean"},
+          "evidence_uri": {"type": "string"},
+          "response": {},
+          "note": {"type": "string"},
+          "attested_at_ms": {"type": "integer"}
+        }
+      }
+    }
+  },
+  "commands": [
+    {
+      "name": "obligation.open", "description": "Open a pending obligation",
+      "params_schema": {
+        "type": "object", "additionalProperties": false, "required": ["target_id", "policy_key"],
+        "properties": {
+          "target_id": {"type": "string"}, "policy_key": {"type": "string"},
+          "sealed_digest": {"type": "string"}, "prompt": {"type": "string"}, "response_schema": {"type": "object"}
+        }
+      }
+    },
+    {
+      "name": "obligation.attest", "description": "Record a principal's attestation for an epoch",
+      "params_schema": {
+        "type": "object", "additionalProperties": false, "required": ["obligation_id", "expected_epoch", "outcome"],
+        "properties": {
+          "obligation_id": {"type": "string"}, "expected_epoch": {"type": "integer", "minimum": 1},
+          "outcome": {"enum": ["approve", "veto"]}, "evidence_uri": {"type": "string"}, "response": {}, "note": {"type": "string"}
+        }
+      }
+    },
+    {
+      "name": "obligation.new_epoch", "description": "Start a new epoch with no counted attestations",
+      "params_schema": {
+        "type": "object", "additionalProperties": false, "required": ["obligation_id"],
+        "properties": {
+          "obligation_id": {"type": "string"}, "sealed_digest": {"type": "string"},
+          "prompt": {"type": "string"}, "response_schema": {"type": "object"}
+        }
+      }
+    },
+    {
+      "name": "obligation.dismiss", "description": "Dismiss pending obligations without approving",
+      "params_schema": {
+        "type": "object",
+        "$defs": {
+          "item": {
+            "type": "object", "additionalProperties": false, "required": ["obligation_id", "expected_epoch", "reason"],
+            "properties": {
+              "obligation_id": {"type": "string"}, "expected_epoch": {"type": "integer", "minimum": 1},
+              "reason": {"type": "string", "minLength": 1}, "note": {"type": "string"}, "superseded_by": {"type": "string"}
+            },
+            "if": {"properties": {"reason": {"const": "superseded"}}},
+            "then": {"required": ["superseded_by"]},
+            "else": {"not": {"required": ["superseded_by"]}}
+          }
+        },
+        "oneOf": [
+          {"$ref": "#/$defs/item"},
+          {"type": "object", "additionalProperties": false, "required": ["items"],
+           "properties": {"items": {"type": "array", "minItems": 1, "maxItems": 50, "items": {"$ref": "#/$defs/item"}}}}
+        ]
+      }
+    }
+  ]
+}

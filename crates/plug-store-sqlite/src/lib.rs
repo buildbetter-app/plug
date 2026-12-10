@@ -18,6 +18,11 @@ use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, S
 use sqlx::{QueryBuilder, Row, Sqlite, SqliteExecutor, SqlitePool, Transaction};
 use tokio::sync::Mutex;
 
+const HISTORY_ASC: &str = "SELECT entry_json, redacted FROM revisions
+    WHERE space_id = ?1 AND rev > ?2 ORDER BY rev ASC LIMIT ?3";
+const HISTORY_DESC: &str = "SELECT entry_json, redacted FROM revisions
+    WHERE space_id = ?1 AND rev <= ?2 ORDER BY rev DESC LIMIT ?3";
+
 const SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS spaces (
     space_id            TEXT PRIMARY KEY,
@@ -790,19 +795,17 @@ async fn exec_get_idempotency<'e, E: SqliteExecutor<'e>>(
 async fn exec_scan_revisions<'e, E: SqliteExecutor<'e>>(
     exec: E,
     space_id: &SpaceId,
-    after_rev: Revision,
+    sql: &'static str,
+    bound: u64,
     limit: usize,
 ) -> Result<Vec<CommittedEntry>, StorageError> {
-    let rows = sqlx::query(
-        "SELECT entry_json, redacted FROM revisions \
-         WHERE space_id = ?1 AND rev > ?2 ORDER BY rev ASC LIMIT ?3",
-    )
-    .bind(space_id.as_str())
-    .bind(after_rev.0 as i64)
-    .bind(limit as i64)
-    .fetch_all(exec)
-    .await
-    .map_err(map_sqlx_err)?;
+    let rows = sqlx::query(sql)
+        .bind(space_id.as_str())
+        .bind(i64::try_from(bound).unwrap_or(i64::MAX))
+        .bind(i64::try_from(limit).unwrap_or(i64::MAX))
+        .fetch_all(exec)
+        .await
+        .map_err(map_sqlx_err)?;
 
     let mut out = Vec::with_capacity(rows.len());
     for r in rows {
@@ -923,7 +926,16 @@ impl StorageReader for SqlitePoolReader {
         after_rev: Revision,
         limit: usize,
     ) -> Result<Vec<CommittedEntry>, StorageError> {
-        exec_scan_revisions(&self.pool, &self.space_id, after_rev, limit).await
+        exec_scan_revisions(&self.pool, &self.space_id, HISTORY_ASC, after_rev.0, limit).await
+    }
+
+    async fn scan_revisions_desc(
+        &self,
+        before_rev: Option<Revision>,
+        limit: usize,
+    ) -> Result<Vec<CommittedEntry>, StorageError> {
+        let upper = before_rev.map_or(u64::MAX, |r| r.0.saturating_sub(1));
+        exec_scan_revisions(&self.pool, &self.space_id, HISTORY_DESC, upper, limit).await
     }
 }
 
@@ -1089,7 +1101,17 @@ impl StorageReader for SqliteWalSnapshotReader {
         limit: usize,
     ) -> Result<Vec<CommittedEntry>, StorageError> {
         let mut tx = self.tx.lock().await;
-        exec_scan_revisions(&mut **tx, &self.space_id, after_rev, limit).await
+        exec_scan_revisions(&mut **tx, &self.space_id, HISTORY_ASC, after_rev.0, limit).await
+    }
+
+    async fn scan_revisions_desc(
+        &self,
+        before_rev: Option<Revision>,
+        limit: usize,
+    ) -> Result<Vec<CommittedEntry>, StorageError> {
+        let mut tx = self.tx.lock().await;
+        let upper = before_rev.map_or(u64::MAX, |r| r.0.saturating_sub(1));
+        exec_scan_revisions(&mut **tx, &self.space_id, HISTORY_DESC, upper, limit).await
     }
 }
 

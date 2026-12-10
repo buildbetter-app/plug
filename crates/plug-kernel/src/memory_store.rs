@@ -35,7 +35,7 @@ struct SpaceState {
     indexes: BTreeMap<(CompactString, Vec<u8>, NodeId), bool>,
     /// `(index_name, key_tuple) -> node_id` for unique indexes
     unique_indexes: BTreeMap<(CompactString, Vec<u8>), NodeId>,
-    revisions: BTreeMap<Revision, CommittedEntry>,
+    revisions: BTreeMap<Revision, Arc<CommittedEntry>>,
     idempotency: HashMap<Digest, IdempotencyRecord>,
     blobs: HashMap<Digest, BlobRecord>,
     plugin_state: BTreeMap<(PluginId, Vec<u8>), PluginStateValue>,
@@ -44,7 +44,7 @@ struct SpaceState {
 /// Thread-safe, lock-free MVCC snapshot `StorageDriver` backed by in-memory structures.
 #[derive(Clone, Default)]
 pub struct InMemoryStorageDriver {
-    spaces: Arc<RwLock<HashMap<SpaceId, SpaceState>>>,
+    spaces: Arc<RwLock<HashMap<SpaceId, Arc<SpaceState>>>>,
 }
 
 impl InMemoryStorageDriver {
@@ -54,7 +54,7 @@ impl InMemoryStorageDriver {
 }
 
 struct InMemoryReader {
-    snapshot: SpaceState,
+    snapshot: Arc<SpaceState>,
 }
 
 #[async_trait]
@@ -247,7 +247,24 @@ impl StorageReader for InMemoryReader {
                 std::ops::Bound::Unbounded,
             ))
             .take(limit)
-            .map(|(_, entry)| entry.clone())
+            .map(|(_, entry)| entry.as_ref().clone())
+            .collect())
+    }
+
+    async fn scan_revisions_desc(
+        &self,
+        before_rev: Option<Revision>,
+        limit: usize,
+    ) -> Result<Vec<CommittedEntry>, StorageError> {
+        use std::ops::Bound::{Excluded, Unbounded};
+        let upper = before_rev.map_or(Unbounded, Excluded);
+        Ok(self
+            .snapshot
+            .revisions
+            .range((Unbounded, upper))
+            .rev()
+            .take(limit)
+            .map(|(_, entry)| entry.as_ref().clone())
             .collect())
     }
 }
@@ -271,7 +288,7 @@ impl StorageDriver for InMemoryStorageDriver {
         ontologies.insert(space.ontology_rev, ontology.clone());
         guard.insert(
             space.space_id.clone(),
-            SpaceState {
+            Arc::new(SpaceState {
                 meta: space.clone(),
                 ontologies,
                 nodes: BTreeMap::new(),
@@ -282,7 +299,7 @@ impl StorageDriver for InMemoryStorageDriver {
                 idempotency: HashMap::new(),
                 blobs: HashMap::new(),
                 plugin_state: BTreeMap::new(),
-            },
+            }),
         );
         Ok(())
     }
@@ -310,6 +327,7 @@ impl StorageDriver for InMemoryStorageDriver {
         let state = guard
             .get_mut(space_id)
             .ok_or_else(|| StorageError::NotFound(format!("space '{space_id}' not found")))?;
+        let state = Arc::make_mut(state);
         let next_epoch = Epoch(state.meta.writer_epoch.0 + 1);
         state.meta.writer_epoch = next_epoch;
         state.meta.writer_holder = Some(CompactString::from(holder_id));
@@ -358,7 +376,7 @@ impl StorageDriver for InMemoryStorageDriver {
         }
 
         // Work on a cloned copy so any unique-index error rolls back atomically.
-        let mut next = state.clone();
+        let mut next = state.as_ref().clone();
 
         for node_id in &batch.delete_nodes {
             next.nodes.remove(node_id);
@@ -449,13 +467,13 @@ impl StorageDriver for InMemoryStorageDriver {
         let new_rev = batch.expected_head_rev.next();
         next.meta.head_rev = new_rev;
         next.meta.last_commit_ts_ms = batch.commit_ts_ms.max(next.meta.last_commit_ts_ms);
-        next.revisions.insert(new_rev, batch.entry);
+        next.revisions.insert(new_rev, Arc::new(batch.entry));
 
         if let Some(idem) = batch.idempotency {
             next.idempotency.insert(idem.key_hash, idem);
         }
 
-        *state = next;
+        *state = Arc::new(next);
         Ok(new_rev)
     }
 
@@ -475,10 +493,11 @@ impl StorageDriver for InMemoryStorageDriver {
                 actual: state.meta.writer_epoch.0,
             });
         }
-        let entry = state
+        let entry = Arc::make_mut(state)
             .revisions
             .get_mut(&rev)
             .ok_or_else(|| StorageError::NotFound(format!("revision {rev} not found")))?;
+        let entry = Arc::make_mut(entry);
         entry.redacted = true;
         entry.node_diffs.clear();
         entry.edge_diffs.clear();
@@ -496,11 +515,14 @@ impl StorageDriver for InMemoryStorageDriver {
         let state = guard
             .get_mut(space_id)
             .ok_or_else(|| StorageError::NotFound(format!("space '{space_id}' not found")))?;
-        state.blobs.entry(digest).or_insert(BlobRecord {
-            bytes,
-            created_at_ms,
-            pinned: false,
-        });
+        Arc::make_mut(state)
+            .blobs
+            .entry(digest)
+            .or_insert(BlobRecord {
+                bytes,
+                created_at_ms,
+                pinned: false,
+            });
         Ok(())
     }
 
@@ -525,6 +547,7 @@ impl StorageDriver for InMemoryStorageDriver {
         let state = guard
             .get_mut(space_id)
             .ok_or_else(|| StorageError::NotFound(format!("space '{space_id}' not found")))?;
+        let state = Arc::make_mut(state);
         let before = state.blobs.len();
         state
             .blobs

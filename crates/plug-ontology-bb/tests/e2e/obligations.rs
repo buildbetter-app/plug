@@ -244,3 +244,48 @@ async fn active_coordinators_and_project_managers_can_rewrite_decisions() {
         assert_eq!(fields["response_schema"], schema);
     }
 }
+
+#[tokio::test]
+async fn worker_can_ask_on_owned_or_actively_leased_tasks_and_only_humans_dismiss() {
+    let f = Fixture::new().await;
+    let worker = &f.actors["worker"];
+    let member = &f.actors["member"];
+    let task = f.create(member, "task", task_fields("Question")).await;
+    let ask = |policy: &str| {
+        f.cmd(
+            worker,
+            "std.obligations",
+            "obligation.open",
+            json!({"target_id":task,"policy_key":policy}),
+        )
+    };
+    denied(ask("human_decision").await);
+    f.cmd(
+        worker,
+        "std.work_lease",
+        "lease.claim",
+        json!({"node_id":task}),
+    )
+    .await
+    .unwrap();
+    let gate = f.obligation(worker, task, "human_decision").await;
+    denied(ask("code_review").await);
+    f.clock.advance_ms(7 * 24 * 60 * 60 * 1000);
+    denied(ask("human_decision").await);
+    f.tx(member, vec![link(task, "owned_by", f.id("worker"))])
+        .await
+        .unwrap();
+    ask("human_decision").await.unwrap();
+    let dismiss = |actor| {
+        f.cmd(
+            actor,
+            "std.obligations",
+            "obligation.dismiss",
+            json!({"obligation_id":gate,"expected_epoch":1,"reason":"no_longer_needed"}),
+        )
+    };
+    denied(dismiss(worker).await);
+    denied(dismiss(&f.actors["coordinator"]).await);
+    dismiss(member).await.unwrap();
+    assert_eq!(f.node(gate).await.fields["status"], "dismissed");
+}

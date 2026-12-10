@@ -14,6 +14,7 @@
 
 /* Direction A grounds, ink and controls, shared by surfaces and extensions. */
 :root {
+  --kanban-col-width: 296px;
   color-scheme: dark;
   --radius: 0.5rem;
   /* Grounds */
@@ -625,7 +626,6 @@
   .status-card {
     background: var(--bg-card);
     border: 1px solid var(--border-card);
-    border-left: 2px solid var(--violet-accent);
     border-radius: 8px;
     padding: 18px 22px;
   }
@@ -640,7 +640,7 @@
   }
 
   .status-card-author {
-    color: var(--violet-work);
+    color: var(--ink-ui);
     font-weight: 500;
   }
 
@@ -907,8 +907,8 @@
   }
 
   .msg.user {
-    background: rgba(124, 58, 237, 0.12);
-    border-color: rgba(139, 92, 246, 0.25);
+    background: var(--bg-tree);
+    border-color: var(--border-control);
     color: var(--ink-primary);
     align-self: flex-end;
     max-width: 92%;
@@ -1046,4 +1046,15 @@
     .comment-row:not(:last-child)::before { left: 11.5px; top: 40px; }
     .comment-content { padding: 10px 12px 12px; }
   }
+}
+
+[data-drop-zone="above"] { box-shadow: inset 0 2px var(--border-focus); }
+[data-drop-zone="below"] { box-shadow: inset 0 -2px var(--border-focus); }
+[data-drop-zone="inside"] { outline: 1px solid var(--border-focus); outline-offset: -1px; }
+
+iframe.bundle {
+  display: block;
+  width: 100%;
+  height: 100%;
+  border: 0;
 }

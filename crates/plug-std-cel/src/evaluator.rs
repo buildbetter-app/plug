@@ -152,6 +152,8 @@ fn to_json(value: &Value) -> Result<Json, ApiError> {
 /// on a cycle, ambiguity or insufficient depth. Both clamp depth to 16.
 /// `open_incoming_edges(id, kind, terminal_states)` counts sources whose
 /// `fields.state` is outside the supplied list, including an absent state.
+/// `work_lease_held_by(node, actor_id, now_ms)` checks the active lease holder
+/// in the supplied snapshot. Authorization policies use `actor.id` and `now_ms`.
 /// Counts and traversals error above 5,000 neighbors or visited nodes. The
 /// storage interface returns complete adjacency lists before this check.
 #[derive(Clone, Copy, Debug, Default)]
@@ -283,5 +285,34 @@ impl ExprEvaluator for CelEvaluator {
         bindings.insert("space_id".into(), ctx.space_id.as_str().into());
         self.eval_value_with_bindings(expr, bindings, ctx.reader)
             .await
+    }
+}
+
+/// CEL restricted to one node image. Evaluating a before-image against final
+/// graph relationships or the current actor would misclassify transitions.
+pub struct NodePredicateEvaluator;
+
+#[async_trait]
+impl ExprEvaluator for NodePredicateEvaluator {
+    fn validate_expr(&self, source: &str) -> Result<(), ApiError> {
+        let expr = compile(source)?;
+        if expr.uses_reader
+            || expr
+                .program
+                .references()
+                .variables()
+                .iter()
+                .any(|v| *v != "node")
+        {
+            return Err(violation(
+                "a node predicate may reference only its node image",
+            ));
+        }
+        Ok(())
+    }
+
+    async fn eval_value(&self, source: &str, ctx: &ExprEvalCtx<'_>) -> Result<Json, ApiError> {
+        self.validate_expr(source)?;
+        CelEvaluator.eval_value(source, ctx).await
     }
 }

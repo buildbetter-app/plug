@@ -1,7 +1,7 @@
 import { PrincipalPicker, principalOption } from "../components/PrincipalPicker";
 import { ActorAvatar, Avatar } from "../components/Avatar";
 import { DiscussionTimeline, FilesPopover } from "../components/Discussion";
-import { useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import * as Y from "yjs";
 import {
   ArrowRight,
@@ -20,6 +20,7 @@ import { formatResponse, isPending, responseSchema } from "../decisions";
 import { useDiscussion } from "../hooks/useDiscussion";
 import {
   apply,
+  authorName,
   field,
   humanize,
   indexedAliases,
@@ -245,7 +246,14 @@ function Description({
     </section>
   );
 }
-function Relations({ node }: { node: GraphNode }) {
+const NodeHistoryPanel = lazy(() => import("../activity").then(m => ({ default: m.NodeHistoryPanel })));
+
+interface DetailProps {
+  node: GraphNode;
+  onOpenGraph?: (nodeId: string) => void;
+}
+
+function Relations({ node, onOpenGraph }: DetailProps) {
   const { graph, client, run } = useWork();
   const allowed: Record<string, string[]> = {
     owned_by: ["human", "agent"],
@@ -273,7 +281,17 @@ function Relations({ node }: { node: GraphNode }) {
   const pickingPrincipal = allowed[kind].every(type => type === "human" || type === "agent");
   return (
     <section className="grid min-w-0 grid-cols-1 gap-2.5">
-      <SectionLabel>Relationships</SectionLabel>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <SectionLabel>Relationships</SectionLabel>
+        <Button asChild variant="ghost" size="xs">
+          <a href={`#/work/graph?node=${encodeURIComponent(node.id)}`} onClick={event => {
+            if (onOpenGraph && !event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey) {
+              event.preventDefault();
+              onOpenGraph(node.id);
+            }
+          }}>Open in dependency graph <ArrowRight /></a>
+        </Button>
+      </div>
       {links.length > 0 && (
         <ul className="grid gap-1">
           {links.map(([k, n]) => (
@@ -337,8 +355,8 @@ function Relations({ node }: { node: GraphNode }) {
     </section>
   );
 }
-export default function Detail({ node }: { node: GraphNode }) {
-  const { graph, client, run, session, openDecision } = useWork();
+export default function Detail({ node, onOpenGraph }: DetailProps) {
+  const { graph, client, run, session, inspect, headRev, openDecision } = useWork();
   const [editing, setEditing] = useState(false);
   const type = graph.ontology.node_types[node.node_type],
     traits = type?.compose?.map((c) => c.trait) ?? [];
@@ -420,7 +438,10 @@ export default function Detail({ node }: { node: GraphNode }) {
         ("description" in (type?.fields_schema.properties ?? {}) || "description" in node.fields) && (
           <Description node={node} rich={false} fieldKey="description" />
         )}
-      {["task", "release", "project", "milestone"].includes(node.node_type) && <Relations node={node} />}
+      {["task", "release", "project", "milestone"].includes(node.node_type) && <Relations node={node} onOpenGraph={onOpenGraph} />}
+      <Suspense fallback={null}>
+        <NodeHistoryPanel nodeId={node.id} client={client} graph={graph} headRev={headRev} onInspectNode={inspect} />
+      </Suspense>
       {traits.includes("std.claimable") && (
         <section className="grid gap-2.5">
           <SectionLabel>
@@ -459,16 +480,31 @@ export default function Detail({ node }: { node: GraphNode }) {
           <ul className="grid gap-2">
             {resolved.map((n) => {
               const response = n.fields.resolved_response;
+              const status = field(n, "status");
+              const approved = status === "satisfied" || status === "approved";
+              const dismissedAt = typeof n.fields.dismissed_at_ms === "number"
+                ? new Date(n.fields.dismissed_at_ms) : undefined;
               return (
                 <li key={n.id} className="grid gap-1 text-[13px]">
                   <span className="flex items-center gap-2">
-                    <Badge tone={field(n, "status") === "vetoed" ? "danger" : "success"} size="sm">
-                      {field(n, "status")}
+                    <Badge tone={approved ? "success" : status === "vetoed" ? "danger" : "neutral"} size="sm">
+                      {approved ? "Approved" : humanize(status)}
                     </Badge>
                     <span className="font-mono text-xs text-muted-foreground">{field(n, "policy_key")}</span>
                   </span>
                   {field(n, "prompt") && <span className="text-subtle-foreground">{field(n, "prompt")}</span>}
-                  {response != null && typeof response === "object" && (
+                  {status === "dismissed" && (
+                    <div className="grid gap-1 text-muted-foreground">
+                      {field(n, "dismiss_reason") && <span>{humanize(field(n, "dismiss_reason"))}</span>}
+                      {field(n, "dismiss_note") && <p className="whitespace-pre-wrap wrap-anywhere">{field(n, "dismiss_note")}</p>}
+                      <span>
+                        {field(n, "dismissed_by") && <ActorAvatar actor={field(n, "dismissed_by")} size="xs" full />}
+                        {field(n, "dismissed_by") && dismissedAt && " · "}
+                        {dismissedAt && Number.isFinite(dismissedAt.getTime()) && <time dateTime={dismissedAt.toISOString()}>{dismissedAt.toLocaleString()}</time>}
+                      </span>
+                    </div>
+                  )}
+                  {status !== "dismissed" && response != null && typeof response === "object" && (
                     <span className="text-muted-foreground">
                       {formatResponse(response, responseSchema(n, policies?.[field(n, "policy_key")]))}
                     </span>

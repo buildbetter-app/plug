@@ -4,7 +4,7 @@
     {
       "id": "std.threads/discussion",
       "title": "Discuss work",
-      "body_md": "Run `plug threads TARGET` to find existing discussions. Open a thread with `plug comment TARGET --body \"$TEXT\"`. Reply in context with `plug comment THREAD --body \"$REPLY\"`.",
+      "body_md": "Run `plug threads TARGET` to find existing discussions. Open a thread with `plug comment TARGET --body \"$TEXT\"`. Address a principal with `plug comment THREAD --to NODE_ID --body TEXT` or use `--plug-only` to skip the manager-chat wake. Reply in context with `plug comment THREAD --body \"$REPLY\"`.",
       "requires": {
         "node_types": [
           "thread",
@@ -49,6 +49,7 @@
         "properties": {
           "thread_id": { "type": "string" },
           "body": { "type": "string", "minLength": 1 },
+          "addressed_to": { "type": "array", "items": { "type": "string" }, "maxItems": 16 },
           "edited_at_ms": { "type": "integer" }
         }
       },
@@ -67,6 +68,7 @@
       "params_schema": {
         "type": "object", "required": ["target_id"], "additionalProperties": false,
         "properties": {
+          "to": { "type": "array", "items": { "type": "string" }, "maxItems": 16 },
           "target_id": { "type": "string" }, "title": { "type": "string" },
           "anchor": { "type": "object" }, "initial_body": { "type": "string", "minLength": 1 }
         }
@@ -79,6 +81,7 @@
         "type": "object", "required": ["thread_id", "body"], "additionalProperties": false,
         "properties": {
           "thread_id": { "type": "string" }, "body": { "type": "string", "minLength": 1 },
+          "to": { "type": "array", "items": { "type": "string" }, "maxItems": 16 },
           "reply_to_comment_id": { "type": "string" }
         }
       }

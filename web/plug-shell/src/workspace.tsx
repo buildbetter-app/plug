@@ -23,6 +23,10 @@ export interface Work {
   refresh?: () => void;
   /** Layout hint: true at >= 900px. */
   desktop?: boolean;
+  headRev?: number;
+  graphSelection?: string;
+  selectGraphNode?: (id: string) => void;
+  jumpToProjectGraph?: (id: string) => void;
 }
 export const Workspace = createContext<Work | null>(null);
 export function useWork() {

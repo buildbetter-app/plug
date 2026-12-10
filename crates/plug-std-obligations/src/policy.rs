@@ -37,6 +37,34 @@ pub struct ObligationPolicyDef {
     pub require_matching_response: bool,
 }
 
+// Keep the public policy struct usable by callers constructing it with a struct literal.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ConfiguredPolicy {
+    #[serde(flatten)]
+    definition: ObligationPolicyDef,
+    #[serde(default = "default_dismiss_reasons")]
+    pub dismiss_reasons: Vec<String>,
+}
+
+impl std::ops::Deref for ConfiguredPolicy {
+    type Target = ObligationPolicyDef;
+    fn deref(&self) -> &Self::Target {
+        &self.definition
+    }
+}
+
+fn default_dismiss_reasons() -> Vec<String> {
+    [
+        "proceeded_without_answer",
+        "no_longer_needed",
+        "superseded",
+        "duplicate",
+    ]
+    .map(String::from)
+    .into()
+}
+
 struct LocalSchemas;
 impl jsonschema::Retrieve for LocalSchemas {
     fn retrieve(
@@ -114,10 +142,7 @@ pub(super) fn validate_response_value(
     })
 }
 
-pub(super) fn policy(
-    ontology: &OntologyDocument,
-    key: &str,
-) -> Result<ObligationPolicyDef, ApiError> {
+pub(super) fn policy(ontology: &OntologyDocument, key: &str) -> Result<ConfiguredPolicy, ApiError> {
     let value = ontology
         .plugins
         .get(&PLUGIN_ID.into())
@@ -213,6 +238,16 @@ pub(super) async fn counted_identity(
     obligation: &Node,
 ) -> Result<NodeId, ApiError> {
     let p = policy(ontology, policy_key(obligation)?)?;
+    eligible_identity(reader, ontology, actor, &p, record_target(obligation)?).await
+}
+
+pub(super) async fn eligible_identity(
+    reader: &dyn StorageReader,
+    ontology: &OntologyDocument,
+    actor: &ActorContext,
+    p: &ObligationPolicyDef,
+    target_id: NodeId,
+) -> Result<NodeId, ApiError> {
     let who = principal(actor)?;
     let person = node_by_id(reader, who).await?;
     let eligible = p.eligible_node_types.contains(&person.node_type)
@@ -237,7 +272,7 @@ pub(super) async fn counted_identity(
         ));
     }
     if p.exclude_creator {
-        let target = node_by_id(reader, record_target(obligation)?).await?;
+        let target = node_by_id(reader, target_id).await?;
         if target.created_by == actor.id
             || target
                 .created_by
@@ -252,7 +287,7 @@ pub(super) async fn counted_identity(
             ));
         }
     }
-    root(reader, who, &p).await
+    root(reader, who, p).await
 }
 
 #[cfg(test)]
@@ -267,6 +302,22 @@ mod tests {
         assert_eq!(p.dedupe_max_depth, 8);
         assert!(
             serde_json::from_value::<ObligationPolicyDef>(json!({"min_approvals":-1})).is_err()
+        );
+    }
+
+    #[test]
+    fn policy_extensions_keep_the_existing_unknown_field_check() {
+        assert!(
+            serde_json::from_value::<ConfiguredPolicy>(
+                json!({"min_approvals":1,"exclude_creatr":true})
+            )
+            .is_err()
+        );
+        assert!(
+            serde_json::from_value::<ConfiguredPolicy>(
+                json!({"min_approvals":1,"dismiss_reasons":["withdrawn"]})
+            )
+            .is_ok()
         );
     }
 

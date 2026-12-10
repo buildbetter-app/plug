@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use async_trait::async_trait;
 use compact_str::CompactString;
 use plug_model::{
-    ApiError, ChangeSet, Digest, Edge, EdgeKindKey, EdgeTypeDef, Node, NodeId, NodeTypeDef,
+    ApiError, ChangeSet, Digest, Edge, EdgeDiff, EdgeKindKey, EdgeTypeDef, Node, NodeId, NodeTypeDef,
     OntologyDocument, PluginId, SpaceId, TraitDef, TypeKey,
 };
 use serde::{Deserialize, Serialize};
@@ -240,6 +240,8 @@ pub struct ValidationPhaseCtx<'a> {
     pub reader: &'a dyn StorageReader,
     pub plugin_id: PluginId,
     pub node_diffs: &'a [NodeMutationDiff],
+    /// Committed before-images and proposed after-images of changed edges.
+    pub edge_diffs: &'a [EdgeDiff],
     pub added_edges: &'a [Edge],
     pub removed_edges: &'a [Edge],
 }

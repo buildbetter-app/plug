@@ -1,52 +1,13 @@
 use super::Failure;
+use plug_capability_api::agents::{AgentManagement, AgentMessaging};
 use plug_net::Config;
+use plug_plugin_agents::AgentsPlugin;
 use plug_plugin_editorial_guard::{
     EditorialGuardPlugin, GuardMode, LlmPolicyConfig, OpenAiEndpointConfig,
 };
-use plug_plugin_paseo::{PaseoBridge, PaseoConfig};
+use plug_plugin_paseo::PaseoProvider;
+use plug_plugin_subscriptions::SubscriptionsPlugin;
 use std::{collections::BTreeMap, fs, path::PathBuf, sync::Arc};
-
-use plug_plugin_api::StorageReader;
-use plug_plugin_subscriptions::{
-    DeliveryOutcome, DeliveryRequest, DeliverySink, SubscriptionsPlugin,
-};
-
-struct PaseoDeliverySink(Arc<PaseoBridge>);
-#[async_trait::async_trait]
-impl DeliverySink for PaseoDeliverySink {
-    fn id(&self) -> &str {
-        "paseo"
-    }
-    async fn deliver(&self, req: &DeliveryRequest<'_>) -> Result<DeliveryOutcome, String> {
-        let node = req
-            .reader
-            .get_node(req.subscriber_id)
-            .await
-            .map_err(|_| "recipient unavailable")?;
-        let Some(id) = node
-            .as_ref()
-            .filter(|n| n.node_type.as_str() == "agent")
-            .and_then(|n| n.fields.get("paseo_agent_id"))
-            .and_then(|v| v.as_str())
-            .filter(|id| {
-                !id.is_empty()
-                    && !id.starts_with('-')
-                    && id.len() <= 128
-                    && id
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
-            })
-        else {
-            return Ok(DeliveryOutcome::Skipped);
-        };
-        let prompt = serde_json::to_string(req.notification).map_err(|_| "invalid notification")?;
-        self.0
-            .send_prompt(id, &prompt)
-            .await
-            .map_err(|_| "delivery failed".to_string())?;
-        Ok(DeliveryOutcome::Delivered)
-    }
-}
 
 #[derive(clap::Args)]
 pub(super) struct ExtensionOptions {
@@ -56,7 +17,7 @@ pub(super) struct ExtensionOptions {
     /// Path to Paseo CLI binary (auto-discovered on PATH / ~/.local/bin/paseo when omitted).
     #[arg(long, env = "PLUG_PASEO_BIN")]
     paseo_bin: Option<PathBuf>,
-    /// Disable Paseo live agent routing and delivery bridge.
+    /// Disable the Paseo agent runtime provider.
     #[arg(long, env = "PLUG_NO_PASEO")]
     no_paseo: bool,
     /// Disable expression-based subscriptions and their delivery worker.
@@ -108,17 +69,21 @@ impl ExtensionOptions {
             cfg.plugin_extensions
                 .push(Arc::new(plug_plugin_skills::SkillsExtension));
         }
-        let mut sinks: Vec<Arc<dyn DeliverySink>> = vec![];
+        let mut messaging: Vec<Arc<dyn AgentMessaging>> = vec![];
+        let mut management: Vec<Arc<dyn AgentManagement>> = vec![];
         if !self.no_paseo {
-            let bridge = Arc::new(PaseoBridge::new(PaseoConfig {
-                bin: self.paseo_bin,
-                ..Default::default()
-            }));
-            sinks.push(Arc::new(PaseoDeliverySink(bridge.clone())));
-            cfg.plugin_extensions.push(bridge);
+            let provider = Arc::new(PaseoProvider::new(self.paseo_bin));
+            messaging.push(provider.clone());
+            management.push(provider);
         }
+        let agents = Arc::new(
+            AgentsPlugin::new(messaging, management)
+                .with_evaluator(Arc::new(plug_std::cel::CelEvaluator)),
+        );
+        cfg.extra_graph_plugins.push(agents.clone());
+        cfg.plugin_extensions.push(agents.clone());
         if !self.no_subscriptions {
-            let plugin = Arc::new(SubscriptionsPlugin::new(sinks));
+            let plugin = Arc::new(SubscriptionsPlugin::new(vec![agents]));
             cfg.extra_graph_plugins.push(plugin.clone());
             cfg.extra_hook_plugins.push(plugin.clone());
             cfg.plugin_extensions.push(plugin);
