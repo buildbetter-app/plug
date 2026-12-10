@@ -11,16 +11,16 @@ use plug_model::{
 };
 use plug_plugin_api::{
     ActionAvailability, ActorContext, AuthenticationPlugin, AuthenticationRequest,
-    AuthorizationAction, AuthorizationPlugin, AuthorizationResource, Clock, CommitBatch,
-    GraphPlugin, HookPlugin, IdempotencyRecord, IndexEntry, MutationPhaseCtx, NodeIdAllocationCtx,
-    NodeMutationDiff, PluginCommand, PluginIntent, PluginStateOp, QueryPredicate, StorageDriver,
+    AuthorizationAction, AuthorizationPlugin, AuthorizationRequest, AuthorizationResource, Clock,
+    CommitBatch, GraphPlugin, HookPlugin, IdempotencyRecord, IndexEntry, MutationPhaseCtx,
+    NodeIdAllocationCtx, NodeMutationDiff, PluginCommand, PluginIntent, PluginStateOp, QueryPredicate, StorageDriver,
     StorageReader, SystemClock, ValidationPhaseCtx,
 };
 use tokio::sync::Mutex as AsyncMutex;
 
 use crate::auth::{
-    filter_authorized_read_edges, filter_authorized_read_nodes, run_authentication_chain,
-    run_authorization_chain,
+    AuthorizationPhase, authorize_phase, filter_authorized_read_edges, filter_authorized_read_nodes,
+    run_authentication_chain, run_authorization_chain,
 };
 use crate::compiler::CompiledOntology;
 use crate::limits::*;
@@ -566,6 +566,22 @@ impl Kernel {
         Ok(out)
     }
 
+    pub async fn authorized_snapshot(
+        &self,
+        actor: &ActorContext,
+        space_id: &SpaceId,
+    ) -> Result<crate::AuthorizedReader, ApiError> {
+        crate::auth::enforce_actor_caveats(actor, space_id, self.clock.now_ms())?;
+        let inner = self.storage.snapshot(space_id).await?;
+        Ok(crate::AuthorizedReader {
+            meta: inner.space_meta().await?,
+            inner,
+            actor: actor.clone(),
+            policies: self.authorization_plugins.clone(),
+            clock: self.clock.clone(),
+        })
+    }
+
     pub async fn history(
         &self,
         actor: &ActorContext,
@@ -573,62 +589,11 @@ impl Kernel {
         after_rev: Revision,
         limit: usize,
     ) -> Result<Vec<CommittedEntry>, ApiError> {
-        let reader = self.storage.snapshot(space_id).await?;
-        let entries = reader
+        Ok(self
+            .authorized_snapshot(actor, space_id)
+            .await?
             .scan_revisions(after_rev, limit.clamp(1, MAX_QUERY_SCAN_ROWS))
-            .await?;
-        let now_ms = self.clock.now_ms();
-        let mut filtered = Vec::with_capacity(entries.len());
-        for mut entry in entries {
-            if entry.redacted {
-                filtered.push(entry);
-                continue;
-            }
-            let mut visible_nodes = Vec::new();
-            for diff in entry.node_diffs {
-                let sample = diff.after.as_ref().or(diff.before.as_ref());
-                if let Some(n) = sample
-                    && run_authorization_chain(
-                        &self.authorization_plugins,
-                        space_id,
-                        actor,
-                        AuthorizationAction::ReadNode,
-                        AuthorizationResource::Node(n),
-                        reader.as_ref(),
-                        now_ms,
-                        false,
-                    )
-                    .await
-                    .is_ok()
-                {
-                    visible_nodes.push(diff);
-                }
-            }
-            let mut visible_edges = Vec::new();
-            for diff in entry.edge_diffs {
-                let sample = diff.after.as_ref().or(diff.before.as_ref());
-                if let Some(e) = sample
-                    && run_authorization_chain(
-                        &self.authorization_plugins,
-                        space_id,
-                        actor,
-                        AuthorizationAction::ReadEdge,
-                        AuthorizationResource::Edge(e),
-                        reader.as_ref(),
-                        now_ms,
-                        false,
-                    )
-                    .await
-                    .is_ok()
-                {
-                    visible_edges.push(diff);
-                }
-            }
-            entry.node_diffs = visible_nodes;
-            entry.edge_diffs = visible_edges;
-            filtered.push(entry);
-        }
-        Ok(filtered)
+            .await?)
     }
 
     pub async fn put_blob(
@@ -1292,15 +1257,17 @@ impl Kernel {
                 Op::PatchEdge { .. } => AuthorizationAction::PatchEdge,
                 Op::UnlinkEdge { .. } => AuthorizationAction::UnlinkEdge,
             };
-            run_authorization_chain(
+            authorize_phase(
                 &self.authorization_plugins,
-                space_id,
-                actor,
-                action,
-                AuthorizationResource::Space,
-                reader.as_ref(),
+                &AuthorizationRequest {
+                    space_id,
+                    actor,
+                    action,
+                    resource: AuthorizationResource::Space,
+                    reader: reader.as_ref(),
+                },
                 now_ms,
-                false,
+                AuthorizationPhase::ExternalPrecheck,
             )
             .await?;
         }

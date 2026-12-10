@@ -139,6 +139,22 @@
           "archived": {
             "type": "boolean",
             "default": false
+          },
+          "status_note": {
+            "type": "string"
+          },
+          "status_health": {
+            "type": "string",
+            "enum": [
+              "on_track",
+              "at_risk",
+              "off_track",
+              "paused",
+              "completed"
+            ]
+          },
+          "status_note_at_ms": {
+            "type": "integer"
           }
         },
         "required": [
@@ -160,7 +176,8 @@
           "trait": "std.rich_text",
           "config": {
             "fields": [
-              "description"
+              "description",
+              "status_note"
             ]
           }
         },
@@ -198,6 +215,9 @@
             "type": "integer"
           },
           "state": {
+            "type": "string"
+          },
+          "summary": {
             "type": "string"
           }
         },
@@ -274,7 +294,7 @@
       ]
     },
     "task": {
-      "display_name": "Task",
+      "display_name": "Work item",
       "fields_schema": {
         "type": "object",
         "properties": {
@@ -287,12 +307,9 @@
           "kind": {
             "enum": [
               "task",
-              "issue",
               "bug",
-              "decision",
-              "epic",
               "spike",
-              "chore"
+              "decision"
             ]
           },
           "priority": {
@@ -418,6 +435,15 @@
                 ],
                 "to": "cancelled"
               }
+            ],
+            "order": [
+              "deferred",
+              "open",
+              "blocked",
+              "in_progress",
+              "in_review",
+              "done",
+              "cancelled"
             ]
           }
         },
@@ -613,6 +639,10 @@
       "compose": [
         {
           "trait": "std.threads.membership"
+        },
+        {
+          "trait": "std.attachable",
+          "config": {}
         }
       ],
       "fields_schema": {
@@ -984,6 +1014,44 @@
     }
   },
   "plugins": {
+    "plug.skills": {
+      "meta": {
+        "name": "plug-ledger",
+        "description": "Track issues, task leases, comments, dependencies, subscriptions, and human decisions in the production Plug v2 graph. Use for assigned Plug work and whenever a workflow calls for Beads or bd."
+      },
+      "fragments": [
+        {
+          "id": "buildbetter/connection",
+          "order": 0,
+          "title": "Connect as the assigned principal",
+          "body_md": "Use the production Plug v2 server and your assigned token file. Replace `bb-agent-N.token` with the issued filename. Keep the credential private.\n\n```sh\nexport PLUG_SERVER=http://100.117.167.36:7789\nexport PLUG_SPACE=buildbetter-eng\nunset PLUG_TOKEN\nexport PLUG_TOKEN_FILE=/home/dev/plug-v2/tokens/agents/bb-agent-N.token\nplug health\nplug --json whoami\n```"
+        },
+        {
+          "id": "buildbetter/work-items",
+          "order": 10,
+          "title": "Work in the assigned project",
+          "requires": {
+            "node_types": [
+              "task",
+              "project"
+            ]
+          },
+          "body_md": "Use `plug ready --project PROJECT` to find actionable work. Choose `task` for implementation, `bug` for a defect, `spike` for investigation, and `decision` for work requiring a choice. Create with `plug task create --project PROJECT --kind KIND --title TITLE`. Record dependencies with `plug task link BLOCKER BLOCKED --kind blocks`. Open a human decision gate when an eligible principal must supply the answer."
+        },
+        {
+          "id": "buildbetter/manager-duties",
+          "order": 20,
+          "title": "Keep project and milestone status current",
+          "requires": {
+            "node_types": [
+              "project",
+              "milestone"
+            ]
+          },
+          "body_md": "Project managers update `status_note` and `status_health` together with `plug project update PROJECT --status-note NOTE --status-health on_track`. Name the blocker, owner, and next decision in the note when health changes. Update `milestone.summary` with `plug milestone update MILESTONE --summary SUMMARY`. Review the subscription inbox for task activity and project discussions routed to the responsible manager."
+        }
+      ]
+    },
     "std.ids": {
       "space_prefix": "bb",
       "separator": "-",
@@ -1155,7 +1223,7 @@
         {
           "id": "coordination_graph",
           "effect": "permit",
-          "when": "(action in [\"create_node\", \"patch_node\"] && (node == null || node.type in [\"project\", \"milestone\", \"task\", \"release\", \"thread\", \"comment\", \"artifact\", \"_obligation\"]) || action in [\"link_edge\", \"unlink_edge\", \"patch_edge\"] && edge.kind in [\"owned_by\", \"parent_project\", \"assigned_to\", \"in_project\", \"in_milestone\", \"blocks\", \"shipped_in\", \"promoted_from\", \"attached_to\", \"discusses\", \"in_thread\", \"replies_to\", \"_requires\"]) && has(actor.claims.principal_node_id) && [node_get(actor.claims.principal_node_id)].exists(p, p != null && p.fields.active && (p.type == \"agent\" && (p.fields.role == \"coordinator\" || edge_count(p.id, \"in\", \"agent_manager\") > 0)))"
+          "when": "(action in [\"create_node\", \"patch_node\"] && (node == null || node.type in [\"project\", \"milestone\", \"task\", \"release\", \"thread\", \"comment\", \"artifact\", \"_obligation\"]) || action in [\"link_edge\", \"unlink_edge\", \"patch_edge\"] && edge.kind in [\"owned_by\", \"parent_project\", \"assigned_to\", \"in_project\", \"in_milestone\", \"blocks\", \"shipped_in\", \"promoted_from\", \"attached_to\", \"discusses\", \"in_thread\", \"replies_to\", \"_requires\"]) && has(actor.claims.principal_node_id) && [node_get(actor.claims.principal_node_id)].exists(p, p != null && p.fields.active && (p.type == \"agent\" && p.fields.role == \"coordinator\"))"
         },
         {
           "id": "coordinator_manager_assignment",
@@ -1165,27 +1233,153 @@
         {
           "id": "coordination_commands",
           "effect": "permit",
-          "when": "(action == \"plugin_command\" && ((command.plugin_id == \"std.state_machine\" && command.name in [\"transition\"]) || (command.plugin_id == \"std.crdt\" && command.name in [\"crdt.apply_update\"]) || (command.plugin_id == \"std.work_lease\" && command.name in [\"lease.claim\", \"lease.claim_next\", \"lease.heartbeat\", \"lease.release\"]) || (command.plugin_id == \"std.artifacts\" && command.name in [\"artifact.attach\"]) || (command.plugin_id == \"std.threads\" && command.name in [\"thread.open\", \"thread.reply\"]) || (command.plugin_id == \"std.obligations\" && command.name in [\"obligation.open\"]))) && has(actor.claims.principal_node_id) && [node_get(actor.claims.principal_node_id)].exists(p, p != null && p.fields.active && (p.type == \"agent\" && (p.fields.role == \"coordinator\" || edge_count(p.id, \"in\", \"agent_manager\") > 0)))"
+          "when": "(action == \"plugin_command\" && ((command.plugin_id == \"std.state_machine\" && command.name in [\"transition\"]) || (command.plugin_id == \"std.crdt\" && command.name in [\"crdt.apply_update\"]) || (command.plugin_id == \"std.work_lease\" && command.name in [\"lease.claim\", \"lease.claim_next\", \"lease.heartbeat\", \"lease.release\"]) || (command.plugin_id == \"std.artifacts\" && command.name in [\"artifact.attach\"]) || (command.plugin_id == \"std.threads\" && command.name in [\"thread.open\", \"thread.reply\"]) || (command.plugin_id == \"std.obligations\" && command.name in [\"obligation.open\", \"obligation.new_epoch\"]))) && has(actor.claims.principal_node_id) && [node_get(actor.claims.principal_node_id)].exists(p, p != null && p.fields.active && (p.type == \"agent\" && p.fields.role == \"coordinator\"))"
         },
         {
           "id": "agent_comments",
           "effect": "permit",
-          "when": "(action == \"plugin_command\" && (command.plugin_id == \"std.threads\" && command.name in [\"thread.open\", \"thread.reply\"]) || action == \"create_node\" && node != null && node.type in [\"comment\", \"thread\"] || action == \"link_edge\" && edge.kind in [\"discusses\", \"in_thread\", \"replies_to\"]) && has(actor.claims.principal_node_id) && [node_get(actor.claims.principal_node_id)].exists(p, p != null && p.fields.active && (p.type == \"agent\" && p.fields.role in [\"worker\", \"reviewer\"]))"
+          "when": "(action == \"plugin_command\" && (command.plugin_id == \"std.threads\" && command.name in [\"thread.open\", \"thread.reply\"]) || action == \"create_node\" && node != null && node.type in [\"comment\", \"thread\"] || action == \"link_edge\" && edge.kind in [\"discusses\", \"in_thread\", \"replies_to\"]) && has(actor.claims.principal_node_id) && [node_get(actor.claims.principal_node_id)].exists(p, p != null && p.fields.active && (p.type == \"agent\" && edge_count(p.id, \"in\", \"agent_manager\") == 0 && p.fields.role in [\"worker\", \"reviewer\"]))"
         },
         {
           "id": "worker_graph",
           "effect": "permit",
-          "when": "(action == \"create_node\" && (node == null || node.type == \"artifact\") || action == \"link_edge\" && edge.kind == \"attached_to\" || action == \"patch_node\" && node.type == \"task\" && changed_fields.all(f, f in [\"description\", \"labels\", \"state\"]) && (!(\"state\" in changed_fields) || (before.fields.state != node.fields.state && node.fields.state in [\"in_progress\", \"in_review\", \"blocked\", \"deferred\"]))) && has(actor.claims.principal_node_id) && [node_get(actor.claims.principal_node_id)].exists(p, p != null && p.fields.active && (p.type == \"agent\" && p.fields.role == \"worker\"))"
+          "when": "(action == \"create_node\" && (node == null || node.type == \"artifact\") || action == \"link_edge\" && edge.kind == \"attached_to\" || action == \"patch_node\" && node.type == \"task\" && changed_fields.all(f, f in [\"description\", \"labels\", \"state\"]) && (!(\"state\" in changed_fields) || (before.fields.state != node.fields.state && node.fields.state in [\"in_progress\", \"in_review\", \"blocked\", \"deferred\"]))) && has(actor.claims.principal_node_id) && [node_get(actor.claims.principal_node_id)].exists(p, p != null && p.fields.active && (p.type == \"agent\" && edge_count(p.id, \"in\", \"agent_manager\") == 0 && p.fields.role == \"worker\"))"
         },
         {
           "id": "worker_commands",
           "effect": "permit",
-          "when": "(action == \"plugin_command\" && ((command.plugin_id == \"std.work_lease\" && command.name in [\"lease.claim\", \"lease.claim_next\", \"lease.heartbeat\", \"lease.release\"]) || (command.plugin_id == \"std.artifacts\" && command.name in [\"artifact.attach\"]) || ((command.plugin_id == \"std.state_machine\" && command.name in [\"transition\"]) && command.params.action in [\"start\", \"submit_review\", \"block\", \"defer\"] && node_get(command.params.node_id).type == \"task\") || ((command.plugin_id == \"std.crdt\" && command.name in [\"crdt.apply_update\"]) && command.params.field == \"description\" && node_get(command.params.node_id).type == \"task\"))) && has(actor.claims.principal_node_id) && [node_get(actor.claims.principal_node_id)].exists(p, p != null && p.fields.active && (p.type == \"agent\" && p.fields.role == \"worker\"))"
+          "when": "(action == \"plugin_command\" && ((command.plugin_id == \"std.work_lease\" && command.name in [\"lease.claim\", \"lease.claim_next\", \"lease.heartbeat\", \"lease.release\"]) || (command.plugin_id == \"std.artifacts\" && command.name in [\"artifact.attach\"]) || ((command.plugin_id == \"std.state_machine\" && command.name in [\"transition\"]) && command.params.action in [\"start\", \"submit_review\", \"block\", \"defer\"] && node_get(command.params.node_id).type == \"task\") || ((command.plugin_id == \"std.crdt\" && command.name in [\"crdt.apply_update\"]) && command.params.field == \"description\" && node_get(command.params.node_id).type == \"task\"))) && has(actor.claims.principal_node_id) && [node_get(actor.claims.principal_node_id)].exists(p, p != null && p.fields.active && (p.type == \"agent\" && (command.plugin_id == \"std.work_lease\" || edge_count(p.id, \"in\", \"agent_manager\") == 0) && p.fields.role == \"worker\"))"
         },
         {
           "id": "review_attestation",
           "effect": "permit",
           "when": "(action == \"plugin_command\" && (command.plugin_id == \"std.obligations\" && command.name in [\"obligation.attest\"]) && node_get(command.params.obligation_id).fields.policy_key == \"code_review\" || action == \"patch_node\" && node.type == \"_obligation\" && node.fields.policy_key == \"code_review\" && changed_fields.all(f, f in [\"status\", \"resolved_response\"]) || action in [\"link_edge\", \"patch_edge\"] && edge.kind == \"_attests\" && node_get(edge.to.value).fields.policy_key == \"code_review\") && has(actor.claims.principal_node_id) && [node_get(actor.claims.principal_node_id)].exists(p, p != null && p.fields.active && (p.type == \"agent\" && p.fields.role == \"reviewer\"))"
+        },
+        {
+          "id": "manager_nodes",
+          "effect": "permit",
+          "when": "(action in [\"create_node\", \"patch_node\"] && node != null && node.type in [\"project\",\"milestone\",\"task\",\"thread\",\"comment\",\"artifact\",\"_obligation\"]) && has(actor.claims.principal_node_id) && [node_get(actor.claims.principal_node_id)].exists(p, p != null && p.type == \"agent\" && p.fields.active && edge_count(p.id, \"in\", \"agent_manager\") > 0 && (([node.type == \"_obligation\" ? node.fields.target_node_id : node.id] + ancestors(node.type == \"_obligation\" ? node.fields.target_node_id : node.id, [\"in_thread\", \"discusses\", \"attached_to\", \"in_milestone\", \"in_project\", \"parent_project\"], 16)).exists(project, has_edge(project, \"agent_manager\", p.id))))"
+        },
+        {
+          "id": "manager_placement_edges",
+          "effect": "permit",
+          "when": "(action in [\"link_edge\", \"unlink_edge\", \"patch_edge\"] && edge.kind in [\"parent_project\",\"in_project\",\"in_milestone\"]) && has(actor.claims.principal_node_id) && [node_get(actor.claims.principal_node_id)].exists(p, p != null && p.type == \"agent\" && p.fields.active && edge_count(p.id, \"in\", \"agent_manager\") > 0 && (([edge.to.value] + ancestors(edge.to.value, [\"in_thread\", \"discusses\", \"attached_to\", \"in_milestone\", \"in_project\", \"parent_project\"], 16)).exists(project, has_edge(project, \"agent_manager\", p.id)) && ([edge.from] + ancestors(edge.from, [\"in_thread\", \"discusses\", \"attached_to\", \"in_milestone\", \"in_project\", \"parent_project\"], 16)).exists(project, has_edge(project, \"agent_manager\", p.id))))"
+        },
+        {
+          "id": "manager_work_edges",
+          "effect": "permit",
+          "when": "(action in [\"link_edge\", \"unlink_edge\", \"patch_edge\"] && edge.kind in [\"blocks\",\"owned_by\",\"shipped_in\",\"assigned_to\",\"attached_to\",\"discusses\",\"in_thread\",\"replies_to\",\"_requires\"]) && has(actor.claims.principal_node_id) && [node_get(actor.claims.principal_node_id)].exists(p, p != null && p.type == \"agent\" && p.fields.active && edge_count(p.id, \"in\", \"agent_manager\") > 0 && ((edge.kind == \"assigned_to\" ? ([edge.to.value] + ancestors(edge.to.value, [\"in_thread\", \"discusses\", \"attached_to\", \"in_milestone\", \"in_project\", \"parent_project\"], 16)).exists(project, has_edge(project, \"agent_manager\", p.id)) : ([edge.from] + ancestors(edge.from, [\"in_thread\", \"discusses\", \"attached_to\", \"in_milestone\", \"in_project\", \"parent_project\"], 16)).exists(project, has_edge(project, \"agent_manager\", p.id))) && (edge.kind != \"_requires\" || node_get(edge.to.value).fields.target_node_id == edge.from) && (!(edge.kind in [\"blocks\",\"attached_to\",\"discusses\",\"in_thread\",\"replies_to\"]) || ([edge.to.value] + ancestors(edge.to.value, [\"in_thread\", \"discusses\", \"attached_to\", \"in_milestone\", \"in_project\", \"parent_project\"], 16)).exists(project, has_edge(project, \"agent_manager\", p.id)))))"
+        },
+        {
+          "id": "manager_transition",
+          "effect": "permit",
+          "when": "(action == \"plugin_command\" && command.plugin_id == \"std.state_machine\" && command.name in [\"transition\"]) && has(actor.claims.principal_node_id) && [node_get(actor.claims.principal_node_id)].exists(p, p != null && p.type == \"agent\" && p.fields.active && edge_count(p.id, \"in\", \"agent_manager\") > 0 && (([command.params.node_id] + ancestors(command.params.node_id, [\"in_thread\", \"discusses\", \"attached_to\", \"in_milestone\", \"in_project\", \"parent_project\"], 16)).exists(project, has_edge(project, \"agent_manager\", p.id))))"
+        },
+        {
+          "id": "manager_crdt_apply_update",
+          "effect": "permit",
+          "when": "(action == \"plugin_command\" && command.plugin_id == \"std.crdt\" && command.name in [\"crdt.apply_update\"]) && has(actor.claims.principal_node_id) && [node_get(actor.claims.principal_node_id)].exists(p, p != null && p.type == \"agent\" && p.fields.active && edge_count(p.id, \"in\", \"agent_manager\") > 0 && (([command.params.node_id] + ancestors(command.params.node_id, [\"in_thread\", \"discusses\", \"attached_to\", \"in_milestone\", \"in_project\", \"parent_project\"], 16)).exists(project, has_edge(project, \"agent_manager\", p.id))))"
+        },
+        {
+          "id": "manager_thread_open",
+          "effect": "permit",
+          "when": "(action == \"plugin_command\" && command.plugin_id == \"std.threads\" && command.name in [\"thread.open\"]) && has(actor.claims.principal_node_id) && [node_get(actor.claims.principal_node_id)].exists(p, p != null && p.type == \"agent\" && p.fields.active && edge_count(p.id, \"in\", \"agent_manager\") > 0 && (([command.params.target_id] + ancestors(command.params.target_id, [\"in_thread\", \"discusses\", \"attached_to\", \"in_milestone\", \"in_project\", \"parent_project\"], 16)).exists(project, has_edge(project, \"agent_manager\", p.id))))"
+        },
+        {
+          "id": "manager_thread_reply",
+          "effect": "permit",
+          "when": "(action == \"plugin_command\" && command.plugin_id == \"std.threads\" && command.name in [\"thread.reply\", \"thread.resolve\", \"thread.reopen\"]) && has(actor.claims.principal_node_id) && [node_get(actor.claims.principal_node_id)].exists(p, p != null && p.type == \"agent\" && p.fields.active && edge_count(p.id, \"in\", \"agent_manager\") > 0 && (([command.params.thread_id] + ancestors(command.params.thread_id, [\"in_thread\", \"discusses\", \"attached_to\", \"in_milestone\", \"in_project\", \"parent_project\"], 16)).exists(project, has_edge(project, \"agent_manager\", p.id))))"
+        },
+        {
+          "id": "manager_artifact_attach",
+          "effect": "permit",
+          "when": "(action == \"plugin_command\" && command.plugin_id == \"std.artifacts\" && command.name in [\"artifact.attach\"]) && has(actor.claims.principal_node_id) && [node_get(actor.claims.principal_node_id)].exists(p, p != null && p.type == \"agent\" && p.fields.active && edge_count(p.id, \"in\", \"agent_manager\") > 0 && (([command.params.target_id] + ancestors(command.params.target_id, [\"in_thread\", \"discusses\", \"attached_to\", \"in_milestone\", \"in_project\", \"parent_project\"], 16)).exists(project, has_edge(project, \"agent_manager\", p.id))))"
+        },
+        {
+          "id": "manager_obligation_open",
+          "effect": "permit",
+          "when": "(action == \"plugin_command\" && command.plugin_id == \"std.obligations\" && command.name in [\"obligation.open\"]) && has(actor.claims.principal_node_id) && [node_get(actor.claims.principal_node_id)].exists(p, p != null && p.type == \"agent\" && p.fields.active && edge_count(p.id, \"in\", \"agent_manager\") > 0 && (([command.params.target_id] + ancestors(command.params.target_id, [\"in_thread\", \"discusses\", \"attached_to\", \"in_milestone\", \"in_project\", \"parent_project\"], 16)).exists(project, has_edge(project, \"agent_manager\", p.id))))"
+        },
+        {
+          "id": "manager_obligation_new_epoch",
+          "effect": "permit",
+          "when": "(action == \"plugin_command\" && command.plugin_id == \"std.obligations\" && command.name in [\"obligation.new_epoch\"]) && has(actor.claims.principal_node_id) && [node_get(actor.claims.principal_node_id)].exists(p, p != null && p.type == \"agent\" && p.fields.active && edge_count(p.id, \"in\", \"agent_manager\") > 0 && (([node_get(command.params.obligation_id).fields.target_node_id] + ancestors(node_get(command.params.obligation_id).fields.target_node_id, [\"in_thread\", \"discusses\", \"attached_to\", \"in_milestone\", \"in_project\", \"parent_project\"], 16)).exists(project, has_edge(project, \"agent_manager\", p.id))))"
+        },
+        {
+          "id": "manager_upload_blob",
+          "effect": "permit",
+          "when": "action == \"create_node\" && blob_digest != null && has(actor.claims.principal_node_id) && [node_get(actor.claims.principal_node_id)].exists(p, p != null && p.type == \"agent\" && p.fields.active && edge_count(p.id, \"in\", \"agent_manager\") > 0)"
+        },
+        {
+          "id": "subscription_commands",
+          "effect": "permit",
+          "when": "action == \"plugin_command\" && command.plugin_id == \"plug.subscriptions\" && command.name in [\"subscribe\",\"unsubscribe\",\"pause\",\"resume\",\"ack\"] && has(actor.claims.principal_node_id) && [node_get(actor.claims.principal_node_id)].exists(p, p != null && p.fields.active && p.type in [\"agent\",\"human\"] && (!has(command.params.subscriber_id) || command.params.subscriber_id == p.id || (p.type == \"human\" && p.fields.role == \"admin\" || p.type == \"agent\" && p.fields.role == \"coordinator\") || (p.type == \"human\" && node_get(command.params.subscriber_id) != null && node_get(command.params.subscriber_id).type == \"agent\" && (has_edge(command.params.subscriber_id,\"delegated_by\",p.id) || ancestors(command.params.subscriber_id,[\"assigned_to\",\"parent_project\"],16).exists(project,has_edge(project,\"human_manager\",p.id))))))"
+        },
+        {
+          "id": "subscription_worker_checkpoint",
+          "effect": "permit",
+          "when": "action == \"plugin_command\" && command.plugin_id == \"plug.subscriptions\" && command.name == \"checkpoint\" && actor.authentication_plugin == \"kernel.system\" && actor.id == \"system:plug-subscriptions\""
+        }
+      ],
+      "placement_guards": [
+        {
+          "edge_kinds": [
+            "parent_project",
+            "in_project",
+            "in_milestone"
+          ],
+          "when": "!has(actor.claims.principal_node_id) || [node_get(actor.claims.principal_node_id)].exists(p, p.type != \"agent\" || p.fields.role == \"coordinator\" || has_edge(node.id, \"agent_manager\", p.id) || previous_parents.exists(parent, ([parent] + ancestors(parent, [\"in_thread\", \"discusses\", \"attached_to\", \"in_milestone\", \"in_project\", \"parent_project\"], 16)).exists(project, has_edge(project, \"agent_manager\", p.id))))"
+        }
+      ]
+    },
+    "plug.subscriptions": {
+      "anchor_edges": [
+        "in_thread",
+        "discusses",
+        "in_milestone",
+        "in_project",
+        "parent_project"
+      ],
+      "list_all_when": "has(actor.claims.principal_node_id) && [node_get(actor.claims.principal_node_id)].exists(p, p != null && p.fields.active && (p.type == \"human\" && p.fields.role == \"admin\" || p.type == \"agent\" && p.fields.role == \"coordinator\"))",
+      "manage_when": "has(actor.claims.principal_node_id) && [node_get(actor.claims.principal_node_id)].exists(p, p != null && p.fields.active && ((p.type == \"human\" && p.fields.role == \"admin\" || p.type == \"agent\" && p.fields.role == \"coordinator\") || (p.type == \"human\" && node_get(subscriber_id) != null && node_get(subscriber_id).type == \"agent\" && (has_edge(subscriber_id,\"delegated_by\",p.id) || ancestors(subscriber_id,[\"assigned_to\",\"parent_project\"],16).exists(project,has_edge(project,\"human_manager\",p.id))))))",
+      "agent_when": "commit.principal_id != null && [node_get(commit.principal_id)].exists(p,p != null && p.type == \"agent\" && p.fields.active)",
+      "implied": [
+        {
+          "id": "task-activity-to-project-manager",
+          "label": "Task activity",
+          "watch": {
+            "node_types": [
+              "task",
+              "comment",
+              "milestone"
+            ],
+            "events": [
+              "create_node",
+              "patch_node",
+              "link_edge"
+            ]
+          },
+          "when": "commit.principal_id != null && [node_get(commit.principal_id)].exists(p,p != null && p.type == \"agent\" && p.fields.active)",
+          "recipients_expr": "[ancestors(node.id,[\"in_thread\", \"discusses\", \"in_milestone\", \"in_project\", \"parent_project\"],16).filter(p, edge_count(p,\"out\",\"agent_manager\") > 0)].map(projects, size(projects) == 0 ? [] : ancestors(projects[0],[\"agent_manager\"],1))[0]",
+          "coalesce_ms": 30000,
+          "sink": "paseo"
+        },
+        {
+          "id": "project-manager-chat",
+          "label": "Project discussion",
+          "watch": {
+            "node_types": [
+              "comment"
+            ],
+            "events": [
+              "create_node",
+              "link_edge"
+            ]
+          },
+          "when": "commit.principal_id != null && [node_get(commit.principal_id)].exists(p,p != null && p.type == \"human\" && p.fields.active) && ancestors(node.id,[\"in_thread\",\"discusses\"],2).exists(n,node_get(n).type == \"project\")",
+          "recipients_expr": "[ancestors(node.id,[\"in_thread\", \"discusses\", \"in_milestone\", \"in_project\", \"parent_project\"],16).filter(p, edge_count(p,\"out\",\"agent_manager\") > 0)].map(projects, size(projects) == 0 ? [] : ancestors(projects[0],[\"agent_manager\"],1))[0]",
+          "coalesce_ms": 5000,
+          "sink": "paseo"
         }
       ]
     }

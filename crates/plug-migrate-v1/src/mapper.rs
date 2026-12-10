@@ -367,14 +367,18 @@ pub fn plan(snapshot: &Snapshot, hierarchy: &Hierarchy, obligations: bool) -> Re
         } else {
             let mut labels = item.labels.clone();
             let kind = match item.kind.as_str() {
-                "molecule" => {
-                    if !labels.iter().any(|l| l == "molecule") {
+                "molecule" | "epic" => {
+                    if item.kind == "molecule" && !labels.iter().any(|l| l == "molecule") {
                         labels.push("molecule".into());
                     }
-                    "epic"
+                    if !labels.iter().any(|l| l == "epic") {
+                        labels.push("epic".into());
+                    }
+                    "task"
                 }
                 "gate" => "decision",
-                k @ ("task" | "issue" | "bug" | "decision" | "epic" | "spike" | "chore") => k,
+                "issue" | "chore" => "task",
+                k @ ("task" | "bug" | "decision" | "spike") => k,
                 other => {
                     p.warnings
                         .push(format!("{}: type {other} mapped to task", item.id));

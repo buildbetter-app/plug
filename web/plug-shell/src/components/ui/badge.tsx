@@ -7,9 +7,9 @@ export const badgeVariants = cva(
   {
     variants: {
       tone: {
-        neutral: "border-border bg-muted text-subtle-foreground",
+        neutral: "border-transparent bg-badge text-subtle-foreground",
         outline: "border-border-strong bg-transparent text-subtle-foreground",
-        primary: "border-primary/30 bg-primary/12 text-primary",
+        primary: "border-transparent bg-badge text-state-review",
         attention: "border-attention/35 bg-attention/14 text-attention",
         success: "border-success/30 bg-success/10 text-success",
         warning: "border-warning/35 bg-warning/10 text-warning",
@@ -18,7 +18,7 @@ export const badgeVariants = cva(
         review: "border-state-review/30 bg-state-review/10 text-state-review",
         project: "border-border bg-transparent text-subtle-foreground",
         recommended:
-          "border-primary/35 bg-primary/10 text-primary uppercase tracking-[0.06em]",
+          "border-transparent bg-badge text-state-review uppercase tracking-[0.06em]",
         stale:
           "border-dashed border-border-strong bg-transparent text-muted-foreground",
         conflict: "border-destructive/50 bg-destructive/15 text-destructive",
@@ -55,7 +55,7 @@ export function CountBadge({
       className={cn(
         "inline-flex h-[18px] min-w-[18px] items-center justify-center rounded-full px-1.5 text-[11px] font-semibold leading-none tabular-nums",
         tone === "attention"
-          ? "bg-attention text-attention-foreground"
+          ? "bg-attention/10 text-attention"
           : "bg-muted text-subtle-foreground",
         className,
       )}

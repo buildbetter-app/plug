@@ -1,3 +1,4 @@
+mod extensions;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use clap::Parser;
 use jsonwebtoken::{Algorithm, DecodingKey};
@@ -25,6 +26,9 @@ struct Args {
     sqlite: Option<PathBuf>,
     #[arg(long, env = "PLUG_POSTGRES_URL", hide_env_values = true)]
     postgres_url: Option<String>,
+    /// Private browser-session store. Defaults beside the explicitly selected SQLite file.
+    #[arg(long, env = "PLUG_SESSIONS_FILE")]
+    sessions_file: Option<PathBuf>,
     #[arg(long, env = "PLUG_WEB_DIR")]
     web_dir: Option<PathBuf>,
     #[arg(long, env = "PLUG_ALLOW_ANONYMOUS_LOOPBACK")]
@@ -50,6 +54,8 @@ struct Args {
     /// Trusted RS256 issuer JSON with issuer, audience and public_key_pem.
     #[arg(long, env = "PLUG_OIDC_CONFIG")]
     oidc_config: Option<PathBuf>,
+    #[command(flatten)]
+    extensions: extensions::ExtensionOptions,
 }
 type Failure = Box<dyn Error>;
 
@@ -165,6 +171,13 @@ async fn run() -> Result<(), Failure> {
     let address = listener.local_addr()?;
     let mut cfg = Config {
         driver,
+        session_store_path: args.sessions_file.or_else(|| {
+            args.sqlite.as_ref().map(|p| {
+                let mut name = p.as_os_str().to_owned();
+                name.push(".sessions.json");
+                PathBuf::from(name)
+            })
+        }),
         allow_anonymous_loopback: args.allow_anonymous_loopback,
         web_dir: args.web_dir,
         origin: args
@@ -187,6 +200,7 @@ async fn run() -> Result<(), Failure> {
         )?;
         cfg.bearer_verifiers.push(Arc::new(verifier));
     }
+    args.extensions.mount(&mut cfg)?;
     let app = Server::new(store, cfg)?;
     if let (Some(space), Some(doc)) = (args.bootstrap_space, args.bootstrap_ontology) {
         bootstrap(

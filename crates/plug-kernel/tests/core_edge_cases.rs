@@ -603,6 +603,7 @@ struct TimeStampingCommandPlugin {
 impl plug_plugin_api::GraphPlugin for TimeStampingCommandPlugin {
     fn manifest(&self) -> plug_plugin_api::GraphPluginManifest {
         plug_plugin_api::GraphPluginManifest {
+            skills: Vec::new(),
             plugin_id: PluginId::from("test.clock_cmd"),
             traits: vec![],
             default_node_types: Default::default(),

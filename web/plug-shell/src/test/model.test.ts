@@ -53,6 +53,8 @@ describe("hash routes", () => {
       "#/work/board",
       "#/work/list?project=bb-proj-3&milestone=bb-mile-2",
       "#/releases",
+      "#/project/abc%2Fdef",
+      "#/project/abc/work?milestone=two&node=three",
       "#/admin/ontology",
       "#/surface/s%2F1?node=bb-task-94",
     ])

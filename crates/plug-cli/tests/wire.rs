@@ -6,7 +6,7 @@ use std::{fs, process::Command};
 use support::*;
 
 fn client(m: &Mock) -> PlugClient {
-    PlugClient::new(&m.url, "buildbetter-eng", Some("secret".into())).unwrap()
+    PlugClient::new(&m.url, "test-space", Some("secret".into())).unwrap()
 }
 fn error(retry: bool) -> Value {
     json!({"code":"write_conflict","message":"busy","hint":"read again","retryable":retry,"retry_after_ms":1,"details":{"rev":7}})
@@ -52,7 +52,7 @@ async fn read_retries_503_without_credentials_and_stops_after_three_attempts() {
         .map(|_| Reply::Raw(503, "text/plain", b"maintenance".to_vec()))
         .collect();
     let m = Mock::new(replies).await;
-    let c = PlugClient::new(&m.url, "buildbetter-eng", None).unwrap();
+    let c = PlugClient::new(&m.url, "test-space", None).unwrap();
     assert!(matches!(c.space_meta().await,Err(ClientError::Http(s)) if s.as_u16()==503));
     let calls = m.finish();
     assert_eq!(calls.len(), 3);
@@ -109,7 +109,7 @@ async fn rpc_read_helpers_preserve_opaque_values_and_optional_fields() {
         ("node.query",json!({"node_type":"task","index_name":"idx","index_prefix":[0,255],"cursor":{"key":"abc"},"limit":7,"count_only":true})),
         ("node.actions",json!({"node_id":TASK})),("edge.list",json!({"node_id":TASK,"direction":"out"})),
         ("history.list",json!({"after_rev":1,"limit":5})),("crdt.snapshot",json!({"node_id":TASK,"field":"description"})),
-        ("lease.get",json!({"node_id":TASK})),("space.create",json!({"space_id":"buildbetter-eng","ontology":{"format":2},"bootstrap":{"changeset":{"ops":[]}}}))
+        ("lease.get",json!({"node_id":TASK})),("space.create",json!({"space_id":"test-space","ontology":{"format":2},"bootstrap":{"changeset":{"ops":[]}}}))
     ]) {call.rpc(method,params);}
 }
 
@@ -131,7 +131,7 @@ async fn blob_download_transports_raw_bytes() {
     assert_eq!(calls[0].method, "GET");
     assert_eq!(
         calls[0].path,
-        format!("/v1/spaces/buildbetter-eng/blobs/{digest}")
+        format!("/v1/spaces/test-space/blobs/{digest}")
     );
     assert_eq!(calls[0].headers["plug-rpc"], "1");
 }
@@ -514,7 +514,7 @@ async fn upload_attach_and_surface_bundle_use_exact_bytes_and_receipt() {
     ]);
     let calls = m.finish();
     for i in [0, 2] {
-        assert_eq!(calls[i].path, "/v1/spaces/buildbetter-eng/blobs");
+        assert_eq!(calls[i].path, "/v1/spaces/test-space/blobs");
         assert_eq!(calls[i].method, "POST");
         assert_eq!(calls[i].headers["content-type"], "application/octet-stream");
         assert_eq!(calls[i].headers["plug-rpc"], "1");
@@ -641,7 +641,7 @@ async fn events_snapshot_at_head_and_follow_fragmented_sse_as_ndjson() {
     calls[1].rpc("history.list", json!({"after_rev":7,"limit":100}));
     assert_eq!(
         calls[2].path,
-        "/v1/spaces/buildbetter-eng/events?after_rev=8"
+        "/v1/spaces/test-space/events?after_rev=8"
     );
     assert_eq!(calls[2].headers["accept"], "text/event-stream");
 }
@@ -879,7 +879,7 @@ async fn global_output_key_and_dry_run_environment_fallbacks() {
         .env("PLUG_SERVER", &m.url)
         .env_remove("PLUG_TOKEN")
         .env_remove("PLUG_TOKEN_FILE")
-        .env_remove("PLUG_SPACE")
+        .env("PLUG_SPACE", "test-space")
         .env("PLUG_JSON", "1")
         .env("PLUG_IDEMPOTENCY_KEY", "stable-env")
         .env("PLUG_DRY_RUN", "true")
@@ -903,4 +903,138 @@ async fn global_output_key_and_dry_run_environment_fallbacks() {
         json!({"node_id":TASK,"ttl_ms":100}),
         true,
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn extension_discovery_and_read_only_queries() {
+    let m = Mock::new(vec![
+        Reply::Raw(200, "application/json", br#"{"plugins":["sample"]}"#.to_vec()),
+        ok(json!(42)),
+        ok(json!({"mode":"warn"})),
+    ]).await;
+    assert_eq!(m.json(&["plugin", "list"]), json!({"plugins":["sample"]}));
+    assert_eq!(m.json(&["plugin","query","sample","count","--params",r#"{"label":"open"}"#]), json!(42));
+    assert_eq!(m.json(&["policy","guide"]), json!({"mode":"warn"}));
+    let calls = m.finish();
+    assert_eq!(calls[0].method, "GET");
+    assert_eq!(calls[0].path, "/v1/spaces/test-space/plugins");
+    calls[1].rpc("plugin.query", json!({"plugin_id":"sample","name":"count","params":{"label":"open"}}));
+    calls[2].rpc("plugin.query", json!({"plugin_id":"editorial.guard","name":"guide","params":{}}));
+}
+
+#[tokio::test]
+async fn implicit_space_requires_exactly_one_visible_space() {
+    let m = Mock::new(vec![
+        Reply::Raw(200, "application/json", br#"{"spaces":[{"space_id":"inventory"}]}"#.to_vec()),
+        ok(json!({"head_rev":1})),
+        Reply::Raw(200, "application/json", br#"{"spaces":[{"space_id":"one"},{"space_id":"two"}]}"#.to_vec()),
+    ]).await;
+    let mut client = client(&m);
+    client.select_only_space().await.unwrap();
+    client.space_meta().await.unwrap();
+    assert!(client.select_only_space().await.is_err());
+    let calls = m.finish();
+    assert_eq!(calls[0].path, "/v1/spaces");
+    assert_eq!(calls[1].path, "/v1/spaces/inventory/rpc");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn comment_attachments_use_created_comment_and_distinct_replay_keys() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("report.bin");
+    fs::write(&path, b"abc").unwrap();
+    let digest = Digest::of_bytes(b"abc");
+    let upload = || {
+        Reply::Raw(
+            200,
+            "application/json",
+            serde_json::to_vec(&json!({"digest":digest,"size_bytes":3})).unwrap(),
+        )
+    };
+    for ty in ["thread", "task"] {
+        let m=Mock::new(vec![ok(json!({"node_type":ty})),ok(json!({"results":[{"temp_key":"$thread","node_id":PROJECT},{"temp_key":"$comment","node_id":"comment-id"}]})),
+            upload(),ok(json!({})),upload(),ok(json!({}))]).await;
+        let result = m.json(&[
+            "--idempotency-key",
+            "post",
+            "comment",
+            TASK,
+            "--body",
+            "Review",
+            "--attach",
+            path.to_str().unwrap(),
+            "--attach",
+            path.to_str().unwrap(),
+        ]);
+        assert_eq!(result["comment_id"], "comment-id");
+        let calls = m.finish();
+        for i in [3, 5] {
+            assert_eq!(
+                calls[i].json()["params"]["params"]["target_id"],
+                "comment-id"
+            );
+        }
+        assert_ne!(
+            calls[3].headers["idempotency-key"],
+            calls[5].headers["idempotency-key"]
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scoped_updates_patch_only_named_fields() {
+    for (ty, id, flag, field) in [
+        ("project", PROJECT, "--status-note", "status_note"),
+        ("milestone", TASK, "--summary", "summary"),
+    ] {
+        let m = Mock::new(vec![
+            ok(json!({"id":id,"node_type":ty})),
+            ok(json!({"revision":1})),
+        ])
+        .await;
+        m.json(&[ty, "update", id, flag, "Updated"]);
+        m.finish()[1].rpc("tx.apply",json!({"changeset":{"ops":[{"op":"patch_node","target":id,"fields":{(field):"Updated"}}]},"dry_run":false}));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn skills_render_and_check_use_live_digest_and_audience() {
+    let available = || {
+        Reply::Raw(
+            200,
+            "application/json",
+            br#"{"plugins":["plug.skills"]}"#.to_vec(),
+        )
+    };
+    let hash = "a".repeat(64);
+    let md = format!("---\nplug_skill_digest: \"{hash}\"\naudience: \"manager\"\n---\n\n# Work\n");
+    let m = Mock::new(vec![
+        available(),
+        ok(json!(md)),
+        available(),
+        ok(json!(md)),
+        available(),
+        ok(json!({"skill_digest":hash})),
+        available(),
+        ok(json!({"skill_digest":"b".repeat(64)})),
+        Reply::Raw(200, "application/json", br#"{"plugins":[]}"#.to_vec()),
+    ])
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("SKILL.md");
+    let path = out.to_str().unwrap();
+    assert_eq!(m.output(&["skill", "render", "--audience", "manager"]), md);
+    m.output(&["skill", "render", "--audience", "manager", "--out", path]);
+    assert_eq!(std::fs::read_to_string(path).unwrap(), md);
+    assert_eq!(m.json(&["skill", "check", path])["matches"], true);
+    assert!(!m.run(&["skill", "check", path]).status.success());
+    let absent = m.run(&["skill", "show"]);
+    assert!(!absent.status.success());
+    assert!(
+        String::from_utf8(absent.stderr)
+            .unwrap()
+            .contains("plug.skills is not installed")
+    );
+    let calls = m.finish();
+    calls[5].rpc("plugin.query",json!({"plugin_id":"plug.skills","name":"render","params":{"audience":"manager","format":"json"}}));
 }

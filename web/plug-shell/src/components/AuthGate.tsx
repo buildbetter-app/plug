@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, useState, type ReactNode } from "react";
 import { Cable, Fingerprint, KeyRound, ShieldAlert } from "lucide-react";
 import { PlugClient, PlugError, base64url, decode64 } from "../api/plugClient";
 import type { Assertion, PresenceTarget, Session } from "../api/types";
@@ -260,11 +260,22 @@ export function AuthGate({
   switchSpace,
 }: Props) {
   const [session, setSession] = useState<Session | null>(null),
+    [expired, setExpired] = useState(false),
     [error, setError] = useState(""),
     [busy, setBusy] = useState(false),
     [tab, setTab] = useState<"passkey" | "token">("passkey"),
     [value, setValue] = useState("");
   const blocked = client.demo ? null : passkeyBlockedReason();
+  useLayoutEffect(() => {
+    if (!session?.actor || session.authenticated === false) return;
+    client.setUnauthorizedHandler(() => {
+      setSession({});
+      setExpired(true);
+      setValue("");
+      setError("");
+    });
+    return () => client.setUnauthorizedHandler(undefined);
+  }, [client, session]);
   useEffect(() => {
     let active = true;
     client
@@ -297,10 +308,11 @@ export function AuthGate({
   const signout = async () => {
     try {
       await client.logout();
+      setExpired(false);
       setValue("");
       setSession({});
     } catch (e) {
-      setError(String(e));
+      if (!(e instanceof PlugError && e.status === 401)) setError(String(e));
     }
   };
   if (session && session.authenticated !== false && session.actor)
@@ -332,6 +344,11 @@ export function AuthGate({
         </div>
         <div className="grid gap-1">
           <h1 className="text-xl font-semibold tracking-[-0.015em]">Sign in to your space</h1>
+          {expired && (
+            <p role="status" className="text-[13px] text-muted-foreground">
+              Your session expired — sign in again to continue
+            </p>
+          )}
           {!(spaces && spaces.length > 1 && switchSpace) && (
             <p className="text-[13px] text-muted-foreground">{client.space}</p>
           )}

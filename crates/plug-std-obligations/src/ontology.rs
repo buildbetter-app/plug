@@ -64,6 +64,9 @@ pub(super) fn manifest() -> GraphPluginManifest {
     let fragment = default_ontology_fragment();
     let text = json!({"type":"string"});
     GraphPluginManifest {
+        skills: vec![
+            serde_json::from_str(include_str!("skill.json")).expect("valid built-in skill"),
+        ],
         plugin_id: PLUGIN_ID.into(),
         traits: vec![TraitDef {
             key: RECORD_TRAIT.into(),

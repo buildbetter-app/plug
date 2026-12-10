@@ -2158,14 +2158,12 @@ dependencies = [
  "async-trait",
  "axum",
  "base64 0.22.1",
- "clap",
  "jsonwebtoken",
  "lol_html",
  "plug-kernel",
  "plug-model",
  "plug-plugin-api",
  "plug-std",
- "plug-store-postgres",
  "plug-store-sqlite",
  "reqwest",
  "ring",
@@ -2184,6 +2182,7 @@ dependencies = [
  "plug-kernel",
  "plug-model",
  "plug-plugin-api",
+ "plug-plugin-skills",
  "plug-std",
  "plug-std-surfaces",
  "plug-store-sqlite",
@@ -2204,6 +2203,70 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror",
+]
+
+[[package]]
+name = "plug-plugin-editorial-guard"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "plug-kernel",
+ "plug-model",
+ "plug-net",
+ "plug-plugin-api",
+ "reqwest",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "plug-plugin-paseo"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "plug-kernel",
+ "plug-model",
+ "plug-net",
+ "plug-plugin-api",
+ "serde",
+ "serde_json",
+ "tokio",
+ "ulid",
+]
+
+[[package]]
+name = "plug-plugin-skills"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "axum",
+ "hex",
+ "plug-model",
+ "plug-net",
+ "plug-plugin-api",
+ "serde",
+ "serde_json",
+ "sha2",
+]
+
+[[package]]
+name = "plug-plugin-subscriptions"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "plug-kernel",
+ "plug-model",
+ "plug-net",
+ "plug-ontology-bb",
+ "plug-plugin-api",
+ "plug-std",
+ "plug-std-cel",
+ "plug-store-sqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "ulid",
 ]
 
 [[package]]
@@ -2454,6 +2517,32 @@ dependencies = [
  "sqlx",
  "tokio",
  "ulid",
+]
+
+[[package]]
+name = "plugd"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "axum",
+ "base64 0.22.1",
+ "clap",
+ "jsonwebtoken",
+ "plug-model",
+ "plug-net",
+ "plug-plugin-api",
+ "plug-plugin-editorial-guard",
+ "plug-plugin-paseo",
+ "plug-plugin-skills",
+ "plug-plugin-subscriptions",
+ "plug-std",
+ "plug-store-postgres",
+ "plug-store-sqlite",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]

@@ -4,6 +4,7 @@ import { seed } from "./demoData";
 import type {
   Attestation,
   ChangeSet,
+  Commit,
   DemoTransport,
   Edge,
   Fields,
@@ -14,10 +15,12 @@ import type {
 } from "./types";
 
 export class Demo implements DemoTransport {
+  constructor(private readonly space = "demo") {}
   private data = seed();
   private listeners = new Set<(rev: number) => void>();
   private blobs = new Map<string, Blob>();
   private rooms = new Map<string, Y.Doc>();
+  private commandReceipts = new Map<string, { params: string; commit: Commit }>();
   private signedIn = true;
   private rev = 1;
   private leases: Lease[] = [
@@ -108,7 +111,7 @@ export class Demo implements DemoTransport {
     switch (method) {
       case "space.meta":
         return {
-          space_id: "buildbetter-eng",
+          space_id: this.space,
           head_rev: this.rev,
           ontology_rev: this.data.ontology.version,
         };
@@ -163,8 +166,19 @@ export class Demo implements DemoTransport {
         };
       case "tx.apply":
         return this.transaction(p.changeset as ChangeSet);
-      case "plugin.command":
-        return this.command(String(p.name), p.params as Fields);
+      case "plugin.command": {
+        if (!p.idempotency_key) return this.command(String(p.name), p.params as Fields);
+        const key = JSON.stringify([p.plugin_id, p.name, p.idempotency_key]);
+        const params = JSON.stringify(p.params);
+        const previous = this.commandReceipts.get(key);
+        if (previous) {
+          if (previous.params !== params) throw new Error("Idempotency key already used with different parameters");
+          return previous.commit;
+        }
+        const commit = this.command(String(p.name), p.params as Fields);
+        this.commandReceipts.set(key, { params, commit });
+        return commit;
+      }
       case "rail.plan": {
         const candidate = p.candidate_ontology as Ontology;
         const bytes = new Uint8Array(
@@ -204,7 +218,7 @@ export class Demo implements DemoTransport {
   }
   private transaction(tx: ChangeSet) {
     const previous = structuredClone(this.data);
-    let created: string | undefined;
+    const results: Commit["results"] = [];
     const refs = new Map<string, string>();
     try {
       for (const pre of tx.expect ?? [])
@@ -212,11 +226,12 @@ export class Demo implements DemoTransport {
           throw new Error("This item changed. Reopen the editor.");
       for (const op of tx.ops) {
         if (op.op === "create_node") {
-          created = this.add(op.node_type, {
+          const created = this.add(op.node_type, {
             ...(op.node_type === "task" ? { state: "open" } : {}),
             ...op.fields,
           });
           if (op.temp_key) refs.set(op.temp_key, created);
+          results.push({ node_id: created, temp_key: op.temp_key });
         } else if (op.op === "patch_node") {
           const node = this.get(op.target);
           Object.assign(node.fields, op.fields);
@@ -237,7 +252,7 @@ export class Demo implements DemoTransport {
       this.data = previous;
       throw error;
     }
-    return this.commit(created);
+    return { ...this.commit(), results };
   }
   private command(name: string, p: Fields) {
     const id = String(
@@ -270,26 +285,24 @@ export class Demo implements DemoTransport {
         if (scope_id) this.link(created, "surface_scope", String(scope_id));
         break;
       }
-      case "thread.open":
-        created = this.add("thread", {
-          status: "open",
-          title: p.title ?? "Discussion",
+      case "thread.open": {
+        const thread = this.add("thread", {
+          status: "open", title: p.title ?? "Discussion", ...(p.anchor ? { anchor: p.anchor } : {}),
         });
-        this.link(created, "discusses", id);
-        if (p.initial_body)
-          this.link(
-            this.add("comment", { body: p.initial_body, thread_id: created }),
-            "in_thread",
-            created,
-          );
-        break;
-      case "thread.reply":
-        this.link(
-          this.add("comment", { body: p.body, thread_id: id }),
-          "in_thread",
-          id,
-        );
-        break;
+        this.link(thread, "discusses", id);
+        const results = [{ node_id: thread, temp_key: "$thread" }];
+        if (p.initial_body) {
+          const comment = this.add("comment", { body: p.initial_body, thread_id: thread });
+          this.link(comment, "in_thread", thread);
+          results.push({ node_id: comment, temp_key: "$comment" });
+        }
+        return { ...this.commit(), results };
+      }
+      case "thread.reply": {
+        const comment = this.add("comment", { body: p.body, thread_id: id });
+        this.link(comment, "in_thread", id);
+        return { ...this.commit(), results: [{ node_id: comment, temp_key: "$comment" }] };
+      }
       case "thread.resolve":
         this.get(id).fields.status = "resolved";
         break;
@@ -315,6 +328,16 @@ export class Demo implements DemoTransport {
           (l) => l.node_id !== id || l.holder !== "nikhil",
         );
         break;
+      case "obligation.open": {
+        this.get(id);
+        const obligation = this.add("_obligation", {
+          target_node_id: id, policy_key: p.policy_key, status: "pending", epoch: 1,
+          ...(p.prompt !== undefined ? { prompt: p.prompt } : {}),
+          ...(p.response_schema !== undefined ? { response_schema: p.response_schema } : {}),
+        });
+        this.link(id, "_requires", obligation);
+        return { ...this.commit(), results: [{ node_id: obligation, temp_key: "$obligation" }] };
+      }
       case "obligation.attest": {
         const vote = p as unknown as Attestation;
         const n = this.get(id);

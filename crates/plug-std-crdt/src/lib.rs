@@ -184,6 +184,7 @@ async fn configured_node(
 impl GraphPlugin for CrdtPlugin {
     fn manifest(&self) -> GraphPluginManifest {
         GraphPluginManifest {
+            skills: Vec::new(),
             plugin_id: PLUGIN_ID.into(),
             traits: vec![TraitDef {
                 key: TraitKey::from(RICH_TEXT),

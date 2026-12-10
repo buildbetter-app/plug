@@ -100,6 +100,7 @@ async fn validate_scope(
 impl GraphPlugin for SurfacesPlugin {
     fn manifest(&self) -> GraphPluginManifest {
         GraphPluginManifest {
+            skills: Vec::new(),
             plugin_id: PLUGIN_ID.into(),
             traits: vec![TraitDef {
                 key: SURFACE_RECORD.into(),

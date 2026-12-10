@@ -595,3 +595,116 @@ async fn configured_oidc_issuer_can_establish_a_principal_session() {
             .is_none()
     );
 }
+
+#[tokio::test]
+async fn plugin_extensions_use_authenticated_space_and_guard_post_dispatch() {
+    use plug_model::ApiError;
+    use plug_net::{PluginExtension, PluginQueryContext, PluginRequestContext};
+
+    struct Echo;
+    #[async_trait::async_trait]
+    impl PluginExtension for Echo {
+        fn plugin_id(&self) -> &str {
+            "test.echo"
+        }
+
+        async fn http(&self, ctx: PluginRequestContext<'_>) -> Result<Value, ApiError> {
+            Ok(json!({
+                "space":ctx.space_id,
+                "actor":ctx.actor.id,
+                "method":ctx.method.as_str(),
+                "path":ctx.path,
+                "body":String::from_utf8(ctx.body.to_vec()).unwrap()
+            }))
+        }
+        async fn query(&self, ctx: PluginQueryContext<'_>) -> Result<Value, ApiError> {
+            Ok(json!([ctx.actor.id, ctx.space_id, ctx.name, ctx.params]))
+        }
+    }
+    let f = Fixture::start(Config {
+        allow_anonymous_loopback: true,
+        plugin_extensions: vec![std::sync::Arc::new(Echo)],
+        ..Default::default()
+    })
+    .await;
+    f.create().await;
+    let cred = f.mint("reader", None).await;
+    let token = cred["token"].as_str().unwrap();
+    let list = f.url("plugins");
+    let path = f.url("plugins/test.echo/nested/item");
+    let read = |url: &str| f.client.get(url).bearer_auth(token);
+    let write = || f.client.post(&path).bearer_auth(token);
+    for url in [&list, &path] {
+        assert_eq!(
+            f.client
+                .get(url)
+                .bearer_auth("invalid")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            401
+        );
+    }
+    assert_eq!(
+        read(&list)
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap(),
+        json!({"plugins":["test.echo"]})
+    );
+    let get: Value = read(&path).send().await.unwrap().json().await.unwrap();
+    assert_eq!(
+        get,
+        json!({"space":"test-space","actor":"reader","path":"nested/item","method":"GET","body":""})
+    );
+    assert_eq!(write().send().await.unwrap().status(), 403);
+    assert_eq!(
+        write()
+            .header("Plug-RPC", "1")
+            .header("Origin", "https://unrelated.example")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
+    let post: Value = write()
+        .header("Plug-RPC", "1")
+        .header("Origin", &f.base)
+        .body("input")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(post["method"], "POST");
+    assert_eq!(post["body"], "input");
+    assert_eq!(
+        read(&f.url("plugins/absent/info"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        404
+    );
+    let query = |id| {
+        f.request(
+            "plugin.query",
+            json!({"plugin_id":id,"name":"items","params":{"limit":2}}),
+        )
+        .bearer_auth(token)
+    };
+    assert_eq!(
+        success(query("test.echo")).await,
+        json!(["reader","test-space","items",{"limit":2}])
+    );
+    assert_eq!(
+        envelope(query("absent")).await["error"]["data"]["code"],
+        "not_found"
+    );
+}

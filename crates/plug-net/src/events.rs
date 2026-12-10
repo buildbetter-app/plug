@@ -75,7 +75,7 @@ pub(super) async fn stream(
     };
     let (sub, mut rx) = app.events.subscribe(&space);
     const PAGE: usize = 128;
-    let mut entries = app.history(&actor, &space, after, PAGE).await?;
+    let mut entries = app.kernel.history(&actor, &space, after, PAGE).await?;
     let mut stopping = app.stopping.subscribe();
     let stream = async_stream::stream! {
         let _subscription = sub;
@@ -118,7 +118,7 @@ pub(super) async fn stream(
             if current.id != actor.id {
                 return;
             }
-            let Ok(page) = app.history(&current, &space, after, PAGE).await else { return };
+            let Ok(page) = app.kernel.history(&current, &space, after, PAGE).await else { return };
             entries = page;
         }
     };

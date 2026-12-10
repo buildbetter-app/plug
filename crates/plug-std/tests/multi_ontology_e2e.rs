@@ -180,6 +180,7 @@ fn buildbetter_ontology(bundle: &StdBundle) -> OntologyDocument {
     );
 
     let issue_fsm = MachineDef {
+        order: None,
         field: "state".into(),
         initial: "open".into(),
         states: BTreeMap::from([
@@ -331,6 +332,9 @@ fn buildbetter_ontology(bundle: &StdBundle) -> OntologyDocument {
 
     // std.obligations: code_review policy deduplicating delegated agents to their human sponsor
     let review_policy = ObligationPolicyDef {
+        response_schema: None,
+        allow_custom_response_schema: false,
+        require_matching_response: false,
         eligible_node_types: vec!["human".into(), "agent".into()],
         eligible_traits: vec![],
         min_approvals: 2,
@@ -413,6 +417,7 @@ fn wedding_ontology() -> OntologyDocument {
     merge_ontology_fragment(&mut doc, plug_std::threads::default_ontology_fragment());
 
     let vendor_fsm = MachineDef {
+        order: None,
         field: "state".into(),
         initial: "shortlisted".into(),
         states: BTreeMap::from([

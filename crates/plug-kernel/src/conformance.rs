@@ -662,6 +662,7 @@ struct MiniStatePlugin;
 impl GraphPlugin for MiniStatePlugin {
     fn manifest(&self) -> GraphPluginManifest {
         GraphPluginManifest {
+            skills: Vec::new(),
             plugin_id: PluginId::from("test.state"),
             traits: vec![TraitDef {
                 key: TraitKey::from("test.stateful"),

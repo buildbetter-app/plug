@@ -2,6 +2,10 @@
 //! so local development authentication sees the actual TCP peer.
 mod auth;
 mod events;
+mod extension;
+pub use extension::{
+    PluginCatalog, PluginExtension, PluginQueryContext, PluginRequestContext, PluginSkillContext,
+};
 mod rpc;
 mod web;
 
@@ -14,7 +18,9 @@ use axum::{
 };
 use plug_kernel::Kernel;
 use plug_model::{ApiError, ErrorCode, SpaceId};
-use plug_plugin_api::{AuthenticationPlugin, AuthorizationPlugin, StorageDriver, SystemClock};
+use plug_plugin_api::{
+    AuthenticationPlugin, AuthorizationPlugin, GraphPlugin, HookPlugin, StorageDriver, SystemClock,
+};
 use plug_std::{
     StdBundle,
     auth::{RegisteredPasskey, WebAuthnPresenceService},
@@ -26,6 +32,7 @@ use tower_http::services::{ServeDir, ServeFile};
 pub struct Config {
     pub driver: &'static str,
     pub allow_anonymous_loopback: bool,
+    pub session_store_path: Option<PathBuf>,
     pub web_dir: Option<PathBuf>,
     pub rp_id: String,
     pub origin: String,
@@ -33,6 +40,10 @@ pub struct Config {
     /// Additional trusted bearer verifiers (e.g. a configured OIDC issuer).
     /// Their subjects must have graph principal bindings.
     pub bearer_verifiers: Vec<Arc<dyn AuthenticationPlugin>>,
+    pub extra_graph_plugins: Vec<Arc<dyn GraphPlugin>>,
+    pub extra_authorization_plugins: Vec<Arc<dyn AuthorizationPlugin>>,
+    pub extra_hook_plugins: Vec<Arc<dyn HookPlugin>>,
+    pub plugin_extensions: Vec<Arc<dyn PluginExtension>>,
 }
 
 impl Default for Config {
@@ -40,11 +51,16 @@ impl Default for Config {
         Self {
             driver: "sqlite",
             allow_anonymous_loopback: false,
+            session_store_path: None,
             web_dir: None,
             rp_id: "localhost".into(),
             origin: "http://localhost:7789".into(),
             passkeys: BTreeMap::new(),
             bearer_verifiers: Vec::new(),
+            extra_graph_plugins: Vec::new(),
+            extra_authorization_plugins: Vec::new(),
+            extra_hook_plugins: Vec::new(),
+            plugin_extensions: Vec::new(),
         }
     }
 }
@@ -57,6 +73,7 @@ pub struct Server {
     subjects: BTreeMap<(SpaceId, String), plug_model::ActorId>,
     events: Arc<events::BroadcastHook>,
     sessions: auth::Sessions,
+    catalog: PluginCatalog,
     stopping: tokio::sync::watch::Sender<bool>,
     driver: &'static str,
     web_dir: Option<PathBuf>,
@@ -76,9 +93,20 @@ impl Server {
             .map(|(k, v)| (k.clone(), v.actor_id.clone()))
             .collect();
         let secure_cookie = config.origin.starts_with("https://");
+        let mut extensions = BTreeMap::new();
+        for extension in config.plugin_extensions {
+            let id = plug_model::PluginId::parse(extension.plugin_id())?;
+            if extensions.insert(id.to_string(), extension).is_some() {
+                return Err(invalid(format!("duplicate plugin extension: {id}")));
+            }
+        }
         let mut authorization = bundle.authorization_plugins();
         authorization.push(Arc::new(auth::HostAuthorization));
+        authorization.extend(config.extra_authorization_plugins);
+        let mut hooks: Vec<Arc<dyn HookPlugin>> = vec![events.clone()];
+        hooks.extend(config.extra_hook_plugins);
         let mut service = None;
+        let mut manifests = Vec::new();
         let kernel = Arc::new_cyclic(|weak| {
             let presence = WebAuthnPresenceService::new(
                 weak.clone(),
@@ -96,6 +124,8 @@ impl Server {
                 graph.push(p.clone());
                 inner.insert(0, p.clone());
             }
+            graph.extend(config.extra_graph_plugins);
+            manifests = graph.iter().map(|p| p.manifest()).collect();
             service = Some(presence);
             let mut authentication: Vec<Arc<dyn AuthenticationPlugin>> = vec![
                 Arc::new(auth::UnboundKeys(bundle.api_key_auth.clone())),
@@ -104,15 +134,9 @@ impl Server {
             if config.allow_anonymous_loopback {
                 authentication.push(bundle.loopback_auth.clone());
             }
-            Kernel::new(
-                store,
-                authentication,
-                authorization.clone(),
-                graph,
-                vec![events.clone()],
-            )
+            Kernel::new(store, authentication, authorization.clone(), graph, hooks)
         });
-        Ok(Arc::new(Self {
+        let app = Arc::new(Self {
             kernel,
             bundle,
             authorization,
@@ -120,11 +144,19 @@ impl Server {
             subjects,
             events,
             stopping: tokio::sync::watch::channel(false).0,
-            sessions: auth::Sessions::new()?,
+            sessions: auth::Sessions::new(config.session_store_path)?,
+            catalog: PluginCatalog {
+                manifests,
+                extensions,
+            },
             driver: config.driver,
             web_dir: config.web_dir,
             secure_cookie,
-        }))
+        });
+        for ext in app.catalog.extensions.values() {
+            ext.start(app.kernel.clone(), app.stopping.subscribe());
+        }
+        Ok(app)
     }
 
     pub fn shutdown(&self) {
@@ -153,6 +185,11 @@ impl Server {
             .route("/spaces/{space}/auth/webauthn/verify", post(auth::verify))
             .route("/spaces/{space}/auth/logout", post(auth::logout))
             .route("/spaces/{space}/auth/me", get(auth::me))
+            .route("/spaces/{space}/plugins", get(extension::list))
+            .route(
+                "/spaces/{space}/plugins/{plugin_id}/{*path}",
+                get(extension::handle).post(extension::handle),
+            )
             .fallback(|| async { StatusCode::NOT_FOUND })
             .layer(axum::middleware::from_fn(auth::same_origin_write));
         let mut router = Router::new()

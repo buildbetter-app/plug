@@ -27,6 +27,26 @@ describe("same-origin Plug transport", () => {
       }),
     );
   });
+  it("uses the discovered plugin mounts and encodes each route parameter", async () => {
+    const fetch = vi.fn().mockImplementation(() => Promise.resolve(Response.json({})));
+    vi.stubGlobal("fetch", fetch);
+    const c = client();
+    await c.plugins();
+    await c.paseoAgents();
+    await c.paseoRoute("ticket #1");
+    await c.paseoDeliver({ paseo_agent_id: "agent", event_kind: "ask_agent", target_node_id: "task" });
+    await c.explainDecision("ticket #1");
+    await c.policyGuide();
+    expect(fetch.mock.calls.map(([url, options]) => [options.method, url.slice(c.base.length)])).toEqual([
+      ["GET", "/plugins"],
+      ["GET", "/plugins/paseo.bridge/agents"],
+      ["GET", "/plugins/paseo.bridge/route/ticket%20%231"],
+      ["POST", "/plugins/paseo.bridge/deliver"],
+      ["POST", "/plugins/editorial.guard/explain/ticket%20%231"],
+      ["GET", "/plugins/editorial.guard/guide"],
+    ]);
+  });
+
   it("preserves RPC errors and structured data on HTTP 200", async () => {
     vi.stubGlobal(
       "fetch",
@@ -49,6 +69,38 @@ describe("same-origin Plug transport", () => {
       code: -32000,
       data: { code: "forbidden" },
     });
+  });
+  it("reports concurrent HTTP 401s once and ignores stale responses after sign-in", async () => {
+    const c = client();
+    const expired = vi.fn(), signedInAgain = vi.fn();
+    c.setUnauthorizedHandler(expired);
+    const unauthorized = () => new Response(null, { status: 401 });
+    let finishOldRequest!: (response: Response) => void;
+    vi.stubGlobal("fetch", vi.fn()
+      .mockImplementationOnce(() => new Promise<Response>(resolve => { finishOldRequest = resolve; }))
+      .mockImplementation(async () => unauthorized()));
+    const oldDownload = c.download("abc");
+    await Promise.all([
+      expect(c.rpc("space.meta", {})).rejects.toMatchObject({ status: 401 }),
+      expect(c.plugins()).rejects.toMatchObject({ status: 401 }),
+    ]);
+    expect(expired).toHaveBeenCalledTimes(1);
+    c.setUnauthorizedHandler(signedInAgain);
+    finishOldRequest(unauthorized());
+    await expect(oldDownload).rejects.toMatchObject({ status: 401 });
+    expect(signedInAgain).not.toHaveBeenCalled();
+    await expect(c.upload(new Blob())).rejects.toMatchObject({ status: 401 });
+    expect(signedInAgain).toHaveBeenCalledTimes(1);
+  });
+  it("preserves inline token and passkey errors without consuming the expiry handler", async () => {
+    const c = client(), expired = vi.fn();
+    c.setUnauthorizedHandler(expired);
+    vi.stubGlobal("fetch", vi.fn(async () => Response.json({ message: "Invalid credential" }, { status: 401 })));
+    await expect(c.login("invalid")).rejects.toThrow("Invalid credential");
+    await expect(c.verify({} as Parameters<PlugClient["verify"]>[0])).rejects.toThrow("Invalid credential");
+    expect(expired).not.toHaveBeenCalled();
+    await expect(c.rpc("space.meta", {})).rejects.toMatchObject({ status: 401 });
+    expect(expired).toHaveBeenCalledTimes(1);
   });
   it("rejects a mismatched response ID", async () => {
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue(success({}, 42)));

@@ -12,15 +12,19 @@ import {
   X,
 } from "lucide-react";
 import type { GraphNode, Spec } from "../api/types";
-import { pendingByTarget } from "../decisions";
+import { pendingByTarget, projectFamily } from "../decisions";
 import { cn } from "../lib/utils";
 import {
   field,
   humanize,
   indexedAliases,
   isTerminal,
+  isTerminalState,
+  initialState,
+  kindName,
   nameOf,
   related,
+  projectsFor,
   stateList,
   ticket,
   transitions,
@@ -110,7 +114,7 @@ function IssueCard({
   const { graph, inspect, openDecision } = useWork(),
     owner = related(graph, node, "owned_by")[0],
     milestone = related(graph, node, "in_milestone")[0],
-    project = related(graph, node, "in_project")[0];
+    project = projectsFor(graph, node)[0];
   const lease = graph.leases.get(node.id);
   return (
     <article
@@ -233,15 +237,19 @@ export default function IssueViews({
     [graph, spec.node_type],
   );
   const value = (n: GraphNode, k: string) =>
-    ["in_project", "in_milestone", "owned_by"].includes(k)
+    k === "in_project" ? projectsFor(graph, n)[0]?.id ?? "" : ["in_milestone", "owned_by"].includes(k)
       ? (related(graph, n, k)[0]?.id ?? "")
       : field(n, k);
+  const family = useMemo(
+    () => (project ? projectFamily(graph, project) : null),
+    [graph, project],
+  );
   const terminalHidden = !showDone && !filters.state;
   const list = useMemo(() => {
     const q = query.toLowerCase();
     const out = all.filter(
       (n) =>
-        (!project || value(n, "in_project") === project) &&
+        (!family || family.has(value(n, "in_project"))) &&
         (!milestone || value(n, "in_milestone") === milestone) &&
         (!needsYou || pending.has(n.id)) &&
         (!terminalHidden || !isTerminal(graph, n)) &&
@@ -323,7 +331,10 @@ export default function IssueViews({
     return () => window.removeEventListener(SEARCH_EVENT, focus);
   }, []);
   const activeFilters = Object.values(filters).filter(Boolean).length;
-  const typeStates = stateList(graph.ontology.node_types[spec.node_type]);
+  const type = graph.ontology.node_types[spec.node_type];
+  const typeStates = stateList(type);
+  const itemLabel = type?.display_name || "Work item";
+  const stateLabel = (s: string) => humanize(s).replace(/\b\w/g, c => c.toUpperCase());
   const columns = [
     ...new Set([
       ...(spec.node_type === "task" ? typeStates : []),
@@ -332,7 +343,7 @@ export default function IssueViews({
   ].filter(
     (s) =>
       !terminalHidden ||
-      !isTerminal(graph, undefined, s) ||
+      !isTerminalState(type, s) ||
       (byState.get(s)?.length ?? 0) > 0,
   );
   const extraFields =
@@ -344,6 +355,7 @@ export default function IssueViews({
     (n) => pending.has(n.id) && (!terminalHidden || !isTerminal(graph, n)),
   ).length;
 
+  const plural = itemLabel.toLowerCase() + "s";
   return (
     <section className="flex h-full min-h-0 flex-col">
       <div className="flex shrink-0 flex-wrap items-center gap-2 border-b border-border px-3 py-2.5 desk:px-5">
@@ -382,8 +394,8 @@ export default function IssueViews({
             <Input
               ref={search}
               type="search"
-              aria-label="Search issues"
-              placeholder="Search issues"
+              aria-label={"Search " + plural}
+              placeholder={"Search " + plural}
               className="h-9 pl-8 desk:h-8"
               value={query}
               onChange={(e) => setQuery(e.target.value)}
@@ -391,7 +403,7 @@ export default function IssueViews({
             {desktop && !query && <Kbd className="absolute top-1/2 right-2 -translate-y-1/2">/</Kbd>}
           </label>
           <NativeSelect
-            aria-label="Sort issues"
+            aria-label={"Sort " + plural}
             wrapperClassName="w-auto"
             className="h-9 w-[7.5rem] desk:h-8 desk:w-[8.5rem]"
             value={sort}
@@ -417,7 +429,7 @@ export default function IssueViews({
                   .sort()
                   .map((v) => (
                     <option key={v} value={v}>
-                      {graph.byId.has(v) ? nameOf(graph.byId.get(v)) : humanize(v)}
+                      {graph.byId.has(v) ? nameOf(graph.byId.get(v)) : k === "kind" ? kindName(type, v) : humanize(v)}
                     </option>
                   ))}
               </NativeSelect>
@@ -448,7 +460,7 @@ export default function IssueViews({
                   over === state && "bg-primary/5 outline-1 outline-dashed outline-primary/50",
                 )}
                 key={state}
-                aria-label={humanize(state)}
+                aria-label={stateLabel(state)}
                 onDragOver={(e) => {
                   if (e.dataTransfer.types.includes("text/plug-node")) {
                     e.preventDefault();
@@ -465,14 +477,14 @@ export default function IssueViews({
               >
                 <div className="flex h-9 shrink-0 items-center gap-2 px-1">
                   <StatusIcon state={state} />
-                  <h2 className="text-[13px] font-semibold text-foreground">{humanize(state)}</h2>
+                  <h2 className="text-[13px] font-semibold text-foreground">{stateLabel(state)}</h2>
                   <span className="text-xs text-muted-foreground tabular-nums">{items.length}</span>
-                  {state === typeStates[0] && (
+                  {state === initialState(type) && (
                     <Button
                       variant="ghost"
                       size="icon-sm"
                       className="ml-auto size-7"
-                      aria-label="Quick create issue"
+                      aria-label={"Quick create " + itemLabel.toLowerCase()}
                       onClick={() => create(spec.node_type)}
                     >
                       <Plus className="size-4" />
@@ -494,7 +506,7 @@ export default function IssueViews({
                   )}
                   {!items.length && (
                     <p className="rounded-lg border border-dashed border-border px-3 py-6 text-center text-xs text-faint-foreground">
-                      No issues
+                      No {plural}
                     </p>
                   )}
                 </div>
@@ -507,7 +519,7 @@ export default function IssueViews({
           <table className="w-full border-collapse text-[13px]">
             <thead className="sticky top-0 z-[1] bg-background">
               <tr className="border-b border-border text-left text-xs text-muted-foreground">
-                <th className="px-3 py-2 font-medium desk:pl-5">Issue</th>
+                <th className="px-3 py-2 font-medium desk:pl-5">{itemLabel}</th>
                 <th className="px-2 py-2 font-medium">State</th>
                 <th className="px-2 py-2 font-medium">Priority</th>
                 <th className="hidden px-2 py-2 font-medium desk:table-cell">Project</th>
@@ -523,7 +535,7 @@ export default function IssueViews({
             <tbody>
               {shown.map((n) => {
                 const decision = decisionFor(n);
-                const project = related(graph, n, "in_project")[0];
+                const project = projectsFor(graph, n)[0];
                 return (
                   <tr
                     key={n.id}
@@ -590,7 +602,7 @@ export default function IssueViews({
               Show more ({list.length - tableLimit} remaining)
             </Button>
           )}
-          {!list.length && <Empty>No matching issues</Empty>}
+          {!list.length && <Empty>No matching {plural}</Empty>}
         </div>
       )}
     </section>

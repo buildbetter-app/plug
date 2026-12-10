@@ -1,4 +1,9 @@
-import { useEffect, useId, useMemo, useRef, useState } from "react";
+import { useEditorialExplanation } from "../plugins/editorialGuard";
+import { usePaseoDelivery, type PendingDelivery } from "../plugins/paseoBridge";
+import { AttachmentQueue } from "../components/AttachmentQueue";
+import { useAttachments } from "../hooks/useAttachments";
+import { DecisionConfirm } from "./DecisionConfirm";
+import { useEffect, useId, useMemo, useRef, useState, type Ref } from "react";
 import {
   ArrowRight,
   Ban,
@@ -9,6 +14,7 @@ import {
   History,
   Info,
   Lock,
+  LoaderCircle,
   MessageSquareText,
   MoreHorizontal,
   RefreshCw,
@@ -18,6 +24,7 @@ import {
 import type {
   Assertion,
   Attestation,
+  Edge,
   Fields,
   FieldSchema,
   ObjectSchema,
@@ -90,9 +97,10 @@ export interface ReaderProps {
   item: DecisionItem;
   layout: "split" | "focus";
   /** Called once Plug has recorded the vote; label is the exact outcome. */
-  onRecorded: (obligationId: string, label: string) => void;
+  onRecorded: (obligationId: string, epoch: number, label: string, delivery?: PendingDelivery) => void;
   onSkip?: () => void;
-  onNotice?: (text: string) => void;
+  barRef?: Ref<HTMLDivElement>;
+  onNotice: (text: string, delivery?: PendingDelivery) => void;
 }
 
 function FieldHead({
@@ -156,7 +164,7 @@ function ResponseField({
     const options = extractOptions(s.items);
     const selected = (Array.isArray(value) ? value : []).map(String);
     return (
-      <fieldset className="grid gap-2.5">
+      <fieldset className="grid min-w-0 grid-cols-1 gap-2.5">
         <FieldHead as="legend" label={label} required={required} description={s.description} />
         <MultiChoiceChips
           label={label}
@@ -188,7 +196,7 @@ function ResponseField({
           ? String(value)
           : undefined;
     return (
-      <fieldset className="grid gap-2.5">
+      <fieldset className="grid min-w-0 grid-cols-1 gap-2.5">
         <FieldHead as="legend" label={label} required={required} description={s.description} />
         <RadioCardGroup
           label={label}
@@ -288,11 +296,11 @@ function TargetContext({ item }: { item: DecisionItem }) {
   const text = field(item.target, "description").trim();
   const long = text.length > LONG_DESCRIPTION || text.split("\n").length > 14;
   return (
-    <section aria-label="Target context" className="grid gap-2.5">
+    <section aria-label="Target context" className="grid min-w-0 grid-cols-1 gap-2.5">
       <SectionLabel>
         Context
         {item.target && (
-          <Ticket className="font-normal tracking-normal normal-case">
+          <Ticket className="truncate font-normal tracking-normal normal-case">
             {ticket(item.target)}
           </Ticket>
         )}
@@ -342,7 +350,7 @@ function LatestDiscussion({
   const latest = discussion.data?.latest ?? [];
   const shown = all ? latest : latest.slice(0, 2);
   return (
-    <section aria-label="Latest discussion" className="grid gap-2.5">
+    <section aria-label="Latest discussion" className="grid min-w-0 grid-cols-1 gap-2.5">
       <div className="flex items-center gap-2">
         <SectionLabel>
           <MessageSquareText />
@@ -385,9 +393,9 @@ function LatestDiscussion({
         </p>
       )}
       {shown.length > 0 && (
-        <ol className="grid gap-3">
+        <ol className="grid min-w-0 grid-cols-1 gap-3">
           {shown.map(({ comment, thread }) => (
-            <li key={comment.id} className="grid gap-1.5 rounded-lg border border-border bg-card px-3.5 py-3">
+            <li key={comment.id} className="grid min-w-0 grid-cols-1 gap-1.5 rounded-lg border border-border bg-card px-3.5 py-3">
               <div className="flex min-w-0 items-center gap-2 text-xs text-muted-foreground">
                 <Avatar node={graph.byId.get(comment.created_by ?? "")} />
                 <span className="font-medium text-foreground">
@@ -446,8 +454,8 @@ function AuditTrail({
           )}
         </span>
       </CollapsibleTrigger>
-      <CollapsibleContent className="grid gap-3 pt-2 pb-1">
-        <dl className="grid grid-cols-[max-content_1fr] gap-x-4 gap-y-1.5 text-[13px]">
+      <CollapsibleContent className="grid min-w-0 grid-cols-1 gap-3 pt-2 pb-1">
+        <dl className="grid grid-cols-[max-content_minmax(0,1fr)] gap-x-4 gap-y-1.5 text-[13px]">
           <dt className="text-muted-foreground">Policy</dt>
           <dd className="font-mono text-[12.5px] text-subtle-foreground">{field(n, "policy_key")}</dd>
           <dt className="text-muted-foreground">Epoch</dt>
@@ -513,6 +521,7 @@ export default function DecisionReader({
   layout,
   onRecorded,
   onSkip,
+  barRef,
   onNotice,
 }: ReaderProps) {
   const { client, graph, session, inspect, stepUp, refresh } = useWork();
@@ -530,13 +539,18 @@ export default function DecisionReader({
   const [noteOpen, setNoteOpen] = useState(false);
   const [veto, setVeto] = useState(false);
   const [vetoNote, setVetoNote] = useState("");
-  const [busy, setBusy] = useState(false);
+  const [saving, setSaving] = useState<"approve" | "veto" | null>(null);
+  const busy = saving !== null;
+  const files = useAttachments(client, target?.id);
+  const askFiles = useAttachments(client, target?.id);
   const [failure, setFailure] = useState<Failure | null>(null);
   const [changed, setChanged] = useState<"" | "epoch" | "target">("");
   const [askOpen, setAskOpen] = useState(false);
   const [askText, setAskText] = useState("");
   const [askBusy, setAskBusy] = useState(false);
   const [askError, setAskError] = useState("");
+  const delivery = usePaseoDelivery(n.id, target?.id, readOnly);
+  const explanation = useEditorialExplanation(n.id, Boolean(item.prompt));
   const votes = votesOn(graph, n);
   const conflicting = new Set(votes.map((v) => String(v.props.outcome))).size > 1;
   const priorEpoch = votes.some((v) => Number(v.props.epoch) < epoch);
@@ -564,11 +578,13 @@ export default function DecisionReader({
     if (!pending) return;
     setDraft(schema ? initialDraft(schema) : {});
     setOther({});
+    files.clear();
+    askFiles.clear();
     setVeto(false);
     setFailure(null);
     setChanged(epochMoved ? "epoch" : "target");
     if (epochMoved) setAuditOpen(true);
-  }, [fingerprint, epoch, schema, pending]);
+  }, [fingerprint, epoch, schema, pending, files.clear, askFiles.clear]);
 
   const payload = schema ? buildResponsePayload(schema, draft) : undefined;
   const summary = schema ? choiceSummary(schema, draft) : "";
@@ -582,7 +598,7 @@ export default function DecisionReader({
     setDraft((d) => ({ ...d, [key]: value }));
   };
 
-  async function confirmAfterFailure(e: unknown, outcome: "approve" | "veto", label: string) {
+  async function confirmAfterFailure(e: unknown, outcome: "approve" | "veto", recorded: (vote?: Edge) => void) {
     if (!isUncertainError(e)) {
       setFailure({ message: errorText(e), retry: outcome });
       return;
@@ -594,10 +610,10 @@ export default function DecisionReader({
         client.rpc("edge.list", { node_id: n.id, direction: "in", kind: "_attests" }),
       ]);
       const mine = myIds(session);
-      if (edges.some((v) => mine.has(v.from) && Number(v.props.epoch) === epoch)) {
+      const vote = edges.find((v) => mine.has(v.from) && Number(v.props.epoch) === epoch);
+      if (vote) {
         setFailure(null);
-        onRecorded(n.id, label);
-        refresh?.();
+        recorded(vote);
         return;
       }
       if (fresh.fields.status !== "pending" || Number(fresh.fields.epoch) !== epoch) {
@@ -625,7 +641,7 @@ export default function DecisionReader({
   }
 
   function submit(outcome: "approve" | "veto") {
-    if (readOnly || busy) return;
+    if (readOnly || busy || !files.ready) return;
     setFailure(null);
     let response: Fields | undefined;
     const details: [string, string][] = [];
@@ -653,8 +669,46 @@ export default function DecisionReader({
       ...(response !== undefined ? { response } : {}),
       ...(trimmed ? { note: trimmed } : {}),
     };
-    const attest = (assertion?: Assertion) =>
-      client.command("std.obligations", "obligation.attest", params, assertion);
+    if (files.names) details.push(["Attachments", files.names]);
+    const recorded = (vote?: Edge) => {
+      // Recovery can observe a vote submitted from another tab. Only deliver
+      // the proposed answer when the stored attestation matches this action.
+      const stored = vote?.props.response as Fields | null | undefined;
+      const matches = !vote || (
+        vote.props.outcome === outcome && (vote.props.note ?? "") === trimmed &&
+        Object.keys(stored ?? {}).length === Object.keys(response ?? {}).length &&
+        Object.entries(response ?? {}).every(([key, value]) => JSON.stringify(stored?.[key]) === JSON.stringify(value))
+      );
+      const recordedLabel = matches ? label : (schema && stored && choiceSummary(schema, stored)) || humanize(String(vote?.props.outcome));
+      const message = matches ? delivery.deliveryFor({
+        event_kind: "decision_attested",
+        decision_label: label,
+        response,
+        note: files.deliveryText(trimmed) || undefined,
+      }) : undefined;
+      onRecorded(n.id, epoch, recordedLabel, message);
+      refresh?.();
+    };
+    const save = async (assertion?: Assertion) => {
+      setSaving(outcome);
+      try {
+        try {
+          await files.attach();
+        } catch (err) {
+          setFailure({ message: errorText(err), retry: outcome });
+          return;
+        }
+        try {
+          await client.command("std.obligations", "obligation.attest", params, assertion);
+        } catch (err) {
+          await confirmAfterFailure(err, outcome, recorded);
+          return;
+        }
+        recorded();
+      } finally {
+        setSaving(null);
+      }
+    };
     if (item.presence) {
       stepUp({
         title: outcome === "veto" ? "Veto this decision" : "Confirm your decision",
@@ -663,33 +717,26 @@ export default function DecisionReader({
         details,
         digest: field(n, "sealed_digest") || undefined,
         destructive: outcome === "veto",
-        perform: async (assertion) => {
-          await attest(assertion);
-          onRecorded(n.id, label);
-        },
+        perform: save,
       });
       return;
     }
-    setBusy(true);
-    attest()
-      .then(() => {
-        onRecorded(n.id, label);
-        refresh?.();
-      })
-      .catch((e) => confirmAfterFailure(e, outcome, label))
-      .finally(() => setBusy(false));
+    void save();
   }
 
   async function ask() {
     const body = askText.trim();
-    if (!body || !target) return;
+    if (!body || !target || askBusy || !askFiles.ready) return;
     setAskBusy(true);
     setAskError("");
     try {
+      await askFiles.attach();
       await postComment(client, target.id, body, discussion.data?.threads);
+      const question = askFiles.deliveryText(body);
+      onNotice("Question posted to " + ticket(target), delivery.deliveryFor({ event_kind: "ask_agent", question }));
+      askFiles.clear();
       setAskText("");
       setAskOpen(false);
-      onNotice?.("Question posted to " + ticket(target));
       discussion.reload();
     } catch (e) {
       setAskError(errorText(e));
@@ -732,18 +779,12 @@ export default function DecisionReader({
     </Callout>
   ) : null;
 
-  const primaryLabel = schema
-    ? summary
-      ? "Confirm: " + summary
-      : "Confirm response"
-    : "Approve";
-
   return (
     <article
       aria-label={item.subject}
-      className={cn("flex min-h-full flex-col", focus ? "" : "mx-auto w-full max-w-[780px]")}
+      className={cn("flex min-h-full min-w-0 flex-col wrap-anywhere motion-safe:animate-fade-in", focus ? "" : "mx-auto w-full max-w-[780px]")}
     >
-      <div className={cn("grid gap-6", focus ? "px-4 pt-4 pb-6" : "px-8 pt-7 pb-8")}>
+      <div className={cn("grid min-w-0 grid-cols-1 gap-6", focus ? "px-4 pt-4 pb-6" : "px-8 pt-7 pb-8")}>
         {closedBanner}
         {changed && (
           <Callout tone="attention" icon={<RefreshCw />} role="alert">
@@ -756,14 +797,14 @@ export default function DecisionReader({
           </Callout>
         )}
 
-        <header className="grid gap-3">
+        <header className="grid min-w-0 grid-cols-1 gap-3">
           <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1.5 text-xs text-muted-foreground">
             {item.project && (
-              <Badge tone="project">{nameOf(item.project)}</Badge>
+              <Badge tone="project"><span className="truncate">{nameOf(item.project)}</span></Badge>
             )}
             {item.priority !== undefined && <PriorityPill priority={item.priority} />}
-            {item.targetState && <StateBadge state={item.targetState} />}
-            {target && <Ticket>{ticket(target)}</Ticket>}
+            {item.targetState && <StateBadge state={item.targetState} className="whitespace-normal" />}
+            {target && <Ticket className="max-w-full truncate">{ticket(target)}</Ticket>}
             {item.blocking > 0 && (
               <Badge tone="warning">
                 Blocks {item.blocking} task{item.blocking === 1 ? "" : "s"}
@@ -785,21 +826,26 @@ export default function DecisionReader({
             {item.subject}
           </h2>
           {item.prompt && (
-            <div className="grid gap-1.5 rounded-lg border border-border border-l-2 border-l-attention bg-card px-4 py-3">
-              <span className="flex items-center gap-1.5 text-[11px] font-semibold tracking-[0.06em] text-muted-foreground uppercase">
-                <Bot className="size-3.5" />
-                Decision brief
-              </span>
+            <div className="grid min-w-0 grid-cols-1 gap-1.5 rounded-lg border border-border border-l-2 border-l-attention bg-card px-4 py-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="flex items-center gap-1.5 text-[11px] font-semibold tracking-[0.06em] text-muted-foreground uppercase">
+                  <Bot className="size-3.5" />
+                  Decision brief
+                </span>
+                {explanation.button}
+              </div>
               <Markdown className="text-[15px] text-foreground desk:text-[14.5px]">{item.prompt}</Markdown>
             </div>
           )}
+          {!item.prompt && explanation.button}
+          {explanation.summary}
         </header>
 
         <TargetContext item={item} />
         <LatestDiscussion discussion={discussion} />
 
         {!readOnly && (
-          <section aria-label="Your decision" className="grid gap-5">
+          <section aria-label="Your decision" className="grid min-w-0 grid-cols-1 gap-5" onPaste={busy ? undefined : files.paste}>
             <SectionLabel>
               <ShieldCheck />
               Your decision
@@ -868,11 +914,12 @@ export default function DecisionReader({
                 </div>
               </>
             )}
+            {target && !veto && <AttachmentQueue queue={files} disabled={busy} />}
           </section>
         )}
 
         {askOpen && target && (
-          <section aria-label="Ask agent" className="grid gap-2 rounded-lg border border-border bg-card p-3.5">
+          <section aria-label="Ask agent" onPaste={askBusy ? undefined : askFiles.paste} className="grid min-w-0 grid-cols-1 gap-2 rounded-lg border border-border bg-card p-3.5">
             <FieldHead
               label={"Ask " + agentName}
               htmlFor={n.id + "-ask"}
@@ -887,6 +934,7 @@ export default function DecisionReader({
               disabled={askBusy}
               onChange={(e) => setAskText(e.target.value)}
             />
+            <AttachmentQueue queue={askFiles} disabled={askBusy} />
             {askError && (
               <p role="alert" className="text-[13px] text-destructive">
                 {askError}
@@ -899,7 +947,7 @@ export default function DecisionReader({
               <Button
                 variant="secondary"
                 size={focus ? "touch" : "sm"}
-                disabled={askBusy || !askText.trim()}
+                disabled={askBusy || !askFiles.ready || !askText.trim()}
                 onClick={() => void ask()}
               >
                 {askBusy ? "Posting…" : "Post question"}
@@ -908,11 +956,14 @@ export default function DecisionReader({
           </section>
         )}
 
+        {delivery.panel}
+
         <AuditTrail item={item} open={auditOpen} onOpenChange={setAuditOpen} />
       </div>
 
       {/* The decision bar: errors live here, next to the button that caused them. */}
       <div
+        ref={barRef}
         className={cn(
           "sticky bottom-0 z-10 mt-auto border-t border-border bg-background/95 backdrop-blur-md supports-[backdrop-filter]:bg-background/85",
           focus
@@ -951,7 +1002,7 @@ export default function DecisionReader({
           </p>
         )}
         {veto && (
-          <div className="mb-2.5 grid gap-2">
+          <div className="mb-2.5 grid min-w-0 grid-cols-1 gap-2" onPaste={busy ? undefined : files.paste}>
             <FieldHead label="Reason for veto" required htmlFor={n.id + "-veto"} />
             <Textarea
               id={n.id + "-veto"}
@@ -962,11 +1013,12 @@ export default function DecisionReader({
               disabled={busy}
               onChange={(e) => setVetoNote(e.target.value)}
             />
+            {target && <AttachmentQueue queue={files} disabled={busy} />}
             <QuickFill options={VETO_NOTES} onPick={setVetoNote} disabled={busy} />
           </div>
         )}
-        <div className={cn("flex gap-2", focus ? "flex-col" : "items-center")}>
-          <div className={cn("flex gap-1", focus ? "grid grid-cols-3" : "")}>
+        <div className={cn("flex min-w-0 gap-2", focus ? "flex-col" : "flex-wrap items-center")}>
+          <div className={cn("min-w-0 gap-1", focus ? "grid grid-cols-3 [&>button]:px-1" : "flex flex-wrap")}>
             <Button
               variant="ghost"
               size={focus ? "touch" : "sm"}
@@ -992,7 +1044,7 @@ export default function DecisionReader({
             </Button>
           </div>
           {!readOnly && (
-            <div className={cn("flex items-center gap-2", focus ? "" : "ml-auto")}>
+            <div className={cn("flex min-w-0 max-w-full items-center gap-2", !focus && "ml-auto flex-wrap")}>
               {item.presence && !focus && (
                 <span className="mr-1 inline-flex items-center gap-1 text-xs text-muted-foreground">
                   <Fingerprint className="size-3.5" />
@@ -1017,11 +1069,11 @@ export default function DecisionReader({
                     variant="destructive"
                     size={focus ? "touch" : "default"}
                     className={focus ? "flex-1" : ""}
-                    disabled={busy || !vetoNote.trim()}
+                    disabled={busy || !files.ready || !vetoNote.trim()}
                     onClick={() => submit("veto")}
                   >
-                    <Ban />
-                    {busy ? "Recording…" : "Confirm veto"}
+                    {busy ? <LoaderCircle className="animate-spin" /> : <Ban />}
+                    {busy ? "Saving…" : "Confirm veto"}
                   </Button>
                 </>
               ) : schema ? (
@@ -1044,16 +1096,18 @@ export default function DecisionReader({
                       </DropdownMenuItem>
                     </DropdownMenuContent>
                   </DropdownMenu>
-                  <Button
-                    size={focus ? "touch" : "default"}
-                    className={cn("min-w-0", focus ? "flex-1" : "max-w-[380px]")}
-                    title={primaryLabel}
-                    disabled={busy || missing.length > 0}
-                    onClick={() => submit("approve")}
-                  >
-                    {item.presence ? <Fingerprint /> : <ShieldCheck />}
-                    <span className="truncate">{busy ? "Recording…" : primaryLabel}</span>
-                  </Button>
+                  <DecisionConfirm
+                    summary={summary}
+                    response={formatResponse(payload?.payload, schema)}
+                    note={note.trim()}
+                    files={files.files.map(({ file }) => file.name)}
+                    recipient={delivery.recipient}
+                    presence={item.presence}
+                    focus={focus}
+                    saving={saving === "approve"}
+                    disabled={busy || !files.ready || missing.length > 0}
+                    onConfirm={() => submit("approve")}
+                  />
                 </>
               ) : (
                 <>
@@ -1061,20 +1115,20 @@ export default function DecisionReader({
                     variant="destructive-outline"
                     size={focus ? "touch" : "default"}
                     className={focus ? "flex-1" : ""}
-                    disabled={busy}
+                    disabled={busy || !files.ready}
                     onClick={() => submit("veto")}
                   >
-                    <Ban />
-                    Veto
+                    {saving === "veto" ? <LoaderCircle className="animate-spin" /> : <Ban />}
+                    {saving === "veto" ? "Saving…" : "Veto"}
                   </Button>
                   <Button
                     size={focus ? "touch" : "default"}
                     className={focus ? "flex-1" : ""}
-                    disabled={busy}
+                    disabled={busy || !files.ready}
                     onClick={() => submit("approve")}
                   >
-                    {item.presence ? <Fingerprint /> : <ShieldCheck />}
-                    {busy ? "Recording…" : "Approve"}
+                    {saving === "approve" ? <LoaderCircle className="animate-spin" /> : item.presence ? <Fingerprint /> : <ShieldCheck />}
+                    {saving === "approve" ? "Saving…" : "Approve"}
                   </Button>
                 </>
               )}

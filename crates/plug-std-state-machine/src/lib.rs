@@ -129,6 +129,9 @@ struct CommandParams {
 impl GraphPlugin for StateMachinePlugin {
     fn manifest(&self) -> GraphPluginManifest {
         GraphPluginManifest {
+            skills: vec![
+                serde_json::from_str(include_str!("skill.json")).expect("valid built-in skill"),
+            ],
             plugin_id: PLUGIN_ID.into(),
             traits: vec![TraitDef {
                 key: STATEFUL.into(),

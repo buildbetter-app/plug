@@ -1,18 +1,14 @@
+import { DiscussionTimeline, FilesPopover } from "../components/Discussion";
 import { useEffect, useRef, useState } from "react";
 import * as Y from "yjs";
 import {
   ArrowRight,
   Bold,
-  CircleAlert,
   Code,
-  Download,
   Hand,
   Italic,
-  MessageSquare,
-  Paperclip,
   Pencil,
   Plus,
-  RefreshCw,
   ShieldCheck,
   Timer,
   X,
@@ -20,21 +16,17 @@ import {
 import type { Fields, GraphNode, Op } from "../api/types";
 import { formatResponse, isPending, responseSchema } from "../decisions";
 import { useDiscussion } from "../hooks/useDiscussion";
-import { cn } from "../lib/utils";
 import {
   apply,
-  authorName,
   field,
   humanize,
   indexedAliases,
   linkOp,
   nameOf,
   related,
-  relTime,
   ticket,
 } from "../model";
 import {
-  Avatar,
   Empty,
   Kind,
   Priority,
@@ -45,7 +37,7 @@ import {
 import { Badge } from "../components/ui/badge";
 import { Button } from "../components/ui/button";
 import { Callout } from "../components/ui/callout";
-import { Input, Label, NativeSelect } from "../components/ui/input";
+import { Label, NativeSelect } from "../components/ui/input";
 import { Markdown } from "../components/ui/markdown";
 import { Textarea } from "../components/ui/textarea";
 import { useWork } from "../workspace";
@@ -166,7 +158,7 @@ function Description({
   }
   const text = (rich && saved !== null ? saved : field(node, fieldKey)).trim();
   return (
-    <section className="grid gap-2.5">
+    <section className="grid min-w-0 grid-cols-1 gap-2.5">
       <div className="flex items-center gap-2">
         <SectionLabel>{humanize(fieldKey)}</SectionLabel>
         {!edit && (
@@ -253,18 +245,29 @@ function Description({
 }
 function Relations({ node }: { node: GraphNode }) {
   const { graph, client, run } = useWork();
-  const [kind, setKind] = useState("owned_by"),
-    [target, setTarget] = useState("");
   const allowed: Record<string, string[]> = {
     owned_by: ["human", "agent"],
     in_milestone: ["milestone"],
     blocks: ["task"],
+    parent_project: ["project"],
+    in_project: ["project"],
+    human_manager: ["human"],
+    agent_manager: ["agent"],
   };
-  const kinds = node.node_type === "task" ? Object.keys(allowed) : ["owned_by"];
+  const kinds =
+    node.node_type === "task"
+      ? ["owned_by", "in_milestone", "blocks"]
+      : node.node_type === "project"
+        ? ["parent_project", "human_manager", "agent_manager"]
+        : node.node_type === "milestone"
+          ? ["in_project"]
+          : ["owned_by"];
+  const [kind, setKind] = useState(kinds[0]),
+    [target, setTarget] = useState("");
   const current = related(graph, node, kind);
   const links = kinds.flatMap((k) => related(graph, node, k).map((n) => [k, n] as const));
   return (
-    <section className="grid gap-2.5">
+    <section className="grid min-w-0 grid-cols-1 gap-2.5">
       <SectionLabel>Relationships</SectionLabel>
       {links.length > 0 && (
         <ul className="grid gap-1">
@@ -338,227 +341,17 @@ function Relations({ node }: { node: GraphNode }) {
     </section>
   );
 }
-function ThreadInput({
-  submit,
-  label,
-  placeholder,
-}: {
-  submit: (value: string) => Promise<boolean>;
-  label: string;
-  placeholder?: string;
-}) {
-  const [value, setValue] = useState(""),
-    [busy, setBusy] = useState(false);
-  return (
-    <form
-      className="flex gap-2"
-      onSubmit={async (e) => {
-        e.preventDefault();
-        setBusy(true);
-        if (await submit(value.trim())) setValue("");
-        setBusy(false);
-      }}
-    >
-      <Input
-        aria-label={label}
-        placeholder={placeholder ?? label + "…"}
-        value={value}
-        onChange={(e) => setValue(e.target.value)}
-      />
-      <Button type="submit" variant="secondary" className="h-10 desk:h-9" disabled={busy || !value.trim()}>
-        {label}
-      </Button>
-    </form>
-  );
-}
-function Threads({ node }: { node: GraphNode }) {
-  const { graph, client, run } = useWork();
-  const discussion = useDiscussion(client, node.id, node.rev);
-  const threads = discussion.data?.threads ?? [];
-  const after = (ok: boolean) => {
-    if (ok) discussion.reload();
-    return ok;
-  };
-  return (
-    <section className="grid gap-3">
-      <div className="flex items-center gap-2">
-        <SectionLabel>
-          <MessageSquare />
-          Discussion
-        </SectionLabel>
-        <Button
-          variant="ghost"
-          size="icon-sm"
-          className="ml-auto size-7"
-          aria-label="Refresh discussion"
-          onClick={discussion.reload}
-        >
-          <RefreshCw className={cn("size-3.5", discussion.status === "loading" && "animate-spin")} />
-        </Button>
-      </div>
-      {discussion.status === "error" && (
-        <Callout tone="danger" icon={<CircleAlert />} role="alert">
-          <span>Couldn't load the discussion: {discussion.error}</span>
-          <Button variant="link" size="sm" className="justify-self-start" onClick={discussion.reload}>
-            Try again
-          </Button>
-        </Callout>
-      )}
-      {discussion.status === "loading" && !discussion.data && (
-        <p className="text-[13px] text-muted-foreground" aria-busy="true">
-          Loading discussion…
-        </p>
-      )}
-      {threads.map((t) => {
-        const comments = discussion.data?.byThread.get(t.id) ?? [];
-        const open = field(t, "status") === "open";
-        return (
-          <div key={t.id} className="grid gap-2.5 rounded-lg border border-border bg-card p-3">
-            <div className="flex items-center gap-2">
-              <strong className="min-w-0 flex-1 truncate text-[13.5px] font-medium">
-                {field(t, "title") || "Thread"}
-              </strong>
-              <Badge tone={open ? "primary" : "neutral"} size="sm">
-                {humanize(field(t, "status")) || "Open"}
-              </Badge>
-            </div>
-            {comments.length > 0 && (
-              <ol className="grid gap-3" aria-label="Comments, newest first">
-                {comments.map((c) => (
-                  <li key={c.id} className="grid gap-1">
-                    <div className="flex items-center gap-2 text-xs text-muted-foreground">
-                      <Avatar node={graph.byId.get(c.created_by ?? "")} />
-                      <span className="font-medium text-foreground">{authorName(graph, c.created_by)}</span>
-                      <span>{relTime(c.created_at_ms)}</span>
-                    </div>
-                    <Markdown className="text-[13.5px]">{field(c, "body")}</Markdown>
-                  </li>
-                ))}
-              </ol>
-            )}
-            {open && (
-              <div className="grid gap-1.5 border-t border-border pt-2.5">
-                <ThreadInput
-                  label="Reply"
-                  submit={async (body) =>
-                    after(
-                      await run(() =>
-                        client.command("std.threads", "thread.reply", { thread_id: t.id, body }),
-                      ),
-                    )
-                  }
-                />
-                <Button
-                  variant="ghost"
-                  size="xs"
-                  className="justify-self-start text-muted-foreground"
-                  onClick={async () =>
-                    after(
-                      await run(() =>
-                        client.command("std.threads", "thread.resolve", { thread_id: t.id }),
-                      ),
-                    )
-                  }
-                >
-                  Resolve thread
-                </Button>
-              </div>
-            )}
-          </div>
-        );
-      })}
-      {discussion.data && threads.length === 0 && (
-        <p className="text-[13px] text-muted-foreground">No discussion yet.</p>
-      )}
-      <ThreadInput
-        label="Start thread"
-        placeholder="Start a new thread…"
-        submit={async (initial_body) =>
-          after(
-            await run(() =>
-              client.command("std.threads", "thread.open", { target_id: node.id, initial_body }),
-            ),
-          )
-        }
-      />
-    </section>
-  );
-}
-function Artifacts({ node }: { node: GraphNode }) {
-  const { client, graph, run } = useWork();
-  const [busy, setBusy] = useState(false);
-  const files = related(graph, node, "attached_to", "in");
-  return (
-    <section className="grid gap-2.5">
-      <SectionLabel>
-        <Paperclip />
-        Attachments
-      </SectionLabel>
-      {files.length > 0 && (
-        <ul className="grid gap-1">
-          {files.map((n) => (
-            <li key={n.id} className="flex min-h-9 items-center gap-2 text-[13px]">
-              <span className="min-w-0 flex-1 truncate text-subtle-foreground">
-                {field(n, "summary") || field(n, "uri") || n.id}
-              </span>
-              {n.fields.blob_digest != null && (
-                <Button
-                  variant="ghost"
-                  size="icon-sm"
-                  aria-label={"Download " + nameOf(n)}
-                  onClick={() =>
-                    void run(async () => {
-                      const url = URL.createObjectURL(await client.download(field(n, "blob_digest")));
-                      const a = document.createElement("a");
-                      a.href = url;
-                      a.download = field(n, "summary") || "attachment";
-                      a.click();
-                      setTimeout(() => URL.revokeObjectURL(url), 1000);
-                    })
-                  }
-                >
-                  <Download className="size-3.5" />
-                </Button>
-              )}
-            </li>
-          ))}
-        </ul>
-      )}
-      <label className="inline-flex min-h-10 w-fit cursor-pointer items-center gap-2 rounded-md border border-dashed border-border-strong px-3 text-[13px] text-subtle-foreground transition-colors hover:text-foreground desk:min-h-9">
-        <Paperclip className="size-3.5" />
-        {busy ? "Uploading…" : "Attach file"}
-        <input
-          type="file"
-          className="sr-only"
-          disabled={busy}
-          onChange={async (e) => {
-            const file = e.target.files?.[0];
-            e.target.value = "";
-            if (!file) return;
-            setBusy(true);
-            await run(async () => {
-              const blob = await client.upload(file);
-              await client.command("std.artifacts", "artifact.attach", {
-                target_id: node.id,
-                kind: "file",
-                summary: file.name,
-                media_type: file.type || "application/octet-stream",
-                blob_digest: blob.digest,
-                size_bytes: blob.size_bytes,
-              });
-            });
-            setBusy(false);
-          }}
-        />
-      </label>
-    </section>
-  );
-}
 export default function Detail({ node }: { node: GraphNode }) {
   const { graph, client, run, session, openDecision } = useWork();
   const [editing, setEditing] = useState(false);
   const type = graph.ontology.node_types[node.node_type],
     traits = type?.compose?.map((c) => c.trait) ?? [];
+  const canComment = traits.includes("std.commentable");
+  const canAttach = traits.includes("std.attachable");
+  const discussion = useDiscussion(client, canComment ? node.id : undefined, node.rev);
+  const files = [...new Map([
+    ...related(graph, node, "attached_to", "in"), ...Array.from(discussion.data?.attachments.values() ?? []).flat(),
+  ].map(f => [f.id, f])).values()];
   const richFields = (type?.compose?.find((c) => c.trait === "std.rich_text")?.config.fields ??
     []) as string[];
   const lease = graph.leases.get(node.id),
@@ -572,7 +365,7 @@ export default function Detail({ node }: { node: GraphNode }) {
     | Record<string, Fields>
     | undefined;
   return (
-    <div className="grid gap-6">
+    <div className="grid min-w-0 w-full grid-cols-1 gap-6">
       {pending.map((o) => (
         <Callout key={o.id} tone="attention" icon={<Hand />} role="note">
           <strong className="font-semibold">Decision needed</strong>
@@ -591,21 +384,22 @@ export default function Detail({ node }: { node: GraphNode }) {
           )}
         </Callout>
       ))}
-      <header className="grid gap-2.5">
+      <header className="grid min-w-0 grid-cols-1 gap-2.5">
         <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground">
           <Ticket>{ticket(node)}</Ticket>
-          <span>· {humanize(node.node_type)}</span>
+          <span>· {type?.display_name || humanize(node.node_type)}</span>
           {indexedAliases(graph, node).map(([k, v]) => (
-            <span key={k}>
+            <span key={k} className="break-all">
               · {humanize(k)} {v}
             </span>
           ))}
+          {canAttach && <FilesPopover files={files} />}
           <Button variant="ghost" size="xs" className="ml-auto" onClick={() => setEditing(!editing)}>
             <Pencil className="size-3.5" />
             {editing ? "Close fields" : "Edit fields"}
           </Button>
         </div>
-        <h2 className="text-[20px] leading-tight font-semibold tracking-[-0.015em] desk:text-[21px]">
+        <h2 className="break-words text-[20px] leading-tight font-semibold tracking-[-0.015em] desk:text-[21px]">
           {nameOf(node)}
         </h2>
         <div className="flex flex-wrap items-center gap-3">
@@ -619,7 +413,7 @@ export default function Detail({ node }: { node: GraphNode }) {
         </div>
       </header>
       {editing && (
-        <div className="rounded-lg border border-border bg-card p-4">
+        <div className="min-w-0 rounded-lg border border-border bg-card p-4">
           <SchemaForm node={node} type={node.node_type} done={() => setEditing(false)} />
         </div>
       )}
@@ -630,7 +424,7 @@ export default function Detail({ node }: { node: GraphNode }) {
         ("description" in (type?.fields_schema.properties ?? {}) || "description" in node.fields) && (
           <Description node={node} rich={false} fieldKey="description" />
         )}
-      {["task", "release"].includes(node.node_type) && <Relations node={node} />}
+      {["task", "release", "project", "milestone"].includes(node.node_type) && <Relations node={node} />}
       {traits.includes("std.claimable") && (
         <section className="grid gap-2.5">
           <SectionLabel>
@@ -689,8 +483,7 @@ export default function Detail({ node }: { node: GraphNode }) {
           </ul>
         </section>
       )}
-      {traits.includes("std.attachable") && <Artifacts node={node} />}
-      {traits.includes("std.commentable") && <Threads node={node} />}
+      {(canAttach || canComment) && <DiscussionTimeline node={node} discussion={discussion} canAttach={canAttach} canComment={canComment} />}
     </div>
   );
 }

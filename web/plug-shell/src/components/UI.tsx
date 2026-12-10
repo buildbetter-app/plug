@@ -1,3 +1,5 @@
+import { kindName } from "../model";
+import { useWork } from "../workspace";
 import {
   Bot,
   Check,
@@ -120,7 +122,8 @@ export function Priority({ node }: { node: GraphNode }) {
   return <PriorityPill priority={node.fields.priority as number | undefined} />;
 }
 export function Kind({ node }: { node: GraphNode }) {
-  const kind = field(node, "kind") || humanize(node.node_type);
+  const kind = field(node, "kind");
+  const { graph } = useWork();
   return (
     <span className="inline-flex items-center gap-1 text-xs text-muted-foreground">
       <span
@@ -130,7 +133,7 @@ export function Kind({ node }: { node: GraphNode }) {
           kind === "bug" ? "bg-destructive" : kind === "decision" ? "bg-attention" : "bg-faint-foreground",
         )}
       />
-      {kind}
+      {kindName(graph.ontology.node_types[node.node_type], kind)}
     </span>
   );
 }

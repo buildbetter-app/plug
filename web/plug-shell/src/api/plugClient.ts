@@ -2,9 +2,15 @@ import type {
   Assertion,
   BlobInfo,
   Challenge,
+  DecisionExplanation,
   DemoTransport,
   Fields,
   LiveStatus,
+  PaseoAgentInfo,
+  PaseoDeliverPayload,
+  PaseoDeliveryReceipt,
+  PaseoRouteInfo,
+  PolicyGuide,
   PresenceTarget,
   RpcMethods,
   Session,
@@ -66,7 +72,9 @@ async function body(response: Response) {
   }
 }
 export class PlugClient {
+  readonly extensionChanges = new EventTarget();
   private nextId = 0;
+  private onUnauthorized?: () => void;
   readonly base: string;
   constructor(
     readonly space: string,
@@ -76,12 +84,29 @@ export class PlugClient {
       throw new Error("Choose a valid space.");
     this.base = "/v1/spaces/" + encodeURIComponent(space);
   }
+  setUnauthorizedHandler(handler?: () => void) {
+    this.onUnauthorized = handler;
+  }
+  private checkStatus(status: number, handler: (() => void) | undefined) {
+    // A response from an earlier session must not expire the current one.
+    if (status === 401 && handler && handler === this.onUnauthorized) {
+      this.onUnauthorized = undefined;
+      handler();
+    }
+  }
+  private async request(url: string, init: RequestInit) {
+    const handler = this.onUnauthorized;
+    const response = await fetch(url, init);
+    if (url !== this.base + "/auth/login/token" && url !== this.base + "/auth/webauthn/verify")
+      this.checkStatus(response.status, handler);
+    return response;
+  }
   private async json<T>(
     url: string,
     payload?: object,
     signal?: AbortSignal,
   ): Promise<T> {
-    const response = await fetch(url, {
+    const response = await this.request(url, {
       signal,
       method: payload === undefined ? "GET" : "POST",
       credentials: "same-origin",
@@ -92,11 +117,14 @@ export class PlugClient {
       body: JSON.stringify(payload),
     });
     const data = await body(response);
+    if (!response.ok && (data.error?.details?.unregistered_plugin || data.details?.unregistered_plugin))
+      this.extensionChanges.dispatchEvent(new Event("change"));
     if (!response.ok)
       throw new PlugError(
         data.error?.message ?? data.message ?? response.statusText,
-        data.error?.code ?? "http_error",
+        data.error?.code ?? data.code ?? "http_error",
         response.status,
+        data,
       );
     return data;
   }
@@ -120,7 +148,7 @@ export class PlugClient {
       headers["X-Plug-WebAuthn"] = base64url(
         new TextEncoder().encode(JSON.stringify(assertion)),
       );
-    const res = await fetch(this.base + "/rpc", {
+    const res = await this.request(this.base + "/rpc", {
       method: "POST",
       credentials: "same-origin",
       headers,
@@ -153,10 +181,11 @@ export class PlugClient {
     name: string,
     params: object,
     assertion?: Assertion,
+    idempotencyKey = randomId(),
   ) {
     return this.rpc(
       "plugin.command",
-      { plugin_id, name, params, idempotency_key: randomId() },
+      { plugin_id, name, params, idempotency_key: idempotencyKey },
       assertion,
     );
   }
@@ -194,9 +223,117 @@ export class PlugClient {
       { assertion, create_session: true },
     );
   }
-  async upload(blob: Blob): Promise<BlobInfo> {
+  plugins() {
+    return this.demo ? Promise.resolve({ plugins: [] as string[] }) :
+      this.json<{ plugins: string[] }>(this.base + "/plugins", undefined, AbortSignal.timeout(6000));
+  }
+  paseoAgents() {
+    if (this.demo)
+      return Promise.resolve<{ available: boolean; agents: PaseoAgentInfo[]; error?: string }>({
+        available: false,
+        agents: [],
+      });
+    return this.json<{ available: boolean; agents: PaseoAgentInfo[]; error?: string }>(
+      this.base + "/plugins/paseo.bridge/agents",
+      undefined,
+      AbortSignal.timeout(10000),
+    );
+  }
+  paseoTarget(id: string, kind: "project" | "target") {
+    return this.json<PaseoRouteInfo>(
+      this.base + "/plugins/paseo.bridge/" + kind + "/" + encodeURIComponent(id),
+      undefined, AbortSignal.timeout(10000),
+    );
+  }
+  paseoRoute(obligationId: string) {
+    if (this.demo)
+      return Promise.resolve<PaseoRouteInfo>({
+        available: false,
+        resolution: {
+          status: "unbound",
+          source: "none",
+          fallback_used: false,
+          reason: "Demo mode — Paseo live routing is inactive.",
+        },
+        deliveries: [],
+        live_agents: [],
+      });
+    return this.json<PaseoRouteInfo>(
+      this.base + "/plugins/paseo.bridge/route/" + encodeURIComponent(obligationId),
+      undefined,
+      AbortSignal.timeout(10000),
+    );
+  }
+  paseoDeliver(payload: PaseoDeliverPayload) {
+    if (this.demo)
+      return Promise.reject(new PlugError("Paseo delivery is disabled in demo mode", "demo"));
+    return this.json<{ receipt: PaseoDeliveryReceipt }>(
+      this.base + "/plugins/paseo.bridge/deliver",
+      payload,
+      AbortSignal.timeout(20000),
+    );
+  }
+  explainDecision(obligationId: string, refresh = false) {
+    if (this.demo)
+      return Promise.reject(
+        new PlugError("Explain requires a live Plug server with an LLM endpoint.", "demo"),
+      );
+    return this.json<DecisionExplanation>(
+      this.base + "/plugins/editorial.guard/explain/" + encodeURIComponent(obligationId),
+      { refresh },
+      AbortSignal.timeout(30000),
+    );
+  }
+  policyGuide() {
+    if (this.demo)
+      return Promise.resolve<PolicyGuide>({
+        space_id: this.space,
+        mode: "disabled",
+        fail_open: true,
+        configured: false,
+        rubrics: [],
+        markdown: "",
+      });
+    return this.json<PolicyGuide>(
+      this.base + "/plugins/editorial.guard/guide",
+      undefined,
+      AbortSignal.timeout(10000),
+    );
+  }
+  attachFile(targetId: string, file: File, blob: BlobInfo, idempotencyKey?: string) {
+    return this.command("std.artifacts", "artifact.attach", {
+      target_id: targetId,
+      kind: "file",
+      summary: file.name,
+      media_type: file.type || "application/octet-stream",
+      blob_digest: blob.digest,
+      size_bytes: blob.size_bytes,
+    }, undefined, idempotencyKey);
+  }
+  async upload(blob: Blob, onProgress?: (percent: number) => void): Promise<BlobInfo> {
     if (this.demo) return this.demo.upload(blob);
-    const res = await fetch(this.base + "/blobs", {
+    if (onProgress) {
+      return new Promise((resolve, reject) => {
+        const handler = this.onUnauthorized;
+        const request = new XMLHttpRequest();
+        request.open("POST", this.base + "/blobs");
+        request.setRequestHeader("Content-Type", "application/octet-stream");
+        request.setRequestHeader("Plug-RPC", "1");
+        request.responseType = "json";
+        request.upload.onprogress = event => {
+          if (event.lengthComputable && event.total) onProgress(Math.floor(100 * event.loaded / event.total));
+        };
+        request.onload = () => {
+          this.checkStatus(request.status, handler);
+          if (request.status >= 200 && request.status < 300 && request.response?.digest)
+            resolve(request.response as BlobInfo);
+          else reject(new PlugError(request.response?.error?.message ?? "Upload failed", "blob_error", request.status));
+        };
+        request.onerror = request.onabort = () => reject(new Error("File upload interrupted"));
+        request.send(blob);
+      });
+    }
+    const res = await this.request(this.base + "/blobs", {
       method: "POST",
       credentials: "same-origin",
       headers: { "Content-Type": "application/octet-stream", "Plug-RPC": "1" },
@@ -213,7 +350,7 @@ export class PlugClient {
   }
   async download(digest: string) {
     if (this.demo) return this.demo.download(digest);
-    const res = await fetch(
+    const res = await this.request(
       this.base + "/blobs/" + encodeURIComponent(digest),
       { credentials: "same-origin" },
     );

@@ -17,7 +17,7 @@ use tokio::{net::TcpListener, task::JoinHandle};
 
 pub const PROJECT: &str = "01AAAAAAAAAAAAAAAAAAAAAAAA";
 pub const TASK: &str = "01BBBBBBBBBBBBBBBBBBBBBBBB";
-pub const RPC: &str = "/v1/spaces/buildbetter-eng/rpc";
+pub const RPC: &str = "/v1/spaces/test-space/rpc";
 
 pub enum Reply {
     Rpc(Value),
@@ -136,7 +136,7 @@ impl Mock {
     }
     pub fn run(&self, args: &[&str]) -> Output {
         Command::new(env!("CARGO_BIN_EXE_plug"))
-            .env_remove("PLUG_SPACE")
+            .env("PLUG_SPACE", "test-space")
             .env_remove("PLUG_DRY_RUN")
             .env_remove("PLUG_IDEMPOTENCY_KEY")
             .env_remove("PLUG_JSON")

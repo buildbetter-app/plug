@@ -377,6 +377,7 @@ pub struct CelGraphPlugin;
 impl GraphPlugin for CelGraphPlugin {
     fn manifest(&self) -> GraphPluginManifest {
         GraphPluginManifest {
+            skills: Vec::new(),
             plugin_id: PLUGIN_ID.into(),
             traits: vec![],
             default_node_types: BTreeMap::new(),
@@ -386,6 +387,7 @@ impl GraphPlugin for CelGraphPlugin {
     }
 
     fn validate_ontology(&self, ctx: &OntologyCompileView<'_>) -> Result<(), ApiError> {
+        crate::placement::validate_config(ctx.ontology)?;
         let rules = rules(ctx.ontology)?;
         for rule in &rules {
             for source in rule.set.values().chain(rule.validate.iter()) {
@@ -455,6 +457,7 @@ impl GraphPlugin for CelGraphPlugin {
     }
 
     async fn before_commit_validate(&self, ctx: &ValidationPhaseCtx<'_>) -> Result<(), ApiError> {
+        crate::placement::check(ctx).await?;
         for rule in rules(ctx.ontology)? {
             let Some(ref guard) = rule.validate else {
                 continue;

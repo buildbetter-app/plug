@@ -322,6 +322,7 @@ struct LateMutation;
 impl GraphPlugin for LateMutation {
     fn manifest(&self) -> GraphPluginManifest {
         GraphPluginManifest {
+            skills: Vec::new(),
             plugin_id: "test.late".into(),
             traits: vec![],
             default_node_types: Default::default(),

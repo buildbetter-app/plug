@@ -2,6 +2,7 @@ mod args;
 mod commands;
 mod graph;
 mod output;
+mod skill;
 
 use args::Command;
 use clap::Parser;
@@ -21,13 +22,8 @@ struct Cli {
         global = true
     )]
     server: String,
-    #[arg(
-        long,
-        env = "PLUG_SPACE",
-        default_value = "buildbetter-eng",
-        global = true
-    )]
-    space: String,
+    #[arg(long, env = "PLUG_SPACE", global = true)]
+    space: Option<String>,
     /// Bearer credential (env: PLUG_TOKEN).
     #[arg(long, global = true, conflicts_with = "token_file")]
     token: Option<String>,
@@ -67,7 +63,14 @@ impl Cli {
                 Err(error) => return Err(error.into()),
             },
         };
-        let mut client = PlugClient::new(&self.server, &self.space, token)?;
+        let mut client = PlugClient::new(
+            &self.server,
+            self.space.as_deref().unwrap_or("discovery"),
+            token,
+        )?;
+        if self.space.is_none() && !matches!(self.command, Command::Health) {
+            client.select_only_space().await?;
+        }
         if let Some(key) = self.idempotency_key {
             client = client.with_idempotency_key(key);
         }
@@ -82,7 +85,13 @@ impl Cli {
             }
             return Ok(());
         }
-        let value = commands::execute(&client, self.command, self.dry_run).await?;
+        let raw_skill = matches!(self.command, Command::Skill(_)) && !self.json;
+        let value = commands::execute(&client, self.command, self.dry_run, self.json).await?;
+        if raw_skill && let Some(md) = value.as_str() {
+            use std::io::Write;
+            std::io::stdout().lock().write_all(md.as_bytes())?;
+            return Ok(());
+        }
         output::print(&value, self.json)
     }
 }

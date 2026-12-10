@@ -502,6 +502,7 @@ impl IdsPlugin {
 impl GraphPlugin for IdsPlugin {
     fn manifest(&self) -> GraphPluginManifest {
         GraphPluginManifest {
+            skills: Vec::new(),
             plugin_id: PluginId::from(PLUGIN_ID),
             traits: Vec::new(),
             default_node_types: BTreeMap::new(),

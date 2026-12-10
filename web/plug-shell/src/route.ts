@@ -13,7 +13,9 @@ import { useCallback, useEffect, useRef, useState } from "react";
  * Workspace scope and the open detail drawer ride along as query parameters:
  *   #/work/list?project=bb-proj-3&milestone=bb-mile-2&node=bb-task-94
  */
+export type ProjectTab = "overview" | "work" | "decisions" | "chat";
 export type View =
+  | { name: "project"; id: string; tab: ProjectTab }
   | { name: "decisions"; id?: string }
   | { name: "work"; mode: "board" | "list" }
   | { name: "releases" }
@@ -48,6 +50,13 @@ export function parseHash(hash: string): Route {
     node: params.get("node") ?? "",
   };
   switch (parts[0]) {
+    case "project":
+      if (parts[1]) {
+        const tab = parts[2];
+        route.project = parts[1];
+        route.view = { name: "project", id: parts[1], tab: tab === "work" || tab === "decisions" || tab === "chat" ? tab : "overview" };
+      }
+      break;
     case "decisions":
       route.view = { name: "decisions", id: parts[1] || undefined };
       break;
@@ -72,6 +81,9 @@ export function formatHash(route: Route): string {
   let path = "";
   if (v)
     switch (v.name) {
+      case "project":
+        path = "/project/" + enc(v.id) + (v.tab === "overview" ? "" : "/" + v.tab);
+        break;
       case "decisions":
         path = "/decisions" + (v.id ? "/" + enc(v.id) : "");
         break;
@@ -89,7 +101,7 @@ export function formatHash(route: Route): string {
         break;
     }
   const params = new URLSearchParams();
-  if (route.project) params.set("project", route.project);
+  if (route.project && v?.name !== "project") params.set("project", route.project);
   if (route.milestone) params.set("milestone", route.milestone);
   if (route.node) params.set("node", route.node);
   const q = params.toString();
@@ -103,6 +115,8 @@ function isNewPage(a: Route, b: Route) {
     (a.view?.name === "surface" &&
       b.view?.name === "surface" &&
       a.view.id !== b.view.id) ||
+    (a.view?.name === "project" && b.view?.name === "project" &&
+      (a.view.id !== b.view.id || a.view.tab !== b.view.tab || a.milestone !== b.milestone)) ||
     (!a.node && !!b.node)
   );
 }

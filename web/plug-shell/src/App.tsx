@@ -1,14 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Blocks,
-  Bot,
   Box,
-  Cable,
-  ChevronDown,
-  ChevronRight,
   Columns3,
   Flag,
-  Folder,
   GitPullRequest,
   Hand,
   Layers,
@@ -19,7 +14,6 @@ import {
   Search,
   SlidersHorizontal,
   Sun,
-  Wrench,
   X,
 } from "lucide-react";
 import { PlugClient } from "./api/plugClient";
@@ -29,11 +23,8 @@ import NewSurface from "./components/NewSurface";
 import { Empty, Principal } from "./components/UI";
 import { CountBadge } from "./components/ui/badge";
 import { Button } from "./components/ui/button";
-import {
-  Collapsible,
-  CollapsibleContent,
-  CollapsibleTrigger,
-} from "./components/ui/collapsible";
+import { Sidebar, ProjectTree, OrphanMilestones, NavItem, GroupLabel, byName } from "./components/Sidebar";
+import ProjectOverview from "./surfaces/ProjectOverview";
 import {
   Dialog,
   DialogBody,
@@ -51,6 +42,7 @@ import {
   SheetTitle,
 } from "./components/ui/sheet";
 import { decisionItems, splitQueue } from "./decisions";
+import { invalidateDiscussions } from "./hooks/useDiscussion";
 import { useIsDesktop } from "./hooks/useMediaQuery";
 import { cn } from "./lib/utils";
 import {
@@ -64,7 +56,7 @@ import {
   ticket,
   type Graph,
 } from "./model";
-import { useHashRoute, type Route, type View } from "./route";
+import { useHashRoute, type Route, type View, type ProjectTab } from "./route";
 import BundleHost from "./surfaces/BundleHost";
 import Decisions from "./surfaces/Decisions";
 import DeclarativeRenderer from "./surfaces/DeclarativeRenderer";
@@ -77,135 +69,6 @@ import { SEARCH_EVENT, Workspace, type Work } from "./workspace";
 /* ------------------------------------------------------------------ */
 /* Navigation pieces                                                   */
 /* ------------------------------------------------------------------ */
-
-function NavItem({
-  icon,
-  label,
-  active,
-  count,
-  onClick,
-  className,
-}: {
-  icon: React.ReactNode;
-  label: string;
-  active?: boolean;
-  count?: number;
-  onClick: () => void;
-  className?: string;
-}) {
-  return (
-    <button
-      type="button"
-      aria-current={active ? "page" : undefined}
-      onClick={onClick}
-      className={cn(
-        "flex h-8 w-full items-center gap-2.5 rounded-md px-2 text-left text-[13px] font-medium text-subtle-foreground transition-colors hover:bg-accent hover:text-foreground [&>svg]:size-4 [&>svg]:shrink-0 [&>svg]:text-muted-foreground",
-        active && "bg-accent text-foreground [&>svg]:text-foreground",
-        className,
-      )}
-    >
-      {icon}
-      <span className="min-w-0 flex-1 truncate">{label}</span>
-      {!!count && <CountBadge count={count} />}
-    </button>
-  );
-}
-
-function GroupLabel({ children }: { children: React.ReactNode }) {
-  return (
-    <h3 className="px-2 pt-4 pb-1 text-[11px] font-semibold tracking-[0.06em] text-faint-foreground uppercase">
-      {children}
-    </h3>
-  );
-}
-
-function ProjectTree({
-  graph,
-  selected,
-  choose,
-  touch,
-}: {
-  graph: Graph;
-  selected: string;
-  choose: (id: string) => void;
-  touch?: boolean;
-}) {
-  const [collapsed, setCollapsed] = useState<string[]>([]);
-  const projects = graph.nodes.filter((n) => n.node_type === "project");
-  const render = (n: GraphNode, ancestors: string[], depth: number): React.ReactNode => {
-    if (ancestors.includes(n.id)) return null;
-    const children = related(graph, n, "parent_project", "in");
-    const managers = ["human_manager", "agent_manager"].flatMap((k) =>
-      related(graph, n, k).map((m) => (
-        <span
-          key={k + m.id}
-          aria-label={k + " " + nameOf(m)}
-          title={k.replace("_", " ") + " · " + nameOf(m)}
-          className={cn(
-            "inline-flex size-4 items-center justify-center rounded-full text-[9px] font-semibold",
-            m.node_type === "agent" ? "bg-state-review/15 text-state-review" : "bg-secondary text-subtle-foreground",
-          )}
-        >
-          {m.node_type === "agent" ? <Bot className="size-2.5" /> : nameOf(m)[0]}
-        </span>
-      )),
-    );
-    const open = !collapsed.includes(n.id);
-    return (
-      <div key={n.id}>
-        <div
-          className={cn(
-            "group flex items-center gap-1 rounded-md pr-1.5 transition-colors hover:bg-accent",
-            touch ? "min-h-11" : "h-8",
-            selected === n.id && "bg-accent",
-          )}
-          style={{ paddingLeft: 4 + depth * 12 }}
-        >
-          {children.length > 0 ? (
-            <button
-              type="button"
-              aria-label={"Toggle " + nameOf(n)}
-              aria-expanded={open}
-              className="inline-flex size-6 shrink-0 items-center justify-center rounded text-muted-foreground hover:text-foreground"
-              onClick={() =>
-                setCollapsed(open ? [...collapsed, n.id] : collapsed.filter((id) => id !== n.id))
-              }
-            >
-              {open ? <ChevronDown className="size-3.5" /> : <ChevronRight className="size-3.5" />}
-            </button>
-          ) : (
-            <span className="inline-flex size-6 shrink-0 items-center justify-center text-muted-foreground">
-              <Folder className="size-3.5" />
-            </span>
-          )}
-          <button
-            type="button"
-            aria-current={selected === n.id ? "true" : undefined}
-            className={cn(
-              "min-w-0 flex-1 truncate text-left font-medium",
-              touch ? "text-[15px]" : "text-[13px]",
-              selected === n.id ? "text-foreground" : "text-subtle-foreground group-hover:text-foreground",
-            )}
-            onClick={() => choose(n.id)}
-          >
-            {nameOf(n)}
-          </button>
-          <span className="flex -space-x-1">{managers}</span>
-        </div>
-        {open && children.map((c) => render(c, [...ancestors, n.id], depth + 1))}
-      </div>
-    );
-  };
-  if (!projects.length)
-    return <p className="px-2 py-1 text-xs text-muted-foreground">No projects</p>;
-  return (
-    <>
-      {projects
-        .filter((n) => !related(graph, n, "parent_project").length)
-        .map((n) => render(n, [], 0))}
-    </>
-  );
-}
 
 function ConnectionDot({ status, label }: { status: LiveStatus; label?: boolean }) {
   const tone =
@@ -263,8 +126,10 @@ function Shell({
   const [graph, setGraph] = useState<Graph | null>(null),
     [status, setStatus] = useState<LiveStatus>("Connecting"),
     [error, setError] = useState(""),
+    [plugins, setPlugins] = useState<string[]>([]),
     [spaces, setSpaces] = useState<string[]>([client.space]);
   const [modal, setModal] = useState<"" | "surface" | "create">(""),
+    [createScope, setCreateScope] = useState<{ project: string; milestone?: string }>(),
     [newType, setNewType] = useState("task"),
     [step, setStep] = useState<StepRequest | null>(null),
     [sheet, setSheet] = useState<"" | "projects" | "more">("");
@@ -282,7 +147,7 @@ function Shell({
     localStorage.setItem("plug.theme", theme);
     document
       .querySelector('meta[name="theme-color"]')
-      ?.setAttribute("content", theme === "dark" ? "#111214" : "#fbfbfa");
+      ?.setAttribute("content", theme === "dark" ? "#090909" : "#fbfbfa");
   }, [theme]);
 
   /* Graph sync: full snapshot first, then incremental history diffs per SSE commit. */
@@ -315,30 +180,35 @@ function Shell({
               schedule();
             },
             (s) => {
-              if (active) setStatus(s);
+              if (!active) return;
+              setStatus(s);
+              if (s === "Reconnecting" && !client.demo) {
+                // Probe the cookie after a disconnect. AuthGate handles an HTTP 401.
+                void client.me().catch(() => {});
+              }
             },
           );
           initialized = true;
         }
-        if (!client.demo && loadedGraph && loadedRev > 0) {
+        if (!client.demo && loadedGraph) {
           try {
             const [{ entries }, { leases }] = await Promise.all([
               client.rpc("history.list", { after_rev: loadedRev, limit: 100 }),
               client.rpc("lease.list", {}),
             ]);
             if (!active) return;
-            const canPatch =
-              entries.length < 100 &&
-              entries.every(
-                (e) => !e.redacted && e.ontology_rev === loadedGraph!.ontology.version,
-              );
+            const canPatch = entries.every((e, i) =>
+              e.rev === loadedRev + i + 1 && !e.redacted && e.ontology_rev === loadedGraph!.ontology.version
+            );
             if (canPatch) {
               if (entries.length > 0) {
                 loadedRev = entries[entries.length - 1].rev;
                 setRevision(loadedRev);
               }
+              invalidateDiscussions(client, entries);
               loadedGraph = applyCommits(loadedGraph, entries, leases);
               setGraph(loadedGraph);
+              if (entries.length === 100) pending = true;
               return;
             }
           } catch {
@@ -349,6 +219,7 @@ function Shell({
         if (!active) return;
         const snapshot = await loadGraph(client, () => active);
         if (active) {
+          if (loadedGraph) invalidateDiscussions(client);
           loadedGraph = snapshot;
           loadedRev = metaBefore.head_rev;
           setRevision(metaBefore.head_rev);
@@ -374,6 +245,15 @@ function Shell({
     }
     refresh.current = schedule;
     void sync();
+    let discoveryRequest = 0;
+    const discover = async () => {
+      const request = ++discoveryRequest;
+      const result = await client.plugins().catch(() => ({ plugins: [] as string[] }));
+      if (active && request === discoveryRequest) setPlugins(result.plugins);
+    };
+    void discover();
+    window.addEventListener("focus", discover);
+    client.extensionChanges.addEventListener("change", discover);
     client
       .spaces()
       .then((data) => {
@@ -385,6 +265,8 @@ function Shell({
       });
     return () => {
       active = false;
+      window.removeEventListener("focus", discover);
+      client.extensionChanges.removeEventListener("change", discover);
       clearTimeout(timer);
       stop?.();
     };
@@ -431,11 +313,15 @@ function Shell({
     setSheet("");
     navigate({ view, node: "", ...extra });
   };
+  const openProject = (id: string, tab: ProjectTab = "overview", milestone = "") =>
+    go({ name: "project", id, tab }, { project: id, milestone });
   const setScope = (scope: Partial<Pick<Route, "project" | "milestone">>) => {
     setSheet("");
-    navigate({ project: "", milestone: "", ...scope }, { replace: true });
+    navigate({ ...(route.view?.name === "project" ? { view: { name: "work", mode: "board" } as View } : {}), project: "", milestone: "", ...scope }, { replace: true });
   };
-  const create = useCallback((type = "task") => {
+  const create = useCallback<Work["create"]>((type = "task", scope) => {
+    setSheet("");
+    setCreateScope(scope);
     setNewType(type);
     setModal("create");
   }, []);
@@ -471,7 +357,19 @@ function Shell({
   const projectNode = route.project ? graph?.byId.get(route.project) : undefined;
   const milestoneNode = route.milestone ? graph?.byId.get(route.milestone) : undefined;
   const surfaces = graph?.nodes.filter((n) => n.node_type === "_surface") ?? [];
-  const milestones = graph?.nodes.filter((n) => n.node_type === "milestone") ?? [];
+  const orphanMilestones = useMemo(
+    () =>
+      graph
+        ? graph.nodes
+            .filter(
+              (n) =>
+                n.node_type === "milestone" &&
+                !related(graph, n, "in_project").some((p) => p.node_type === "project"),
+            )
+            .sort(byName)
+        : [],
+    [graph],
+  );
   const title = viewTitle(view, surface);
   const detailNode = route.node ? graph?.byId.get(route.node) : undefined;
   const searchable = view?.name === "decisions" || view?.name === "work";
@@ -481,6 +379,7 @@ function Shell({
         client,
         graph,
         session,
+        plugins,
         project: activeProject,
         milestone: activeMilestone,
         run,
@@ -496,6 +395,11 @@ function Shell({
   let content: React.ReactNode = null;
   if (graph)
     switch (view?.name) {
+      case "project":
+        content = projectNode?.node_type === "project"
+          ? <ProjectOverview key={projectNode.id} node={projectNode} tab={view.tab} openProject={openProject} />
+          : <Empty>Project unavailable.</Empty>;
+        break;
       case "decisions":
         content = (
           <Decisions
@@ -638,88 +542,9 @@ function Shell({
     </NativeSelect>
   );
 
-  const sidebar = (
-    <aside className="flex w-[248px] shrink-0 flex-col border-r border-border">
-      <div className="flex h-12 shrink-0 items-center gap-1.5 px-3">
-        <span className="inline-flex size-6 shrink-0 items-center justify-center rounded-md bg-primary text-primary-foreground">
-          <Cable className="size-3.5" />
-        </span>
-        {spacePicker}
-      </div>
-      <nav aria-label="Workspace" className="min-h-0 flex-1 overflow-y-auto px-2 pb-3">
-        <div className="grid gap-0.5 pt-1">
-          <NavItem
-            icon={<Hand />}
-            label="Decisions"
-            count={needsYou}
-            active={view?.name === "decisions"}
-            onClick={() => go({ name: "decisions" })}
-          />
-          <NavItem
-            icon={<Columns3 />}
-            label="Work"
-            active={view?.name === "work"}
-            onClick={() =>
-              go({ name: "work", mode: view?.name === "work" ? view.mode : "board" })
-            }
-          />
-          <NavItem
-            icon={<GitPullRequest />}
-            label="Releases & Milestones"
-            active={view?.name === "releases"}
-            onClick={() => go({ name: "releases" })}
-          />
-        </div>
-        <GroupLabel>Projects</GroupLabel>
-        <NavItem
-          icon={<Layers />}
-          label="All projects"
-          active={!route.project}
-          onClick={() => setScope({ milestone: route.milestone })}
-        />
-        {graph && (
-          <ProjectTree
-            graph={graph}
-            selected={route.project}
-            choose={(id) => setScope({ project: id, milestone: route.milestone })}
-          />
-        )}
-        {milestones.length > 0 && (
-          <>
-            <GroupLabel>Milestones</GroupLabel>
-            {milestones.map((n) => (
-              <NavItem
-                key={n.id}
-                icon={<Flag />}
-                label={nameOf(n)}
-                active={route.milestone === n.id}
-                onClick={() =>
-                  setScope({
-                    project: route.project,
-                    milestone: route.milestone === n.id ? "" : n.id,
-                  })
-                }
-              />
-            ))}
-          </>
-        )}
-      </nav>
-      <Collapsible className="shrink-0 border-t border-border px-2 py-1.5">
-        <CollapsibleTrigger className="h-8 px-2 text-xs text-muted-foreground">
-          <Wrench className="size-3.5" />
-          Workspace tools
-        </CollapsibleTrigger>
-        <CollapsibleContent className="pb-1">{workspaceTools(false)}</CollapsibleContent>
-      </Collapsible>
-      <div className="flex h-12 shrink-0 items-center gap-2 border-t border-border px-3">
-        <Principal
-          node={session.principal_node}
-          id={session.actor!.id}
-          provider={session.actor!.authentication_plugin}
-        />
-      </div>
-    </aside>
-  );
+  const sidebar = <Sidebar graph={graph} session={session} view={view} route={route}
+    spacePicker={spacePicker} tools={workspaceTools(false)} orphanMilestones={orphanMilestones}
+    needsYou={needsYou} go={go} inspect={inspect} setScope={setScope} openProject={openProject} create={create} />;
 
   const header = (
     <header className="flex h-12 shrink-0 items-center gap-2 border-b border-border px-3 desk:px-5">
@@ -745,7 +570,7 @@ function Shell({
         <Button
           variant="ghost"
           size={desktop ? "icon-sm" : "icon-touch"}
-          aria-label={view?.name === "decisions" ? "Search and filter decisions" : "Search issues"}
+          aria-label={view?.name === "decisions" ? "Search and filter decisions" : "Search " + (graph?.ontology.node_types.task?.display_name.toLowerCase() || "work item") + "s"}
           onClick={() => window.dispatchEvent(new Event(SEARCH_EVENT))}
         >
           <Search />
@@ -755,13 +580,13 @@ function Shell({
         <Button
           size={desktop ? "sm" : "icon-touch"}
           variant={desktop ? "default" : "ghost"}
-          aria-label="New issue"
+          aria-label={"New " + graph.ontology.node_types.task?.display_name.toLowerCase()}
           onClick={() => create("task")}
         >
           <Plus />
           {desktop && (
             <>
-              New issue <Kbd className="border-primary-foreground/20 bg-primary-foreground/10 text-primary-foreground">C</Kbd>
+              New {graph.ontology.node_types.task?.display_name.toLowerCase()} <Kbd className="border-primary-foreground/20 bg-primary-foreground/10 text-primary-foreground">C</Kbd>
             </>
           )}
         </Button>
@@ -807,8 +632,8 @@ function Shell({
     <div className="flex h-dvh overflow-hidden bg-background text-foreground">
       {desktop && sidebar}
       <main className="flex min-w-0 flex-1 flex-col">
-        {header}
-        {!desktop && scopeChips && (
+        {view?.name !== "project" && header}
+        {!desktop && view?.name !== "project" && scopeChips && (
           <div className="flex h-10 shrink-0 items-center gap-2 overflow-x-auto border-b border-border px-3">
             {scopeChips}
           </div>
@@ -855,10 +680,10 @@ function Shell({
           <Dialog open={modal === "create"} onOpenChange={(o) => !o && setModal("")}>
             <DialogContent aria-describedby={undefined}>
               <DialogHeader>
-                <DialogTitle>{"Create " + (newType === "task" ? "issue" : newType)}</DialogTitle>
+                <DialogTitle>{"Create " + (graph?.ontology.node_types[newType]?.display_name.toLowerCase() ?? newType)}</DialogTitle>
               </DialogHeader>
               <DialogBody>
-                <SchemaForm type={newType} done={() => setModal("")} />
+                <SchemaForm scope={createScope} decision={newType === "decision"} type={newType === "decision" ? "task" : newType} done={() => setModal("")} />
               </DialogBody>
             </DialogContent>
           </Dialog>
@@ -897,36 +722,32 @@ function Shell({
                   <SheetHeader>
                     <SheetTitle>Projects</SheetTitle>
                     <SheetDescription id="projects-desc">
-                      Scope {title} without leaving it.
+                      Choose a project or milestone.
                     </SheetDescription>
                   </SheetHeader>
                   <SheetBody className="grid gap-0.5">
                     <NavItem
                       icon={<Layers />}
                       label="All projects"
-                      active={!route.project}
+                      active={!route.project && !route.milestone}
                       className="h-11 text-[15px]"
-                      onClick={() => setScope({ milestone: route.milestone })}
+                      onClick={() => setScope({})}
                     />
                     <ProjectTree
                       graph={work.graph}
                       touch
-                      selected={route.project}
-                      choose={(id) => setScope({ project: id, milestone: route.milestone })}
+                      selectedProject={route.project}
+                      selectedMilestone={route.milestone}
+                      create={create}
+                      chooseProject={id => openProject(id)}
+                      chooseMilestone={(id, m) => openProject(id, "work", m)}
+                      inspectNode={(n) => {
+                        setSheet("");
+                        inspect(n);
+                      }}
                     />
-                    {milestones.length > 0 && <GroupLabel>Milestones</GroupLabel>}
-                    {milestones.map((n) => (
-                      <NavItem
-                        key={n.id}
-                        icon={<Flag />}
-                        label={nameOf(n)}
-                        active={route.milestone === n.id}
-                        className="h-11 text-[15px]"
-                        onClick={() =>
-                          setScope({ project: route.project, milestone: route.milestone === n.id ? "" : n.id })
-                        }
-                      />
-                    ))}
+                    <OrphanMilestones milestones={orphanMilestones} selected={route.milestone} create={create}
+                      choose={id => setScope({ milestone: route.milestone === id ? "" : id })} />
                   </SheetBody>
                 </SheetContent>
               </Sheet>
@@ -986,7 +807,7 @@ function Shell({
 export default function App() {
   const query = new URLSearchParams(location.search);
   const [discovered, setDiscovered] = useState<string[]>([]);
-  const [space, setSpace] = useState(query.get("space") || "buildbetter-eng"),
+  const [space, setSpace] = useState(query.get("space") || ""),
     [demo, setDemo] = useState(query.get("demo") === "1"),
     [client, setClient] = useState<PlugClient | null>(null),
     [failure, setFailure] = useState("");
@@ -998,10 +819,11 @@ export default function App() {
     async function connect() {
       if (demo) {
         const { Demo } = await import("./api/demo");
-        if (active) setClient(new PlugClient(space, new Demo()));
+        const id = space || "demo";
+        if (active) setClient(new PlugClient(id, new Demo(id)));
         return;
       }
-      let id = space;
+      let id = space || "default";
       try {
         const res = await fetch("/healthz", {
           credentials: "same-origin",

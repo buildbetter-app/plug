@@ -41,12 +41,17 @@ describe("uploadable Linear bundle", () => {
         kind: "task",
       },
     };
+    const order = ["deferred", "open", "blocked", "in_progress", "in_review", "done", "cancelled"];
     const parent = {
       postMessage: vi.fn((request, origin) => {
         expect(origin).toBe("https://host.test");
         const { id, method, params } = request;
         let result;
-        if (method === "node.query")
+        if (method === "space.ontology")
+          result = { node_types: { task: { compose: [{ trait: "std.stateful", config: {
+            order, states: Object.fromEntries([...order].sort().map(state => [state, {}])),
+          } }] } } };
+        else if (method === "node.query")
           result = params.cursor
             ? { nodes: [owner] }
             : { nodes: [task], next_cursor: "next" };
@@ -92,13 +97,15 @@ describe("uploadable Linear bundle", () => {
       expect(doc.querySelector("article")?.textContent).toContain("Alice"),
     );
     expect(doc.documentElement.classList.contains("light")).toBe(true);
+    expect(Array.from(doc.querySelectorAll(".lane h2"), el => el.childNodes[1].textContent))
+      .toEqual(["Deferred", "Open", "Blocked", "In Progress", "In Review", "Done", "Cancelled"]);
     doc.getElementById("list")!.click();
     const select = doc.querySelector("article select") as HTMLSelectElement;
     select.value = "start";
     select.dispatchEvent(new Event("change"));
     await waitFor(() =>
       expect(doc.querySelector("article option")?.textContent).toBe(
-        "In progress",
+        "In Progress",
       ),
     );
     expect(parent.postMessage).toHaveBeenCalledWith(

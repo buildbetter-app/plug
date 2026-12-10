@@ -1,5 +1,18 @@
 {
   "plugin_id": "std.artifacts",
+  "skills": [
+    {
+      "id": "std.artifacts/attachments",
+      "title": "Attach supporting files",
+      "body_md": "Use `plug attach TARGET --file PATH --kind file --media-type TYPE --summary \"$SUMMARY\"` to upload a file and link it to its target. Use `plug comment TARGET --body \"$TEXT\" --attach PATH` to attach evidence to a comment.",
+      "requires": {
+        "node_types": [
+          "artifact"
+        ]
+      },
+      "order": 60
+    }
+  ],
   "traits": [
     {
       "key": "std.attachable",

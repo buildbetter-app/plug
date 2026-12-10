@@ -1,5 +1,6 @@
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
+import { PlugError } from "../api/plugClient";
 import type { Edge } from "../api/types";
 import {
   decisionItems,
@@ -64,6 +65,173 @@ describe("queue model", () => {
 });
 
 describe("Decisions view", () => {
+  it("preuploads dropped files, removes a queued file, and links the remaining blob on confirm", async () => {
+    const w = await demoWork();
+    const upload = vi.spyOn(w.client, "upload");
+    let finish!: () => void;
+    upload.mockImplementation((file) => new Promise((resolve) => {
+      finish = () => resolve({ digest: "a".repeat(64), size_bytes: file.size });
+    }));
+    const command = vi.spyOn(w.client, "command");
+    renderWork(w, <Decisions />);
+    const r = await reader(REDIS);
+    fireEvent.click(within(r).getByRole("radio", { name: /Scale cluster/ }));
+    const files = [new File(["old"], "old.log"), new File(["data"], "graph.png", { type: "image/png" })];
+    const zone = within(r).getByLabelText("Attach files").closest("label")!;
+    const transfer = { files, types: ["Files"] };
+    fireEvent.dragOver(zone, { dataTransfer: transfer });
+    expect(zone.className).toContain("border-primary");
+    fireEvent.drop(zone, { dataTransfer: transfer });
+    expect(zone.className).not.toContain("border-primary");
+    expect(upload.mock.calls.map(([file]) => file)).toEqual(files);
+    expect(within(r).getByText("4 B")).toBeTruthy();
+    expect(command).not.toHaveBeenCalled();
+    const confirm = within(r).getByRole("button", { name: "Confirm: Scale cluster" }) as HTMLButtonElement;
+    expect(confirm.disabled).toBe(true);
+    fireEvent.click(within(r).getByRole("button", { name: "Remove old.log" }));
+    await act(async () => finish());
+    expect(confirm.disabled).toBe(false);
+    fireEvent.click(confirm);
+    await reader(COOKIES);
+    expect(command.mock.calls.map((call) => call[1])).toEqual(["artifact.attach", "obligation.attest"]);
+    expect(command.mock.calls[0][2]).toEqual({
+      target_id: "issue-153", kind: "file", summary: "graph.png",
+      media_type: "image/png", blob_digest: "a".repeat(64), size_bytes: 4,
+    });
+  });
+
+  it("pastes a screenshot into Ask agent without consuming files selected for the decision", async () => {
+    const w = await demoWork();
+    vi.spyOn(w.client, "upload").mockImplementation(async (f) => ({ digest: "b".repeat(64), size_bytes: f.size }));
+    const command = vi.spyOn(w.client, "command");
+    renderWork(w, <Decisions />);
+    await reader(REDIS);
+    fireEvent.click(screen.getByRole("button", { name: /Ship navigation v2/ }));
+    const r = await reader(NAV);
+    fireEvent.change(within(r).getByLabelText("Attach files"), { target: { files: [new File(["d"], "decision.bin")] } });
+    fireEvent.click(within(r).getByRole("button", { name: "Ask agent" }));
+    const ask = within(r).getByRole("region", { name: "Ask agent" });
+    const question = within(ask).getByRole("textbox");
+    const png = new File(["img"], "question.png", { type: "image/png" });
+    fireEvent.paste(question, { clipboardData: { items: [{ kind: "file", getAsFile: () => png }] } });
+    fireEvent.change(question, { target: { value: "Does this look right?" } });
+    const post = within(ask).getByRole("button", { name: "Post question" }) as HTMLButtonElement;
+    await waitFor(() => expect(post.disabled).toBe(false));
+    fireEvent.click(post);
+    await screen.findByText("Question posted to issue-154");
+    expect(command.mock.calls.filter((c) => c[1] === "artifact.attach").map((c) => c[2])).toEqual([
+      expect.objectContaining({ target_id: "issue-154", summary: "question.png" }),
+    ]);
+    expect(within(r).getByText("decision.bin")).toBeTruthy();
+    fireEvent.click(within(r).getByRole("button", { name: "Veto" }));
+    await screen.findByText("Recorded: Veto");
+    expect(command.mock.calls.filter((c) => c[1] === "artifact.attach")[1][2]).toEqual(
+      expect.objectContaining({ target_id: "issue-154", summary: "decision.bin", media_type: "application/octet-stream" }),
+    );
+  });
+
+  it("retries an incomplete attachment batch with the same key before casting a vote", async () => {
+    const w = await demoWork();
+    vi.spyOn(w.client, "upload").mockResolvedValue({ digest: "f".repeat(64), size_bytes: 1 });
+    const attach = vi.spyOn(w.client, "attachFile")
+      .mockResolvedValueOnce({ revision: 2, results: [] })
+      .mockRejectedValueOnce(new TypeError("Failed to fetch"))
+      .mockResolvedValueOnce({ revision: 3, results: [] });
+    const command = vi.spyOn(w.client, "command");
+    renderWork(w, <Decisions />);
+    const r = await reader(REDIS);
+    fireEvent.click(within(r).getByRole("radio", { name: /Scale cluster/ }));
+    fireEvent.change(within(r).getByLabelText("Attach files"), { target: { files: [new File(["a"], "a.txt"), new File(["b"], "b.txt")] } });
+    const confirm = within(r).getByRole("button", { name: "Confirm: Scale cluster" }) as HTMLButtonElement;
+    await waitFor(() => expect(confirm.disabled).toBe(false));
+    fireEvent.click(confirm);
+    expect(await within(r).findByText(/Couldn’t attach b.txt/)).toBeTruthy();
+    expect(command).not.toHaveBeenCalled();
+    fireEvent.click(within(r).getByRole("button", { name: "Retry" }));
+    await reader(COOKIES);
+    expect(attach.mock.calls.map(([, file]) => file.name)).toEqual(["a.txt", "b.txt", "b.txt"]);
+    expect(attach.mock.calls[2][3]).toBe(attach.mock.calls[1][3]);
+    expect(command).toHaveBeenCalledTimes(1);
+  });
+
+  it("advances after the vote commits and retries only the original workspace delivery", async () => {
+    const w = await demoWork({ plugins: ["paseo.bridge"] });
+    const agent = { id: "db", shortId: "db", workspaceTitle: "DB Optimization", cwd: "~/db", name: "coordinator", provider: "gemini", status: "idle" };
+    vi.spyOn(w.client, "paseoRoute").mockResolvedValue({
+      available: true, resolution: { status: "live", source: "task_owner", paseo_agent_id: agent.id, workspace_title: agent.workspaceTitle, fallback_used: false, reason: "" },
+      deliveries: [], live_agents: [{ ...agent, id: "ui-2", shortId: "ui-2", workspaceTitle: "Web Shell" }, agent, { ...agent, id: "ui-1", shortId: "ui-1", workspaceTitle: "Web Shell" }],
+    });
+    vi.spyOn(w.client, "upload").mockResolvedValue({ digest: "a".repeat(64), size_bytes: 1 });
+    const delivery = vi.spyOn(w.client, "paseoDeliver");
+    let failSend!: (e: Error) => void;
+    delivery.mockImplementationOnce(() => new Promise((_, reject) => { failSend = reject; }))
+      .mockResolvedValueOnce({ receipt: { id: "receipt", space_id: "demo", target_node_id: "issue-153", paseo_agent_id: "db", agent_name: "coordinator", event_kind: "decision_attested", status: "sent", delivered_at_ms: 0, message_preview: "" } });
+    const real = w.client.command.bind(w.client);
+    let finishVote!: () => void;
+    const command = vi.spyOn(w.client, "command").mockImplementation(async (...args) => {
+      if (args[1] === "obligation.attest") await new Promise<void>((resolve) => { finishVote = resolve; });
+      return real(...args);
+    });
+    const view = renderWork(w, <Decisions />);
+    const r = await reader(REDIS);
+    expect(await within(r).findByText("Will notify coordinator · DB Optimization")).toBeTruthy();
+    expect(within(r).getAllByRole("option").slice(1).map((option) => option.textContent)).toEqual([
+      "DB Optimization · coordinator · idle (gemini)",
+      "Web Shell · coordinator [ui-1] · idle (gemini)",
+      "Web Shell · coordinator [ui-2] · idle (gemini)",
+    ]);
+    fireEvent.click(within(r).getByRole("radio", { name: /Scale cluster/ }));
+    fireEvent.click(within(r).getByRole("button", { name: "Add note" }));
+    fireEvent.paste(within(r).getByLabelText("Note (optional)"), { clipboardData: { files: [new File(["f"], "trace.txt")] } });
+    const confirm = within(r).getByRole("button", { name: "Confirm: Scale cluster" }) as HTMLButtonElement;
+    await waitFor(() => expect(confirm.disabled).toBe(false));
+    fireEvent.click(confirm);
+    expect(within(r).getByRole("button", { name: "Saving…" })).toBeTruthy();
+    await waitFor(() => expect(finishVote).toBeTypeOf("function"));
+    expect(delivery).not.toHaveBeenCalled();
+    await act(async () => finishVote());
+    await reader(COOKIES);
+    expect(within(screen.getByRole("list", { name: "Needs you" })).queryByText(REDIS)).toBeNull();
+    expect(screen.getByText(/Recorded: Scale cluster · Notifying coordinator \(DB Optimization\)/)).toBeTruthy();
+    expect(delivery).toHaveBeenCalledWith(expect.objectContaining({ obligation_id: "redis", paseo_agent_id: "db", note: "Attachments: trace.txt" }));
+    await act(async () => failSend(new Error("offline")));
+    fireEvent.click(await screen.findByRole("button", { name: "Retry" }));
+    expect(await screen.findByText(/Delivered to coordinator \(DB Optimization\)/)).toBeTruthy();
+    expect(delivery.mock.calls[1]).toEqual(delivery.mock.calls[0]);
+    expect(command.mock.calls.map((c) => c[1])).toEqual(["artifact.attach", "obligation.attest"]);
+
+    const reopened = w.graph.nodes.map((n) => n.id === "redis" ? { ...n, fields: { ...n.fields, epoch: 2 } } : n);
+    view.rerenderWork({ ...w, graph: graphOf(reopened, w.graph.edges, [], w.graph.ontology) });
+    expect(within(screen.getByRole("list", { name: "Needs you" })).getByText(REDIS)).toBeTruthy();
+  });
+
+  it("shows extension controls only after discovery and quietly handles a missing mount", async () => {
+    const w = await demoWork();
+    const missing = new PlugError("plugin not registered", "not_found", 404);
+    const route = vi.spyOn(w.client, "paseoRoute").mockResolvedValue({
+      available: true, resolution: { status: "unbound", source: "none", fallback_used: false, reason: "Unbound" },
+      deliveries: [], live_agents: [],
+    });
+    const explain = vi.spyOn(w.client, "explainDecision").mockRejectedValue(missing);
+    const { rerenderWork } = renderWork(w, <Decisions />);
+    const r = await reader(REDIS);
+    expect(route).not.toHaveBeenCalled();
+    expect(within(r).queryByLabelText("Paseo agent routing")).toBeNull();
+    expect(within(r).queryByRole("button", { name: /Explain for me/ })).toBeNull();
+
+    rerenderWork({ ...w, plugins: ["paseo.bridge", "editorial.guard"] });
+    expect(await within(r).findByLabelText("Paseo agent routing")).toBeTruthy();
+    route.mockRejectedValueOnce(missing);
+    fireEvent.click(within(r).getByRole("button", { name: "Refresh Paseo agents" }));
+    fireEvent.click(within(r).getByRole("button", { name: /Explain for me/ }));
+    await waitFor(() => {
+      expect(within(r).queryByLabelText("Paseo agent routing")).toBeNull();
+      expect(within(r).queryByRole("button", { name: /Explain for me/ })).toBeNull();
+    });
+    expect(explain).toHaveBeenCalledTimes(1);
+    expect(screen.queryByText("plugin not registered")).toBeNull();
+  });
+
   it("lands on the most urgent decision and shows its context without a drawer", async () => {
     const w = await demoWork();
     renderWork(w, <Decisions />);
@@ -128,6 +296,70 @@ describe("Decisions view", () => {
         undefined,
       ),
     );
+  });
+
+  it("reviews the full response, files, note and selected recipient before confirming a long choice", async () => {
+    const w = await demoWork({ plugins: ["paseo.bridge"] });
+    const choice = "Retire idle Production & Staging caches after the final snapshot";
+    const schema = responseSchema(w.graph.byId.get("redis")!)!;
+    schema.properties!.action["x-options"]![0].label = choice;
+    const prefix = "Coordinator ".repeat(12);
+    const agents = ["east", "west"].map((id) => ({
+      id, shortId: id, workspaceTitle: "Cache", name: prefix + id, status: "idle", cwd: "/cache", provider: "gemini",
+    }));
+    vi.spyOn(w.client, "paseoRoute").mockResolvedValue({
+      available: true, live_agents: agents, deliveries: [],
+      resolution: { status: "unbound", source: "none", fallback_used: false, reason: "" },
+    });
+    vi.spyOn(w.client, "upload").mockResolvedValue({ digest: "a".repeat(64), size_bytes: 1 });
+    const command = vi.spyOn(w.client, "command");
+    const send = vi.spyOn(w.client, "paseoDeliver");
+    renderWork(w, <Decisions />);
+    const r = await reader(REDIS);
+    const select = await within(r).findByRole("combobox", { name: "Notify on action:" });
+    const labels = within(select).getAllByRole("option").slice(1).map(o => o.textContent);
+    expect(labels).toEqual(agents.map(a => `Cache · ${prefix.slice(0, 59)}… [${a.id}] · idle (gemini)`));
+    fireEvent.change(select, { target: { value: "west" } });
+    fireEvent.click(within(r).getByRole("radio", { name: new RegExp(choice) }));
+    fireEvent.click(within(r).getByRole("button", { name: "Ops" }));
+    fireEvent.click(within(r).getByRole("button", { name: "Add note" }));
+    const note = within(r).getByLabelText("Note (optional)");
+    fireEvent.change(note, { target: { value: "Snapshot verified" } });
+    fireEvent.paste(note, { clipboardData: { files: [new File(["x"], "cache.log")] } });
+    const review = within(r).getByRole("button", { name: "Review & confirm" }) as HTMLButtonElement;
+    await waitFor(() => expect(review.disabled).toBe(false));
+    fireEvent.click(review);
+    const dialog = within(await screen.findByRole("dialog", { name: "Review your decision" }));
+    expect(dialog.getByText(`Mitigation: ${choice} · Notify: Ops`)).toBeTruthy();
+    expect(dialog.getByText("Snapshot verified")).toBeTruthy();
+    expect(dialog.getByText("cache.log")).toBeTruthy();
+    expect(dialog.getByText(agents[1].name + " [west] (Cache)")).toBeTruthy();
+    fireEvent.click(dialog.getByRole("button", { name: "Cancel" }));
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(command).not.toHaveBeenCalled();
+    fireEvent.click(review);
+    fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Confirm" }));
+    await reader(COOKIES);
+    expect(command.mock.calls.map(c => c[1])).toEqual(["artifact.attach", "obligation.attest"]);
+    expect(command.mock.calls[1][2]).toMatchObject({ response: { action: "xtrim", notify: ["ops"] }, note: "Snapshot verified" });
+    expect(send).toHaveBeenCalledWith(expect.objectContaining({ paseo_agent_id: "west" }));
+  });
+
+  it("keeps recent decision notices newest first and dismisses them individually", async () => {
+    renderWork(await demoWork(), <Decisions />);
+    const r = await reader(REDIS);
+    fireEvent.click(within(r).getByRole("radio", { name: /One-time XTRIM/ }));
+    fireEvent.click(within(r).getByRole("button", { name: "Confirm: One-time XTRIM" }));
+    await reader(COOKIES);
+    fireEvent.click(within(screen.getByRole("list", { name: "Needs you" })).getByRole("button", { name: /Ship navigation v2/ }));
+    fireEvent.click(within(await reader(NAV)).getByRole("button", { name: "Approve" }));
+    const list = within(await screen.findByRole("list", { name: "Notifications" }));
+    await waitFor(() => expect(list.getAllByRole("status").map(t => t.textContent)).toEqual([
+      "Recorded: Approve", "Recorded: One-time XTRIM",
+    ]));
+    fireEvent.click(list.getAllByRole("button", { name: "Dismiss notification" })[0]);
+    expect(list.getAllByRole("status")).toHaveLength(1);
+    expect(list.getByText("Recorded: One-time XTRIM")).toBeTruthy();
   });
 
   it("splits closed-target decisions into a collapsed, read-only bucket", async () => {
@@ -415,6 +647,29 @@ describe("Decisions view", () => {
     fireEvent.click(within(r).getByRole("radio", { name: /One-time XTRIM/ }));
     fireEvent.click(within(r).getByRole("button", { name: "Confirm: One-time XTRIM" }));
     expect(await screen.findByText("Recorded: One-time XTRIM")).toBeTruthy();
+  });
+
+  it("reports the stored vote if another tab answered during an uncertain submission", async () => {
+    const w = await demoWork({ plugins: ["paseo.bridge"] });
+    const agent = { id: "db", shortId: "db", name: "coordinator", workspaceTitle: "DB Optimization", cwd: "~/db", status: "idle", provider: "gemini" };
+    vi.spyOn(w.client, "paseoRoute").mockResolvedValue({
+      available: true, live_agents: [agent], deliveries: [],
+      resolution: { status: "live", source: "task_owner", paseo_agent_id: agent.id, fallback_used: false, reason: "" },
+    });
+    const send = vi.spyOn(w.client, "paseoDeliver");
+    const real = w.client.command.bind(w.client);
+    vi.spyOn(w.client, "command").mockImplementationOnce(async (plugin, op, params) => {
+      await real(plugin, op, { ...params, response: { action: "scale" } });
+      throw new TypeError("Failed to fetch");
+    });
+    renderWork(w, <Decisions />);
+    const r = await reader(REDIS);
+    await within(r).findByText("Will notify coordinator · DB Optimization");
+    fireEvent.click(within(r).getByRole("radio", { name: /One-time XTRIM/ }));
+    fireEvent.click(within(r).getByRole("button", { name: "Confirm: One-time XTRIM" }));
+    expect(await screen.findByText("Recorded: Scale cluster")).toBeTruthy();
+    await reader(COOKIES);
+    expect(send).not.toHaveBeenCalled();
   });
 
   it("mobile focus mode shows one decision with progress, prev/next and a list drawer", async () => {

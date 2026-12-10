@@ -1,39 +1,41 @@
 import { useState } from "react";
+import { randomId } from "../api/plugClient";
 import type {
   Fields,
   FieldSchema,
   GraphNode,
-  ObjectSchema,
   Op,
 } from "../api/types";
-import { apply, humanize, linkOp } from "../model";
+import { apply, fieldOptions, flatten, humanize, linkOp } from "../model";
 import { useWork } from "../workspace";
 import { Button } from "../components/ui/button";
 import { Input, Label, NativeSelect } from "../components/ui/input";
 import { Textarea } from "../components/ui/textarea";
-function flatten(schema: ObjectSchema): ObjectSchema {
-  const parts = (schema.allOf ?? []).map(flatten);
-  return {
-    properties: Object.assign(
-      {},
-      ...parts.map((p) => p.properties),
-      schema.properties,
-    ),
-    required: [
-      ...new Set([
-        ...parts.flatMap((p) => p.required ?? []),
-        ...(schema.required ?? []),
-      ]),
-    ],
-  };
+
+interface DecisionGate {
+  key: string;
+  params: { policy_key: "human_decision"; target_id: string; prompt: string; response_schema?: Fields };
 }
+
+function parseResponseSchema(raw: string): Fields | undefined {
+  if (!raw.trim()) return undefined;
+  try {
+    const schema = JSON.parse(raw);
+    if (schema && typeof schema === "object" && !Array.isArray(schema)) return schema;
+  } catch {
+    // Malformed JSON and non-object values get the same field-level guidance.
+  }
+  throw new Error("Enter a JSON object for the response schema.");
+}
+
 function inputType(schema: FieldSchema) {
   return Array.isArray(schema.type)
     ? schema.type.find((t) => t !== "null")
     : schema.type;
 }
 function decode(raw: string, schema: FieldSchema) {
-  if (schema.enum) return schema.enum.find((x) => String(x) === raw);
+  const choice = fieldOptions(schema)?.find(o => String(o.value) === raw);
+  if (choice) return choice.value;
   switch (inputType(schema)) {
     case "integer":
     case "number":
@@ -52,13 +54,19 @@ export default function SchemaForm({
   node,
   done,
   only,
+  scope,
+  decision = false,
 }: {
   type: string;
   node?: GraphNode;
   done?: () => void;
   only?: string[];
+  scope?: { project: string; milestone?: string };
+  decision?: boolean;
 }) {
-  const { graph, client, run, project, milestone } = useWork();
+  const work = useWork();
+  const { graph, client, run } = work;
+  const { project, milestone } = scope ?? work;
   const def = graph.ontology.node_types[type];
   const schema = flatten(def?.fields_schema ?? {});
   const managed = new Set([
@@ -88,9 +96,9 @@ export default function SchemaForm({
       props.map(([key, s]) => {
         const value =
           node?.fields[key] ??
-          s.default ??
+          (fieldOptions(s)?.some(o => o.value === s.default && o.deprecated) ? undefined : s.default) ??
           (schema.required?.includes(key)
-            ? (s.enum?.[0] ??
+            ? (fieldOptions(s)?.find(o => !o.deprecated)?.value ??
               (inputType(s) === "array"
                 ? []
                 : inputType(s) === "boolean"
@@ -105,6 +113,9 @@ export default function SchemaForm({
     );
   const [base, setBase] = useState(() => ({ node, values: initial() })),
     [values, setValues] = useState<Record<string, string>>(initial),
+    [prompt, setPrompt] = useState(""),
+    [responseSchema, setResponseSchema] = useState(""),
+    [pendingGate, setPendingGate] = useState<DecisionGate>(),
     [busy, setBusy] = useState(false),
     [message, setMessage] = useState("");
   if (!def)
@@ -113,11 +124,57 @@ export default function SchemaForm({
         Unknown node type {type}
       </p>
     );
+  const needsDecision = !node && type === "task" && (decision || values.kind === "decision");
+  async function openGate(gate: DecisionGate) {
+    setBusy(true);
+    setMessage("");
+    try {
+      await client.command("std.obligations", "obligation.open", gate.params, undefined, gate.key);
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : String(error));
+      return;
+    } finally {
+      setBusy(false);
+    }
+    work.refresh?.();
+    setPendingGate(undefined);
+    setPrompt("");
+    setResponseSchema("");
+    setValues(initial());
+    setMessage("Decision created");
+    done?.();
+  }
+  if (pendingGate) return (
+    <section className="grid gap-3.5" aria-label="Decision gate pending">
+      <p role="status" className="text-sm">
+        Task <code className="break-all">{pendingGate.params.target_id}</code> was created. Its decision gate is pending.
+      </p>
+      {message && <p role="alert" className="text-sm text-destructive">{message}</p>}
+      <Button type="button" size="touch" className="justify-self-start" disabled={busy} onClick={() => openGate(pendingGate)}>
+        {busy ? "Opening decision gate…" : "Retry opening decision gate"}
+      </Button>
+    </section>
+  );
   return (
     <form
       className="grid gap-3.5"
       onSubmit={async (e) => {
         e.preventDefault();
+        if (busy) return;
+        let response: Fields | undefined;
+        let gate: DecisionGate | undefined;
+        if (needsDecision) {
+          if (!prompt.trim()) {
+            setMessage("Enter a decision prompt.");
+            return;
+          }
+          try {
+            response = parseResponseSchema(responseSchema);
+          } catch (error) {
+            setMessage(error instanceof Error ? error.message : String(error));
+            return;
+          }
+        }
         setBusy(true);
         setMessage("");
         const ok = await run(async () => {
@@ -136,6 +193,7 @@ export default function SchemaForm({
               throw new Error("Invalid JSON in " + humanize(key));
             }
           }
+          if (needsDecision) fields.kind = "decision";
           const ops: Op[] = base.node
             ? [{ op: "patch_node", target: base.node.id, fields }]
             : [
@@ -146,17 +204,34 @@ export default function SchemaForm({
                   fields,
                 },
               ];
+          if (!base.node && project && type === "project")
+            ops.push(linkOp("$new", "parent_project", project));
           if (!base.node && project && ["task", "milestone"].includes(type))
             ops.push(linkOp("$new", "in_project", project));
           if (!base.node && milestone && type === "task")
             ops.push(linkOp("$new", "in_milestone", milestone));
           const result = await apply(client, ops, base.node);
+          if (needsDecision) {
+            const id = result.results.find(r => r.temp_key === "$new")?.node_id
+              ?? result.results[0]?.node_id;
+            if (!id) throw new Error("Task creation returned no task ID.");
+            gate = {
+              key: randomId(),
+              params: { policy_key: "human_decision", target_id: id, prompt: prompt.trim(),
+                ...(response ? { response_schema: response } : {}) },
+            };
+            setPendingGate(gate);
+          }
           if (base.node)
             setBase({
               node: { ...base.node, rev: result.revision },
               values: { ...values },
             });
         });
+        if (ok && gate) {
+          await openGate(gate);
+          return;
+        }
         setBusy(false);
         if (ok) {
           setMessage(node ? "Changes saved" : "Created " + def.display_name);
@@ -166,8 +241,14 @@ export default function SchemaForm({
       }}
     >
       {props.map(([key, s]) => {
+        if (decision && key === "kind") return null;
         const label = s.title ?? humanize(key);
         const t = inputType(s);
+        const existing = node?.fields[key];
+        const choices = fieldOptions(s)?.filter(o => !o.deprecated || existing === o.value);
+        if (choices && existing != null && !choices.some(o => o.value === existing)) {
+          choices.push({ value: existing, label: String(existing), deprecated: true });
+        }
         const attrs = {
           id: "field-" + key,
           name: key,
@@ -182,12 +263,12 @@ export default function SchemaForm({
         return (
           <Label key={key}>
             {label}
-            {s.enum || t === "boolean" ? (
+            {choices || t === "boolean" ? (
               <NativeSelect {...attrs}>
                 <option value="">Select…</option>
-                {(s.enum ?? [true, false]).map((v) => (
-                  <option key={String(v)} value={String(v)}>
-                    {String(v)}
+                {(choices ?? [true, false].map(value => ({ value, label: String(value) }))).map((v) => (
+                  <option key={String(v.value)} value={String(v.value)}>
+                    {v.label}
                   </option>
                 ))}
               </NativeSelect>
@@ -213,6 +294,14 @@ export default function SchemaForm({
           </Label>
         );
       })}
+      {needsDecision && <>
+        <Label>Decision prompt
+          <Textarea required rows={3} value={prompt} onChange={e => setPrompt(e.target.value)} />
+        </Label>
+        <Label>Response schema (optional)
+          <Textarea rows={2} className="font-mono text-[13px]" value={responseSchema} onChange={e => setResponseSchema(e.target.value)} />
+        </Label>
+      </>}
       <div className="flex items-center justify-end gap-3 pt-1">
         <span role="status" className="mr-auto text-[13px] text-muted-foreground">
           {message}
@@ -222,7 +311,7 @@ export default function SchemaForm({
             ? "Saving…"
             : node
               ? "Save changes"
-              : "Create " + def.display_name.toLowerCase()}
+              : needsDecision ? "Create decision" : "Create " + def.display_name.toLowerCase()}
         </Button>
       </div>
     </form>

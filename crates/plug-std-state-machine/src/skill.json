@@ -1,0 +1,11 @@
+{
+  "id": "std.state_machine/transitions",
+  "title": "Transition work",
+  "body_md": "Read the current state and the actions configured for its type. Run `plug task transition TASK ACTION` with the configured action name. Supply `--reason` or `--patch` when the transition requires them.",
+  "order": 40,
+  "requires": {
+    "traits": [
+      "std.stateful"
+    ]
+  }
+}

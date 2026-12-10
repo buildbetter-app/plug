@@ -1,5 +1,19 @@
 {
   "plugin_id": "std.threads",
+  "skills": [
+    {
+      "id": "std.threads/discussion",
+      "title": "Discuss work",
+      "body_md": "Run `plug threads TARGET` to find existing discussions. Open a thread with `plug comment TARGET --body \"$TEXT\"`. Reply in context with `plug comment THREAD --body \"$REPLY\"`.",
+      "requires": {
+        "node_types": [
+          "thread",
+          "comment"
+        ]
+      },
+      "order": 50
+    }
+  ],
   "traits": [
     {
       "key": "std.commentable",

@@ -1,0 +1,11 @@
+{
+  "id": "std.work_lease/leases",
+  "title": "Hold a work lease",
+  "body_md": "Run `plug claim TASK` to claim the assigned node. Renew it during long work with `plug heartbeat TASK` and release it with `plug release-lease TASK`. Claiming and releasing a lease are separate from state transitions.",
+  "order": 30,
+  "requires": {
+    "traits": [
+      "std.claimable"
+    ]
+  }
+}

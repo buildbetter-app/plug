@@ -455,6 +455,9 @@ impl GraphPlugin for WorkLeasePlugin {
             next[k] = text.clone();
         }
         GraphPluginManifest {
+            skills: vec![
+                serde_json::from_str(include_str!("skill.json")).expect("valid built-in skill"),
+            ],
             plugin_id: PLUGIN_ID.into(),
             traits: vec![TraitDef {
                 key: CLAIMABLE.into(),

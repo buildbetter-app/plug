@@ -13,6 +13,7 @@ export async function demoWork(overrides: Partial<Work> = {}): Promise<Work> {
   return {
     client,
     graph,
+    plugins: [],
     session: await client.me(),
     project: "",
     milestone: "",

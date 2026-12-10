@@ -235,7 +235,8 @@
         notice = document.querySelector("#notice");
       const search = document.querySelector("#search"),
         pending = new Map();
-      const columns = ["open", "in_progress", "in_review", "blocked", "done"];
+      const fallbackColumns = ["deferred", "open", "blocked", "in_progress", "in_review", "done", "cancelled"];
+      let columns = fallbackColumns;
       const actions = [
         ["start", "in_progress", ["open", "blocked", "deferred"]],
         ["submit_review", "in_review", ["in_progress"]],
@@ -254,7 +255,7 @@
       const label = (text) =>
         String(text)
           .replaceAll("_", " ")
-          .replace(/^./, (c) => c.toUpperCase());
+          .replace(/\b\w/g, (c) => c.toUpperCase());
       function rpc(method, params) {
         if (!context) return Promise.reject(new Error("Workspace unavailable"));
         const id = "board-" + ++requests;
@@ -302,6 +303,13 @@
         const current = ++generation;
         notice.textContent = "Loading issues…";
         try {
+          // Older published bundles may lack the ontology read capability.
+          const ontology = await rpc("space.ontology", {}).catch(() => null);
+          const config = ontology?.node_types?.task?.compose?.find(t => t.trait === "std.stateful")?.config;
+          const machine = config?.machines ? Object.values(config.machines).find(m => (m.field || "state") === "state") : config;
+          const keys = Object.keys(machine?.states || {});
+          const wanted = machine?.order ?? config?.order;
+          const declared = keys.length ? [...new Set([...(Array.isArray(wanted) ? wanted.filter(k => keys.includes(k)) : []), ...keys])] : fallbackColumns;
           const all = [],
             cursors = new Set();
           let cursor;
@@ -354,6 +362,7 @@
             }
           }
           if (current !== generation) return;
+          columns = declared;
           nodes = new Map(all.map((n) => [n.id, n]));
           edges = relationships;
           tasks = issues.filter(

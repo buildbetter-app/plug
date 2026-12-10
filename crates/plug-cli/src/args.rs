@@ -61,6 +61,8 @@ pub enum Command {
         node_id: String,
         #[arg(long)]
         body: String,
+        #[arg(long)]
+        attach: Vec<PathBuf>,
     },
     /// Show threads discussing this node.
     Threads {
@@ -81,6 +83,18 @@ pub enum Command {
     /// Open obligations and record attestations.
     #[command(subcommand)]
     Obligation(Obligation),
+    /// Render and verify the skill contributed by this space.
+    #[command(subcommand)]
+    Skill(Skill),
+    /// Discover extensions and run read-only plugin queries.
+    #[command(subcommand)]
+    Plugin(Plugin),
+    /// Manage agent subscriptions and read coalesced notifications.
+    #[command(subcommand)]
+    Subscription(Subscription),
+    // Compatibility spelling for clients that already use "policy guide".
+    #[command(subcommand, hide = true)]
+    Policy(Policy),
     /// Plan and apply ontology changes.
     #[command(subcommand)]
     Rail(Rail),
@@ -115,6 +129,94 @@ fn parse_json(s: &str) -> Result<Value, String> {
     serde_json::from_str(s).map_err(|e| e.to_string())
 }
 #[derive(Subcommand)]
+pub enum Skill {
+    Render {
+        #[arg(long)]
+        out: Option<PathBuf>,
+        #[arg(long)]
+        audience: Option<String>,
+    },
+    Show {
+        id: Option<String>,
+    },
+    Check {
+        file: PathBuf,
+    },
+}
+#[derive(Subcommand)]
+pub enum Plugin {
+    List,
+    Query {
+        plugin_id: String,
+        name: String,
+        #[arg(long, value_parser=parse_json, default_value="{}")]
+        params: Value,
+    },
+}
+#[derive(Subcommand)]
+pub enum Subscription {
+    List,
+    /// Register a subscription definition as a JSON object.
+    Subscribe {
+        #[arg(long, value_parser=parse_json)]
+        params: Value,
+    },
+    Unsubscribe {
+        id: String,
+        #[arg(long)]
+        subscriber_id: Option<String>,
+    },
+    Pause {
+        id: String,
+        #[arg(long)]
+        subscriber_id: Option<String>,
+    },
+    Resume {
+        id: String,
+        #[arg(long)]
+        subscriber_id: Option<String>,
+    },
+    Ack {
+        id: String,
+        #[arg(long)]
+        subscriber_id: Option<String>,
+    },
+    Inbox {
+        #[arg(long)]
+        after: Option<String>,
+        #[arg(long)]
+        limit: Option<u32>,
+    },
+    Deliveries {
+        #[arg(long)]
+        subscription_id: Option<String>,
+        #[arg(long)]
+        subscriber_id: Option<String>,
+        #[arg(long)]
+        limit: Option<u32>,
+    },
+    Test {
+        #[arg(long)]
+        scope: String,
+        #[arg(long)]
+        target_expr: Option<String>,
+        #[arg(long)]
+        node_id: Option<String>,
+        #[arg(long)]
+        anchor_id: Option<String>,
+        #[arg(long)]
+        after_rev: Option<u64>,
+        #[arg(long)]
+        limit: Option<u32>,
+    },
+}
+#[derive(Subcommand)]
+pub enum Policy {
+    /// Fetch active natural-language writing policies and rubrics enforced on this space.
+    Guide,
+}
+
+#[derive(Subcommand)]
 pub enum Space {
     Create {
         #[arg(long)]
@@ -130,6 +232,17 @@ pub enum Space {
 }
 #[derive(Subcommand)]
 pub enum Project {
+    Update {
+        id_or_alias: String,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        description: Option<String>,
+        #[arg(long)]
+        status_note: Option<String>,
+        #[arg(long, value_parser=["on_track","at_risk","off_track","paused","completed"])]
+        status_health: Option<String>,
+    },
     Create {
         #[arg(long)]
         name: String,
@@ -147,6 +260,15 @@ pub enum Project {
 }
 #[derive(Subcommand)]
 pub enum Milestone {
+    Update {
+        id: String,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        description: Option<String>,
+        #[arg(long)]
+        summary: Option<String>,
+    },
     Create {
         #[arg(long)]
         project: String,
@@ -163,7 +285,7 @@ pub enum Milestone {
 
 #[derive(Args)]
 pub struct TaskFields {
-    #[arg(long,value_parser=["task","issue","bug","decision","epic","spike","chore"])]
+    #[arg(long,value_parser=["task","bug","spike","decision"])]
     pub kind: Option<String>,
     #[arg(long,value_parser=clap::value_parser!(u8).range(0..=4))]
     pub priority: Option<u8>,

@@ -1,0 +1,11 @@
+{
+  "id": "std.obligations/decisions",
+  "title": "Open or revise a decision",
+  "body_md": "Open a gate on its target with `plug obligation open TARGET --policy POLICY --prompt \"$PROMPT\" --response-schema \"$SCHEMA\"`. Give the decision maker the context, trade-offs, and a JSON schema for the answer. Find the obligation ID and epoch with `plug obligation list --pending`. To revise, preview `plug obligation new-epoch OBLIGATION --dry-run --prompt \"$PROMPT\" --response-schema \"$SCHEMA\"` and include `--digest` to retain sealed evidence. Apply using a stable idempotency key. The eligible decision maker attests to the current epoch.",
+  "order": 70,
+  "requires": {
+    "node_types": [
+      "_obligation"
+    ]
+  }
+}

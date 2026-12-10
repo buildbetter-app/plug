@@ -99,10 +99,38 @@ pub async fn run_authorization_chain(
     now_ms: i64,
     in_process_only: bool,
 ) -> Result<(), ApiError> {
-    enforce_actor_caveats(actor, space_id, now_ms)?;
+    let req = AuthorizationRequest {
+        space_id,
+        actor,
+        action,
+        resource,
+        reader,
+    };
 
-    if let Some(allowed_actions) = &actor.caveats.allowed_actions {
-        let name = action.action_name();
+    let phase = if in_process_only {
+        AuthorizationPhase::InProcess
+    } else {
+        AuthorizationPhase::All
+    };
+    authorize_phase(plugins, &req, now_ms, phase).await
+}
+
+pub(crate) enum AuthorizationPhase {
+    All,
+    ExternalPrecheck,
+    InProcess,
+}
+
+pub(crate) async fn authorize_phase(
+    plugins: &[Arc<dyn AuthorizationPlugin>],
+    req: &AuthorizationRequest<'_>,
+    now_ms: i64,
+    phase: AuthorizationPhase,
+) -> Result<(), ApiError> {
+    enforce_actor_caveats(req.actor, req.space_id, now_ms)?;
+
+    if let Some(allowed_actions) = &req.actor.caveats.allowed_actions {
+        let name = req.action.action_name();
         if !allowed_actions.iter().any(|a| a.as_str() == name) {
             return Err(ApiError::new(
                 ErrorCode::Forbidden,
@@ -111,8 +139,8 @@ pub async fn run_authorization_chain(
         }
     }
 
-    if let Some(allowed_targets) = &actor.caveats.allowed_targets {
-        let target_id: Option<NodeId> = match &resource {
+    if let Some(allowed_targets) = &req.actor.caveats.allowed_targets {
+        let target_id: Option<NodeId> = match &req.resource {
             AuthorizationResource::Node(n) => Some(n.id),
             AuthorizationResource::NodeMutation { before, after } => {
                 after.or(*before).map(|n| n.id)
@@ -130,23 +158,21 @@ pub async fn run_authorization_chain(
         }
     }
 
-    let req = AuthorizationRequest {
-        space_id,
-        actor,
-        action,
-        resource,
-        reader,
-    };
-
     let mut any_allow = false;
-    let mut evaluated_any = false;
+    let mut has_in_process = false;
 
     for plugin in plugins {
-        if in_process_only && !plugin.is_in_process_safe() {
+        let in_process = plugin.is_in_process_safe();
+        has_in_process |= in_process;
+        let selected = match phase {
+            AuthorizationPhase::All => true,
+            AuthorizationPhase::ExternalPrecheck => !in_process,
+            AuthorizationPhase::InProcess => in_process,
+        };
+        if !selected {
             continue;
         }
-        evaluated_any = true;
-        match plugin.authorize(&req).await? {
+        match plugin.authorize(req).await? {
             AuthorizationDecision::Deny { reason, policy_id } => {
                 let mut err = ApiError::new(ErrorCode::Forbidden, reason);
                 if let Some(pid) = policy_id {
@@ -161,12 +187,14 @@ pub async fn run_authorization_chain(
         }
     }
 
-    if !evaluated_any && in_process_only {
-        // Out-of-process Tier 2 plugins already authorized against the pre-commit snapshot + CAS.
-        return Ok(());
-    }
-
-    if any_allow {
+    // A mixed chain defers the positive grant to the in-process resource check.
+    // An external-only chain must have granted the op during its precheck.
+    let grant_in_other_phase = match phase {
+        AuthorizationPhase::All => false,
+        AuthorizationPhase::ExternalPrecheck => has_in_process,
+        AuthorizationPhase::InProcess => !has_in_process && !plugins.is_empty(),
+    };
+    if any_allow || grant_in_other_phase {
         Ok(())
     } else {
         Err(ApiError::new(

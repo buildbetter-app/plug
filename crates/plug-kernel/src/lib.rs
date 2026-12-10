@@ -1,4 +1,6 @@
 pub mod auth;
+mod authorized_reader;
+pub use authorized_reader::AuthorizedReader;
 pub mod compiler;
 pub mod conformance;
 pub mod kernel;

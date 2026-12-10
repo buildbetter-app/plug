@@ -29,6 +29,8 @@ pub struct GraphPluginManifest {
     pub default_edge_types: BTreeMap<EdgeKindKey, EdgeTypeDef>,
     #[serde(default)]
     pub commands: Vec<PluginCommandSpec>,
+    #[serde(default)]
+    pub skills: Vec<crate::SkillFragment>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
