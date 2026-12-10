@@ -1,3 +1,4 @@
+import shellManifest from "../default-shell.json";
 import type { Edge, Fields, GraphNode, Ontology, TypeDef } from "./types";
 import { states } from "../model";
 const text = { type: "string" };
@@ -386,12 +387,13 @@ export function seed() {
         git_sha: text,
         environment: { enum: ["staging", "production"] },
       }),
-      human: type("Human", { name: text }),
-      agent: type("Agent", { name: text }),
+      human: { ...type("Human", { name: text }), compose: [{ trait: "std.principal", config: {} }] },
+      agent: { ...type("Agent", { name: text }), compose: [{ trait: "std.principal", config: {} }] },
       _obligation: type("Obligation", {}),
       _surface: type("Surface", {}),
     },
     plugins: {
+      "plug.shell": structuredClone(shellManifest),
       "plug.subscriptions": { anchor_edges: ["in_thread", "discusses", "in_milestone", "in_project", "parent_project"] },
       "std.obligations": {
         requirements: [{ mode: "must_be_satisfied", policy_key: "human_decision", node_types: ["task"], applies_when: 'node.fields.kind == "decision"' }],

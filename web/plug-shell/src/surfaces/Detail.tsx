@@ -384,7 +384,7 @@ export default function Detail({ node, onOpenGraph }: DetailProps) {
         <Callout key={o.id} tone="attention" icon={<Hand />} role="note">
           <strong className="font-semibold">Decision needed</strong>
           <span className="text-subtle-foreground">
-            {field(o, "prompt") || "A gate on this work is waiting for your decision."}
+            {field(o, "prompt") || "Your decision is pending."}
           </span>
           {openDecision && (
             <Button
@@ -446,7 +446,7 @@ export default function Detail({ node, onOpenGraph }: DetailProps) {
         <section className="grid gap-2.5">
           <SectionLabel>
             <Timer />
-            Work lease
+            {type?.display_name || humanize(node.node_type)} lease
           </SectionLabel>
           <div className="flex min-h-9 items-center gap-3 text-[13px]">
             <span className="min-w-0 flex-1 text-subtle-foreground">

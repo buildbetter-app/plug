@@ -18,6 +18,7 @@ import {
   Sun,
   X,
 } from "lucide-react";
+import { shellLayout } from "./shellManifest";
 import { PlugClient } from "./api/plugClient";
 import type { GraphNode, LiveStatus, Session, Spec } from "./api/types";
 import { AuthGate, PasskeyStepUp, type StepRequest } from "./components/AuthGate";
@@ -56,6 +57,7 @@ import {
   related,
   specOf,
   surfaceTitle,
+  typeLabel,
   ticket,
   type Graph,
 } from "./model";
@@ -97,14 +99,14 @@ function ConnectionDot({ status, label }: { status: LiveStatus; label?: boolean 
   );
 }
 
-const viewTitle = (view: View | undefined, surface?: GraphNode) => {
+const viewTitle = (view: View | undefined, tasksLabel: string, surface?: GraphNode) => {
   switch (view?.name) {
     case "activity": return "Activity";
     case "automations": return "Automations";
     case "decisions":
       return "Decisions";
     case "work":
-      return "Work";
+      return tasksLabel;
     case "releases":
       return "Releases & Milestones";
     case "admin":
@@ -380,8 +382,21 @@ function Shell({
         : [],
     [graph],
   );
-  const title = viewTitle(view, surface);
-  const detailNode = drawerId ? graph?.byId.get(drawerId) : undefined;
+  const taskLabel = typeLabel(graph?.ontology, "task");
+  const tasksLabel = taskLabel + "s";
+  const title = viewTitle(view, tasksLabel, surface);
+  const cachedDetail = drawerId ? graph?.byId.get(drawerId) : undefined;
+  const [fetchedDetail, setFetchedDetail] = useState<{ id: string; client: PlugClient; node?: GraphNode }>();
+  useEffect(() => {
+    if (!drawerId || cachedDetail || !graph) return;
+    let active = true;
+    client.rpc("node.get", { node_id: drawerId }).then(node => {
+      if (active) setFetchedDetail({ id: drawerId, client, node });
+    }).catch(() => { if (active) setFetchedDetail({ id: drawerId, client }); });
+    return () => { active = false; };
+  }, [drawerId, cachedDetail, client, graph, revision]);
+  const fetched = fetchedDetail?.client === client && fetchedDetail.id === drawerId ? fetchedDetail : undefined;
+  const detailNode = cachedDetail ?? fetched?.node;
   const searchable = view?.name === "decisions" || view?.name === "work";
 
   const work: Work | null = graph
@@ -565,7 +580,8 @@ function Shell({
     </NativeSelect>
   );
 
-  const sidebar = <Sidebar graph={graph} session={session} view={view} route={route}
+  const { navigation } = shellLayout(graph?.ontology, desktop);
+  const sidebar = <Sidebar side={navigation === "right" ? "right" : "left"} graph={graph} session={session} view={view} route={route}
     spacePicker={spacePicker} tools={workspaceTools(false)} orphanMilestones={orphanMilestones}
     hasSubscriptions={plugins.includes("plug.subscriptions")} needsYou={needsYou} go={go} inspect={inspect} setScope={setScope} openProject={openProject} create={create} />;
 
@@ -593,7 +609,7 @@ function Shell({
         <Button
           variant="ghost"
           size={desktop ? "icon-sm" : "icon-touch"}
-          aria-label={view?.name === "decisions" ? "Search and filter decisions" : "Search " + (graph?.ontology.node_types.task?.display_name.toLowerCase() || "work item") + "s"}
+          aria-label={view?.name === "decisions" ? "Search and filter decisions" : "Search " + tasksLabel.toLowerCase()}
           onClick={() => window.dispatchEvent(new Event(SEARCH_EVENT))}
         >
           <Search />
@@ -603,13 +619,13 @@ function Shell({
         <Button
           size={desktop ? "sm" : "icon-touch"}
           variant={desktop ? "default" : "ghost"}
-          aria-label={"New " + graph.ontology.node_types.task?.display_name.toLowerCase()}
+          aria-label={"New " + taskLabel.toLowerCase()}
           onClick={() => create("task")}
         >
           <Plus />
           {desktop && (
             <>
-              New {graph.ontology.node_types.task?.display_name.toLowerCase()} <Kbd className="border-primary-foreground/20 bg-primary-foreground/10 text-primary-foreground">C</Kbd>
+              New {taskLabel.toLowerCase()} <Kbd className="border-primary-foreground/20 bg-primary-foreground/10 text-primary-foreground">C</Kbd>
             </>
           )}
         </Button>
@@ -626,7 +642,7 @@ function Shell({
       {(
         [
           ["Decide", <Hand key="i" />, view?.name === "decisions", () => go({ name: "decisions" }), needsYou],
-          ["Work", <Columns3 key="i" />, view?.name === "work", () => go({ name: "work", mode: view?.name === "work" ? view.mode : "board" }), 0],
+          [tasksLabel, <Columns3 key="i" />, view?.name === "work", () => go({ name: "work", mode: view?.name === "work" ? view.mode : "board" }), 0],
           ["Projects", <Layers key="i" />, sheet === "projects" || !!route.project, () => setSheet("projects"), 0],
           ["More", <Menu key="i" />, sheet === "more" || ["releases", "admin", "surface", "activity", "automations"].includes(view?.name ?? ""), () => setSheet("more"), 0],
         ] as const
@@ -653,7 +669,7 @@ function Shell({
 
   return (
     <div className="flex h-dvh overflow-hidden bg-background text-foreground">
-      {desktop && <Workspace.Provider value={work}>{sidebar}</Workspace.Provider>}
+      {navigation === "left" && <Workspace.Provider value={work}>{sidebar}</Workspace.Provider>}
       <main className="flex min-w-0 flex-1 flex-col">
         {view?.name !== "project" && header}
         {!desktop && view?.name !== "project" && scopeChips && (
@@ -695,8 +711,9 @@ function Shell({
             </div>
           )}
         </div>
-        {!desktop && tabs}
+        {navigation === "bottom" && tabs}
       </main>
+      {navigation === "right" && <Workspace.Provider value={work}>{sidebar}</Workspace.Provider>}
 
       {work && (
         <Workspace.Provider value={work}>
@@ -725,7 +742,7 @@ function Shell({
               </DialogBody>
             </DialogContent>
           </Dialog>
-          <Sheet open={!!detailNode} onOpenChange={(o) => !o && closeDetail()}>
+          <Sheet open={!!drawerId} onOpenChange={(o) => !o && closeDetail()}>
             <SheetContent side={desktop ? "right" : "bottom"} className={desktop ? undefined : "h-[92dvh]"} aria-describedby={undefined}>
               <SheetHeader className="border-b border-border">
                 <SheetTitle className="flex items-center gap-2 text-[13px] font-medium text-muted-foreground">
@@ -734,6 +751,7 @@ function Shell({
                 </SheetTitle>
               </SheetHeader>
               <SheetBody className="pt-4 desk:px-6">
+                {!detailNode && <p role="status">{fetched ? "This item is unavailable." : "Loading item…"}</p>}
                 {detailNode && <Detail key={detailNode.id} node={detailNode} onOpenGraph={id => {
                   detailPushed.current = false;
                   go({name: "work", mode: "graph"}, {project: "", milestone: "", node: id});
@@ -741,7 +759,7 @@ function Shell({
               </SheetBody>
             </SheetContent>
           </Sheet>
-          {!desktop && (
+          {navigation === "bottom" && (
             <>
               <Sheet open={sheet === "projects"} onOpenChange={(o) => !o && setSheet("")}>
                 <SheetContent side="bottom" aria-describedby="projects-desc">

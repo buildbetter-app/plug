@@ -2,7 +2,7 @@ import { Avatar } from "./Avatar";
 import { CommentRow } from "./CommentRow";
 import { useEffect, useRef, useState } from "react";
 import * as Popover from "@radix-ui/react-popover";
-import { ArrowUp, Paperclip, Reply } from "lucide-react";
+import { AtSign, ArrowUp, Paperclip, Reply } from "lucide-react";
 import { PlugError, randomId } from "../api/plugClient";
 import type { GraphNode } from "../api/types";
 import { useAttachments } from "../hooks/useAttachments";
@@ -14,7 +14,9 @@ import { AttachmentQueue } from "./AttachmentQueue";
 import { Button } from "./ui/button";
 import { NativeSelect } from "./ui/input";
 import { BlobImage, Markdown } from "./ui/markdown";
-import { Textarea } from "./ui/textarea";
+import { MentionTextarea } from "./MentionTextarea";
+import { emptyDraft, messageBody, type Draft } from "../mentions";
+import { mentionSettings } from "../shellManifest";
 
 type DiscussionResult = ReturnType<typeof useDiscussion>;
 
@@ -85,15 +87,21 @@ export function DiscussionTimeline({
 }) {
   const { graph, client, run, refresh, session } = useWork();
   const queue = useAttachments(client, canAttach ? node.id : undefined);
-  const delivery = useDiscussionChannel(node, managerChat);
-  const [drafts, setDrafts] = useState<Record<string, string>>({});
+  const [drafts, setDrafts] = useState<Record<string, Draft>>({});
   const [busy, setBusy] = useState(false);
   const [posted, setPosted] = useState(false);
   const [replyTo, setReplyTo] = useState<string>();
   const draftId = replyTo ?? "";
-  const body = drafts[draftId] ?? "";
-  const setBody = (value: string) => setDrafts((current) => ({ ...current, [draftId]: value }));
+  const draft = drafts[draftId] ?? emptyDraft;
+  const body = draft.text;
+  const settings = mentionSettings(graph.ontology);
+  const recipients = settings.addressPrincipals ? draft.mentions.filter(m =>
+    (!settings.types || settings.types.has(m.type)) && graph.ontology.node_types[m.type]?.compose?.some(t => t.trait === "std.principal")
+  ).map(m => m.id) : [];
+  const delivery = useDiscussionChannel(node, managerChat, recipients);
+  const setDraft = (value: Draft) => setDrafts((current) => ({ ...current, [draftId]: value }));
   const input = useRef<HTMLTextAreaElement>(null);
+  const mentionAction = useRef<() => void>(null);
   useEffect(() => {
     if (replyTo) input.current?.focus();
   }, [replyTo]);
@@ -136,8 +144,9 @@ export function DiscussionTimeline({
       (canComment && discussion.status !== "ready")
     )
       return;
-    const message = body.trim() || queue.names;
+    const message = messageBody(draft) || queue.names;
     if (!message) return;
+    if ((delivery.to?.length ?? 0) > 16) { setError("Choose up to 16 message recipients."); return; }
     setBusy(true);
     setError("");
     try {
@@ -174,7 +183,7 @@ export function DiscussionTimeline({
         )
           destination = commentId;
         pending.current = undefined;
-        setBody("");
+        setDraft(emptyDraft);
         setReplyTo(undefined);
         setThreadId(undefined);
         discussion.reload();
@@ -252,11 +261,15 @@ export function DiscussionTimeline({
             <Avatar node={session.principal_node} fallback={session.actor?.id || "You"} size="sm" />
           )}
           {canComment && (
-            <Textarea
-              ref={input}
+            <MentionTextarea
+              input={input}
+              mentionAction={mentionAction}
+              draft={draft}
+              onDraft={setDraft}
               rows={2}
               className="min-h-0 resize-y rounded-none border-0 bg-transparent p-0 shadow-none focus-visible:ring-0 desk:text-[13px]"
               aria-label={managerChat ? "Project message" : "Comment"}
+              aria-description={settings.types?.size === 0 ? undefined : "Type @ to mention a person or graph node."}
               placeholder={
                 managerChat
                   ? delivery.recipient
@@ -266,9 +279,7 @@ export function DiscussionTimeline({
                     ? "Write a reply…"
                     : "Leave a comment…"
               }
-              value={body}
               disabled={busy || posted}
-              onChange={(e) => setBody(e.target.value)}
               onPaste={queue.paste}
               onKeyDown={(e) => {
                 if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
@@ -280,6 +291,10 @@ export function DiscussionTimeline({
           )}
         </div>
         <div className="flex min-w-0 items-end justify-between gap-2">
+          {managerChat && canComment && settings.types?.size !== 0 && (
+            <Button type="button" size="icon-sm" variant="ghost" aria-label="Mention a graph node" title="Mention a graph node"
+              disabled={busy || posted} onClick={() => mentionAction.current?.()}><AtSign /></Button>
+          )}
           {canAttach && <AttachmentQueue compact queue={queue} disabled={busy} locked={posted} />}
           <div className="ml-auto flex items-center gap-2">
             {replyTo && (
@@ -436,8 +451,8 @@ export function DiscussionTimeline({
         )}
       </ol>
       {!events.some((event) => event.node.id === replyTo) && (
-        <div className={managerChat ? "composer-row rail-composer" : "composer-row"}>
-          <Avatar node={session.principal_node} fallback={session.actor?.id || "You"} size="md" />
+        <div className={managerChat ? "rail-composer" : "composer-row"}>
+          {!managerChat && <Avatar node={session.principal_node} fallback={session.actor?.id || "You"} size="md" />}
           {composer}
         </div>
       )}

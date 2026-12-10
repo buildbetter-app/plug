@@ -86,6 +86,9 @@ Default bind: `127.0.0.1:7789` (configurable via `--listen` / `PLUG_LISTEN`; NEV
 - `GET /v1/spaces/{space_id}/auth/me` → returns `{ "authenticated": bool, "actor"?: ActorContext, "principal_node"?: Node }`.
 
 ### 1.6 Web Shell & Sandboxed Surface Bundle Hosting
+
+The space ontology can declare shell layout and graph addressing in JSON. See [Shell manifest](SHELL_MANIFEST.md).
+
 - `GET /` and `GET /assets/*` → serves the host web shell from `--web-dir` (e.g. `web/plug-shell/dist`) when configured.
 - `GET /v1/spaces/{space_id}/surfaces/{surface_node_id}/bundle`
   - Fetches the `_surface` node, verifies `surface_kind == "bundle"`, loads its `blob_digest`, and returns the HTML/bundle with:

@@ -79,7 +79,7 @@ it("organizes projects and subprojects hierarchically with expandable milestones
   await waitFor(() => expect(location.hash).toBe("#/project/runtime"));
   fireEvent.click(screen.getByLabelText("Include subprojects"));
   expect(screen.getByText("Index graph edges by target")).toBeTruthy();
-  fireEvent.click(screen.getByRole("button", { name: "View work" }));
+  fireEvent.click(screen.getByRole("button", { name: "View tasks" }));
   fireEvent.click(screen.getByRole("button", { name: "List" }));
   expect(screen.getByText("Verify session cookie boundaries")).toBeTruthy();
 
@@ -153,5 +153,5 @@ it("restores project graph mode and opens global activity and discovered automat
   expect(await screen.findByRole("region", {name: "Activity revisions"})).toBeTruthy();
   fireEvent.click(within(nav).getByRole("button", {name: "Automations"}));
   expect(location.hash).toBe("#/automations");
-  expect(await screen.findByText("Work updates")).toBeTruthy();
+  expect(await screen.findByText("Task updates")).toBeTruthy();
 });

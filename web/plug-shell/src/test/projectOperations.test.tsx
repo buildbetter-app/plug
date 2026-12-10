@@ -203,7 +203,7 @@ describe("archive-before-delete", () => {
     const done = vi.fn();
     renderWork(work, <DeleteProjectDialog project={work.graph.byId.get("p")!} onClose={vi.fn()} onDeleted={done} />);
     await screen.findByText("Deleting this project permanently removes 1 discussion thread and 1 comment. This cannot be undone.");
-    expect(screen.getByText("1 subproject · 1 milestone · 2 work items · 1 scoped surface · 0 obligations")).toBeTruthy();
+    expect(screen.getByText("1 subproject · 1 milestone · 2 tasks · 1 scoped surface · 0 obligations")).toBeTruthy();
     const picker = screen.getByRole("combobox") as HTMLSelectElement;
     const deletion = screen.getByRole("region", { name: "Permanent deletion" });
     expect(deletion.contains(picker)).toBe(true);

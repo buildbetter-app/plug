@@ -4,7 +4,7 @@ import type { GraphNode } from "../api/types";
 import { Button } from "../components/ui/button";
 import { Dialog, DialogBody, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "../components/ui/dialog";
 import { Input, Label, NativeSelect } from "../components/ui/input";
-import { nameOf, projectManager, related } from "../model";
+import { nameOf, projectManager, related, typeLabel } from "../model";
 import { useWork } from "../workspace";
 import { contentDestinations, deleteBlocker, deleteProject, oversizedDelete, projectContentCounts, readProjectContents, type ProjectContents } from "./deletion";
 import { moveProject, setProjectArchived, type UndoProjectMove } from "./move";
@@ -167,7 +167,7 @@ export function DeleteProjectDialog({ project, onClose, onDeleted }: DeleteProje
             {!review && !error && <p role="status">Checking project contents…</p>}
             {counts && <p className="text-subtle-foreground tabular-nums">
               {[countLabel(counts.subprojects, "subproject"), countLabel(counts.milestones, "milestone"),
-                countLabel(counts.tasks, "work item"), countLabel(counts.surfaces, "scoped surface"), countLabel(counts.obligations, "obligation")].join(" · ")}
+                countLabel(counts.tasks, typeLabel(graph.ontology, "task").toLowerCase()), countLabel(counts.surfaces, "scoped surface"), countLabel(counts.obligations, "obligation")].join(" · ")}
             </p>}
             {blocker && <p role="note">{blocker}</p>}
             {!blocker && tooLarge && <div role="note">
@@ -195,7 +195,7 @@ export function DeleteProjectDialog({ project, onClose, onDeleted }: DeleteProje
                   </option>)}
                 </NativeSelect>
               </Label>}
-              {!valid && <p role="note">Create or restore a destination project to keep the work together.</p>}
+              {!valid && <p role="note">Create or restore a destination project to receive these items.</p>}
               {populated && valid && !destination && <p>Subprojects move to the top level. Scoped surfaces become unscoped.</p>}
             </>}
             {error && <div role="alert" className="grid justify-items-start gap-2">{error}

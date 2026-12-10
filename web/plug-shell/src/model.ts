@@ -28,6 +28,8 @@ export const viewNames: Record<ViewKind, string> = {
 };
 export const humanize = (s: string) =>
   s.replaceAll("_", " ").replace(/^./, (c) => c.toUpperCase());
+export const typeLabel = (ontology: Ontology | undefined, key: string) =>
+  ontology?.node_types[key]?.display_name || humanize(key);
 export const field = (node: GraphNode | undefined, key: string) =>
   String(node?.fields[key] ?? "");
 export const nameOf = (node?: GraphNode) =>
@@ -105,7 +107,7 @@ export function fieldOptions(schema?: FieldSchema) {
 
 export function kindName(type: TypeDef | undefined, value: string) {
   return fieldOptions(flatten(type?.fields_schema ?? {}).properties?.kind)
-    ?.find(o => o.value === value)?.label ?? (value || type?.display_name || "Work item");
+    ?.find(o => o.value === value)?.label ?? (value || type?.display_name || "Task");
 }
 
 export function isTerminalState(type: TypeDef | undefined, state: string) {
@@ -299,7 +301,7 @@ export const apply = (client: PlugClient, ops: Op[], node?: GraphNode) => {
     idempotency_key: randomId(),
   });
 };
-const LAZY_NODE_TYPES = new Set(["comment", "thread"]);
+export const LAZY_NODE_TYPES = new Set(["comment", "thread"]);
 
 const edgeKey = (e: Edge) => `${e.from}\0${e.kind}\0${e.to.kind}\0${e.to.value}`;
 
@@ -336,28 +338,33 @@ export function applyCommits(
   );
 }
 
-async function queryTypePages(
+export async function* nodePages(
   client: PlugClient,
   active: () => boolean,
   nodeType?: string,
-): Promise<GraphNode[]> {
-  const out: GraphNode[] = [];
+  limit = 2000,
+): AsyncGenerator<GraphNode[]> {
   let cursor: unknown;
   const seen = new Set<string>();
   do {
     if (!active()) throw new Error("Space closed");
     const page = await client.rpc("node.query", {
       ...(nodeType ? { node_type: nodeType } : {}),
-      limit: 2000,
+      limit,
       ...(cursor == null ? {} : { cursor }),
     });
-    out.push(...page.nodes);
+    yield page.nodes;
     cursor = page.next_cursor;
     if (cursor != null && seen.has(JSON.stringify(cursor)))
       throw new Error("Server returned a repeated query cursor");
     if (cursor != null) seen.add(JSON.stringify(cursor));
   } while (cursor != null);
-  return out;
+}
+
+async function queryTypePages(client: PlugClient, active: () => boolean, nodeType?: string) {
+  const nodes: GraphNode[] = [];
+  for await (const page of nodePages(client, active, nodeType)) nodes.push(...page);
+  return nodes;
 }
 
 export async function loadGraph(

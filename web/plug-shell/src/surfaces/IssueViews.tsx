@@ -19,6 +19,7 @@ import { cn } from "../lib/utils";
 import {
   field,
   humanize,
+  typeLabel,
   indexedAliases,
   isTerminal,
   isTerminalState,
@@ -131,6 +132,7 @@ function IssueCard({
     milestone = related(graph, node, "in_milestone")[0],
     project = projectsFor(graph, node)[0];
   const lease = graph.leases.get(node.id);
+  const leaseLabel = "Active " + typeLabel(graph.ontology, node.node_type).toLowerCase() + " lease";
   return (
     <article
       className={cn(
@@ -174,8 +176,8 @@ function IssueCard({
       <div className="flex min-w-0 items-center gap-2 border-t border-border pt-2">
         <ProjectLabel node={project} className="min-w-0 flex-1" />
         {lease && lease.expires_at_ms > Date.now() && (
-          <Timer className="size-3.5 text-state-progress" aria-label="Active work lease" role="img">
-            <title>Active work lease</title>
+          <Timer className="size-3.5 text-state-progress" aria-label={leaseLabel} role="img">
+            <title>{leaseLabel}</title>
           </Timer>
         )}
         <Avatar node={owner} />
@@ -350,7 +352,7 @@ export default function IssueViews({
   const activeFilters = Object.values(filters).filter(Boolean).length;
   const type = graph.ontology.node_types[spec.node_type];
   const typeStates = stateList(type);
-  const itemLabel = type?.display_name || "Work item";
+  const itemLabel = type?.display_name || humanize(spec.node_type);
   const stateLabel = (s: string) => humanize(s).replace(/\b\w/g, c => c.toUpperCase());
   const columns = [
     ...new Set([
