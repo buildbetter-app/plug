@@ -8,6 +8,7 @@ import {
   initialDraft,
   responseSchema,
   splitQueue,
+  sortDecisions,
 } from "../decisions";
 import { graphOf } from "../model";
 import Decisions from "../surfaces/Decisions";
@@ -29,7 +30,7 @@ describe("queue model", () => {
     expect(ids(closed)).toEqual(["wire-gate"]);
     expect(closed[0].terminal).toBe(true);
   });
-  it("sorts by urgency (P0 → P4), then recent target activity, then blocking", async () => {
+  it("sorts by urgency (P0 → P4), with unprioritized requests last", async () => {
     const w = await demoWork();
     const { needsYou } = splitQueue(decisionItems(w.graph, w.session));
     expect(ids(needsYou)).toEqual(["redis", "security", "nav-ship", "go"]);
@@ -37,6 +38,25 @@ describe("queue model", () => {
     expect(redis.blocking).toBe(2);
     expect(redis.gate).toBe(true);
     expect(redis.subject).toBe(REDIS);
+  });
+  it("orders each priority by when the obligation opened, independent of target activity", async () => {
+    const w = await demoWork();
+    const [base] = decisionItems(w.graph, w.session);
+    const item = (id: string, priority: number | undefined, created_at_ms?: number) => ({
+      ...base, priority, obligation: { ...base.obligation, id, created_at_ms },
+    });
+    const requests = [
+      item("unprioritized", undefined, 1),
+      item("new", 1, 300),
+      item("urgent", 0, 500),
+      item("undated", 1),
+      item("zero-date", 1, 0),
+      { ...item("old", 1, 100), updatedAt: 800 },
+      item("same-age", 1, 100),
+    ];
+    expect(ids(sortDecisions(requests))).toEqual([
+      "urgent", "old", "same-age", "new", "undated", "zero-date", "unprioritized",
+    ]);
   });
   it("filters by project, priority bucket and search", async () => {
     const w = await demoWork();
@@ -47,12 +67,9 @@ describe("queue model", () => {
       "security",
       "nav-ship",
     ]);
-    expect(ids(filterDecisions(needsYou, { priority: "structured" }))).toEqual(["redis"]);
-    expect(ids(filterDecisions(needsYou, { priority: "legacy" }))).toEqual([
-      "security",
-      "nav-ship",
-      "go",
-    ]);
+    expect(ids(filterDecisions(needsYou, { priority: "0" }))).toEqual(["redis", "security"]);
+    expect(ids(filterDecisions(needsYou, { priority: "1" }))).toEqual(["nav-ship"]);
+    expect(ids(filterDecisions(needsYou, { priority: "none" }))).toEqual(["go"]);
     expect(ids(filterDecisions(needsYou, { query: "redis" }))).toEqual(["redis"]);
     expect(ids(filterDecisions(needsYou, { query: "issue-154" }))).toEqual(["nav-ship"]);
   });
@@ -148,8 +165,8 @@ describe("Decisions view", () => {
       expect.objectContaining({ target_id: "issue-154", summary: "question.png" }),
     ]);
     expect(within(r).getByText("decision.bin")).toBeTruthy();
-    fireEvent.click(within(r).getByRole("button", { name: "Veto" }));
-    await screen.findByText("Recorded: Veto");
+    fireEvent.click(within(r).getByRole("button", { name: "Deny" }));
+    await screen.findByText("Recorded: Deny");
     expect(command.mock.calls.filter((c) => c[1] === "artifact.attach")[1][2]).toEqual(
       expect.objectContaining({ target_id: "issue-154", summary: "decision.bin", media_type: "application/octet-stream" }),
     );
@@ -405,7 +422,7 @@ describe("Decisions view", () => {
     );
     const r = await reader("Land the space wire contract");
     expect(within(r).getByText("Closed without your decision")).toBeTruthy();
-    expect(within(r).queryByRole("button", { name: /^(Approve|Veto|Confirm)/ })).toBeNull();
+    expect(within(r).queryByRole("button", { name: /^(Approve|Deny|Confirm)/ })).toBeNull();
     fireEvent.click(within(r).getByRole("button", { name: /Inspect issue-151/ }));
     expect(w.inspect).toHaveBeenCalledWith(expect.objectContaining({ id: "issue-151" }));
   });
@@ -425,10 +442,14 @@ describe("Decisions view", () => {
       target: { value: "navigation" },
     });
     expect(within(queue()).getAllByRole("button")).toHaveLength(1);
-    fireEvent.click(screen.getByRole("button", { name: "P0–P1" }));
+    const priority = screen.getByRole("combobox", { name: "Filter by priority" });
+    fireEvent.change(priority, { target: { value: "1" } });
     expect(within(queue()).getAllByRole("button")).toHaveLength(1);
-    fireEvent.click(screen.getByRole("button", { name: "Structured" }));
+    fireEvent.change(priority, { target: { value: "0" } });
     expect(screen.getByText("No decisions match these filters.")).toBeTruthy();
+    expect(screen.queryByRole("article")).toBeNull();
+    fireEvent.click(within(screen.getByRole("region", { name: "Decision" })).getByRole("button", { name: "Clear filters" }));
+    await reader(REDIS);
   });
 
   it("respects the workspace project scope (including sub-projects) instead of clearing it", async () => {
@@ -576,7 +597,7 @@ describe("Decisions view", () => {
     );
   });
 
-  it("legacy gates offer Approve / Veto with a visible note and a multi-option hint", async () => {
+  it("legacy gates offer Approve / Deny with a visible note and a multi-option hint", async () => {
     const w = await demoWork();
     renderWork(w, <Decisions />);
     await reader(REDIS);
@@ -586,7 +607,7 @@ describe("Decisions view", () => {
     expect(within(r).getByLabelText("Note (optional)")).toBeTruthy();
     fireEvent.click(within(r).getByRole("button", { name: "Needs more context" }));
     const command = vi.spyOn(w.client, "command");
-    fireEvent.click(within(r).getByRole("button", { name: "Veto" }));
+    fireEvent.click(within(r).getByRole("button", { name: "Deny" }));
     await waitFor(() =>
       expect(command).toHaveBeenCalledWith(
         "std.obligations",
@@ -595,21 +616,17 @@ describe("Decisions view", () => {
         undefined,
       ),
     );
-    expect(await screen.findByText("Recorded: Veto")).toBeTruthy();
+    expect(await screen.findByText("Recorded: Deny")).toBeTruthy();
   });
 
-  it("structured vetoes need a reason and live in the overflow menu", async () => {
+  it("offers Deny directly for structured responses and requires a reason before recording it", async () => {
     const w = await demoWork();
     renderWork(w, <Decisions />);
     const r = await reader(REDIS);
-    expect(within(r).queryByRole("button", { name: "Veto" })).toBeNull();
-    fireEvent.keyDown(within(r).getByRole("button", { name: "More decision actions" }), {
-      key: "Enter",
-    });
-    fireEvent.click(await screen.findByRole("menuitem", { name: /Reject request/ }));
-    const confirm = within(r).getByRole("button", { name: "Confirm veto" });
+    fireEvent.click(within(r).getByRole("button", { name: "Deny" }));
+    const confirm = within(r).getByRole("button", { name: "Confirm denial" });
     expect((confirm as HTMLButtonElement).disabled).toBe(true);
-    fireEvent.change(within(r).getByLabelText("Reason for veto"), {
+    fireEvent.change(within(r).getByLabelText("Reason for denial"), {
       target: { value: "Scale instead" },
     });
     const command = vi.spyOn(w.client, "command");

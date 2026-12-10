@@ -400,23 +400,26 @@ export function splitQueue(
   return out;
 }
 
-/** Urgency first (P0 → P4, unprioritized last), then recent activity, then blocking. */
+/** Highest priority first, then oldest request. Unset priorities and unknown dates sort last. */
 export function sortDecisions(items: DecisionItem[]): DecisionItem[] {
   return [...items].sort(
     (a, b) =>
-      (a.priority ?? 9) - (b.priority ?? 9) ||
-      b.updatedAt - a.updatedAt ||
-      b.blocking - a.blocking ||
+      (a.priority ?? Infinity) - (b.priority ?? Infinity) ||
+      (a.obligation.created_at_ms || Infinity) - (b.obligation.created_at_ms || Infinity) ||
       a.obligation.id.localeCompare(b.obligation.id),
   );
 }
 
-export type PriorityFilter = "all" | "urgent" | "structured" | "legacy";
+export type PriorityFilter = "all" | "urgent" | "none" | "0" | "1" | "2" | "3" | "4";
 export const priorityFilters: { value: PriorityFilter; label: string }[] = [
-  { value: "all", label: "All" },
+  { value: "all", label: "All priorities" },
   { value: "urgent", label: "P0–P1" },
-  { value: "structured", label: "Structured" },
-  { value: "legacy", label: "Legacy" },
+  { value: "0", label: "P0" },
+  { value: "1", label: "P1" },
+  { value: "2", label: "P2" },
+  { value: "3", label: "P3" },
+  { value: "4", label: "P4" },
+  { value: "none", label: "No priority" },
 ];
 
 /** Project-filter key for decisions whose target has no project. */
@@ -431,15 +434,17 @@ export function filterDecisions(
   return items.filter((item) => {
     if (opts.project && projectKey(item) !== opts.project) return false;
     switch (opts.priority) {
+      case undefined:
+      case "all":
+        break;
       case "urgent":
         if (item.priority === undefined || item.priority > 1) return false;
         break;
-      case "structured":
-        if (!item.schema) return false;
+      case "none":
+        if (item.priority !== undefined) return false;
         break;
-      case "legacy":
-        if (item.schema) return false;
-        break;
+      default:
+        if (item.priority !== Number(opts.priority)) return false;
     }
     if (!q) return true;
     const hay = [
