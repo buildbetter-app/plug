@@ -16,7 +16,6 @@ import {
   Lock,
   LoaderCircle,
   MessageSquareText,
-  MoreHorizontal,
   RefreshCw,
   ShieldCheck,
   X,
@@ -76,12 +75,6 @@ import {
   CollapsibleContent,
   CollapsibleTrigger,
 } from "../components/ui/collapsible";
-import {
-  DropdownMenu,
-  DropdownMenuContent,
-  DropdownMenuItem,
-  DropdownMenuTrigger,
-} from "../components/ui/dropdown-menu";
 import { Input } from "../components/ui/input";
 import { Markdown } from "../components/ui/markdown";
 import { Textarea } from "../components/ui/textarea";
@@ -645,7 +638,7 @@ export default function DecisionReader({
     setFailure(null);
     let response: Fields | undefined;
     const details: [string, string][] = [];
-    let label = outcome === "approve" ? "Approve" : "Veto";
+    let label = outcome === "approve" ? "Approve" : "Deny";
     const trimmed = (outcome === "veto" && schema ? vetoNote : note).trim();
     if (outcome === "approve" && schema && payload) {
       if (payload.missing.length) {
@@ -658,7 +651,7 @@ export default function DecisionReader({
         details.push(["Response", formatResponse(response, schema)]);
     }
     if (outcome === "veto" && schema && !trimmed) {
-      setFailure({ message: "Add a short reason so the agent knows why you vetoed." });
+      setFailure({ message: "Add a short reason so the agent knows why you denied this request." });
       return;
     }
     if (trimmed) details.push(["Note", trimmed]);
@@ -711,7 +704,7 @@ export default function DecisionReader({
     };
     if (item.presence) {
       stepUp({
-        title: outcome === "veto" ? "Veto this decision" : "Confirm your decision",
+        title: outcome === "veto" ? "Deny this decision" : "Confirm your decision",
         target: { obligation_attest: params },
         outcome: label,
         details,
@@ -895,7 +888,7 @@ export default function DecisionReader({
                   <Callout tone="info" icon={<Info />} role="note">
                     <strong className="font-semibold">This reads like a multiple-choice question</strong>
                     <span className="text-subtle-foreground">
-                      This gate only records Approve or Veto. To pick a specific
+                      This gate only records Approve or Deny. To pick a specific
                       option, use Ask agent and answer in the thread.
                     </span>
                   </Callout>
@@ -905,7 +898,7 @@ export default function DecisionReader({
                   <Textarea
                     id={n.id + "-note"}
                     rows={2}
-                    placeholder="Why approve or veto? The agent sees this."
+                    placeholder="Why approve or deny? The agent sees this."
                     value={note}
                     disabled={busy}
                     onChange={(e) => setNote(e.target.value)}
@@ -1003,7 +996,7 @@ export default function DecisionReader({
         )}
         {veto && (
           <div className="mb-2.5 grid min-w-0 grid-cols-1 gap-2" onPaste={busy ? undefined : files.paste}>
-            <FieldHead label="Reason for veto" required htmlFor={n.id + "-veto"} />
+            <FieldHead label="Reason for denial" required htmlFor={n.id + "-veto"} />
             <Textarea
               id={n.id + "-veto"}
               autoFocus
@@ -1073,63 +1066,44 @@ export default function DecisionReader({
                     onClick={() => submit("veto")}
                   >
                     {busy ? <LoaderCircle className="animate-spin" /> : <Ban />}
-                    {busy ? "Saving…" : "Confirm veto"}
+                    {busy ? "Saving…" : "Confirm denial"}
                   </Button>
-                </>
-              ) : schema ? (
-                <>
-                  <DropdownMenu>
-                    <DropdownMenuTrigger asChild>
-                      <Button
-                        variant="outline"
-                        size={focus ? "icon-touch" : "icon"}
-                        aria-label="More decision actions"
-                        disabled={busy}
-                      >
-                        <MoreHorizontal />
-                      </Button>
-                    </DropdownMenuTrigger>
-                    <DropdownMenuContent align="end">
-                      <DropdownMenuItem tone="destructive" onSelect={() => setVeto(true)}>
-                        <Ban />
-                        Reject request…
-                      </DropdownMenuItem>
-                    </DropdownMenuContent>
-                  </DropdownMenu>
-                  <DecisionConfirm
-                    summary={summary}
-                    response={formatResponse(payload?.payload, schema)}
-                    note={note.trim()}
-                    files={files.files.map(({ file }) => file.name)}
-                    recipient={delivery.recipient}
-                    presence={item.presence}
-                    focus={focus}
-                    saving={saving === "approve"}
-                    disabled={busy || !files.ready || missing.length > 0}
-                    onConfirm={() => submit("approve")}
-                  />
                 </>
               ) : (
                 <>
                   <Button
-                    variant="destructive-outline"
+                    variant="destructive"
                     size={focus ? "touch" : "default"}
-                    className={focus ? "flex-1" : ""}
                     disabled={busy || !files.ready}
-                    onClick={() => submit("veto")}
+                    onClick={() => schema ? setVeto(true) : submit("veto")}
                   >
                     {saving === "veto" ? <LoaderCircle className="animate-spin" /> : <Ban />}
-                    {saving === "veto" ? "Saving…" : "Veto"}
+                    {saving === "veto" ? "Saving…" : "Deny"}
                   </Button>
-                  <Button
-                    size={focus ? "touch" : "default"}
-                    className={focus ? "flex-1" : ""}
-                    disabled={busy || !files.ready}
-                    onClick={() => submit("approve")}
-                  >
-                    {saving === "approve" ? <LoaderCircle className="animate-spin" /> : item.presence ? <Fingerprint /> : <ShieldCheck />}
-                    {saving === "approve" ? "Saving…" : "Approve"}
-                  </Button>
+                  {schema ? (
+                    <DecisionConfirm
+                      summary={summary}
+                      response={formatResponse(payload?.payload, schema)}
+                      note={note.trim()}
+                      files={files.files.map(({ file }) => file.name)}
+                      recipient={delivery.recipient}
+                      presence={item.presence}
+                      focus={focus}
+                      saving={saving === "approve"}
+                      disabled={busy || !files.ready || missing.length > 0}
+                      onConfirm={() => submit("approve")}
+                    />
+                  ) : (
+                    <Button
+                      size={focus ? "touch" : "default"}
+                      className={focus ? "flex-1" : ""}
+                      disabled={busy || !files.ready}
+                      onClick={() => submit("approve")}
+                    >
+                      {saving === "approve" ? <LoaderCircle className="animate-spin" /> : item.presence ? <Fingerprint /> : <ShieldCheck />}
+                      {saving === "approve" ? "Saving…" : "Approve"}
+                    </Button>
+                  )}
                 </>
               )}
             </div>

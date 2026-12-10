@@ -119,7 +119,7 @@ function IssueCard({
   return (
     <article
       className={cn(
-        "group grid gap-2 rounded-lg border bg-card p-3 transition-[border-color,box-shadow] duration-150 hover:border-border-strong",
+        "group grid min-w-0 grid-cols-1 gap-2 rounded-lg wrap-anywhere border bg-card p-3 transition-[border-color,box-shadow] duration-150 hover:border-border-strong",
         decision ? "border-attention/35" : "border-border",
       )}
       draggable
@@ -129,7 +129,7 @@ function IssueCard({
       }}
     >
       <div className="flex min-w-0 items-center gap-2">
-        <Ticket>{ticket(node)}</Ticket>
+        <Ticket className="truncate">{ticket(node)}</Ticket>
         {decision && (
           <NeedsYouBadge onClick={openDecision ? () => openDecision(decision.id) : undefined} />
         )}
@@ -139,10 +139,11 @@ function IssueCard({
       </div>
       <button
         type="button"
-        className="text-left text-[14px] leading-snug font-medium text-foreground hover:underline hover:decoration-border-strong hover:underline-offset-2 desk:text-[13.5px]"
+        title={nameOf(node)}
+        className="min-w-0 text-left text-[14px] leading-snug font-medium text-foreground hover:underline hover:decoration-border-strong hover:underline-offset-2 desk:text-[13.5px]"
         onClick={() => inspect(node)}
       >
-        {nameOf(node)}
+        <span className="line-clamp-2">{nameOf(node)}</span>
       </button>
       <div className="flex flex-wrap items-center gap-2">
         <Kind node={node} />
@@ -491,7 +492,7 @@ export default function IssueViews({
                     </Button>
                   )}
                 </div>
-                <div className="grid min-h-0 content-start gap-2 overflow-y-auto pb-2">
+                <div className="grid min-h-0 grid-cols-1 content-start gap-2 overflow-y-auto pb-2">
                   {visible.map((n) => (
                     <IssueCard key={n.id} node={n} spec={spec} decision={decisionFor(n)} />
                   ))}
