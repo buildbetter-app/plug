@@ -1,6 +1,6 @@
 {
   "format": "plug.ontology/2",
-  "version": 6,
+  "version": 7,
   "traits": {
     "bb.project_defaults": {
       "key": "bb.project_defaults",
@@ -300,7 +300,7 @@
       ]
     },
     "task": {
-      "display_name": "Work item",
+      "display_name": "Task",
       "fields_schema": {
         "type": "object",
         "properties": {
