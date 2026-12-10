@@ -217,11 +217,15 @@ describe("Decisions view", () => {
     const view = renderWork(w, <Decisions />);
     const r = await reader(REDIS);
     expect(await within(r).findByText("Will notify coordinator · DB Optimization")).toBeTruthy();
-    expect(within(r).getAllByRole("option").slice(1).map((option) => option.textContent)).toEqual([
+    const recipientPicker = within(r).getByRole("button", { name: "Notify on action:" });
+    fireEvent.keyDown(recipientPicker, { key: "ArrowDown" });
+    const recipientOptions = await screen.findAllByRole("menuitemradio");
+    expect(recipientOptions.slice(1).map(o => o.getAttribute("aria-label"))).toEqual([
       "DB Optimization · coordinator · idle (gemini)",
       "Web Shell · coordinator [ui-1] · idle (gemini)",
       "Web Shell · coordinator [ui-2] · idle (gemini)",
     ]);
+    fireEvent.keyDown(recipientOptions[1], { key: "Escape" });
     fireEvent.click(within(r).getByRole("radio", { name: /Scale cluster/ }));
     fireEvent.click(within(r).getByRole("button", { name: "Add note" }));
     fireEvent.paste(within(r).getByLabelText("Note (optional)"), { clipboardData: { files: [new File(["f"], "trace.txt")] } });
@@ -358,10 +362,11 @@ describe("Decisions view", () => {
     const send = vi.spyOn(w.client, "paseoDeliver");
     renderWork(w, <Decisions />);
     const r = await reader(REDIS);
-    const select = await within(r).findByRole("combobox", { name: "Notify on action:" });
-    const labels = within(select).getAllByRole("option").slice(1).map(o => o.textContent);
-    expect(labels).toEqual(agents.map(a => `Cache · ${prefix.slice(0, 59)}… [${a.id}] · idle (gemini)`));
-    fireEvent.change(select, { target: { value: "west" } });
+    const select = await within(r).findByRole("button", { name: "Notify on action:" });
+    fireEvent.keyDown(select, { key: "ArrowDown" });
+    const choices = await screen.findAllByRole("menuitemradio");
+    expect(choices.slice(1).map(o => o.getAttribute("aria-label"))).toEqual(agents.map(a => `Cache · ${prefix.slice(0, 59)}… [${a.id}] · idle (gemini)`));
+    fireEvent.click(choices.find(o => o.getAttribute("aria-label")?.includes("[west]"))!);
     fireEvent.click(within(r).getByRole("radio", { name: new RegExp(choice) }));
     fireEvent.click(within(r).getByRole("button", { name: "Ops" }));
     fireEvent.click(within(r).getByRole("button", { name: "Add note" }));
@@ -738,6 +743,21 @@ describe("Detail", () => {
     expect(screen.getByText("Decision needed")).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: /Open in Decisions/ }));
     expect(w.openDecision).toHaveBeenCalledWith("redis");
+  });
+  it("posts an inline reply to the selected comment and renders it in its original thread", async () => {
+    const w = await demoWork();
+    const command = vi.spyOn(w.client, "command");
+    renderWork(w, <Detail node={w.graph.byId.get("issue-153")!} />);
+    const reply = await screen.findByRole("button", { name: "Reply to Mira" });
+    fireEvent.click(reply);
+    const parent = reply.closest("li")!;
+    const input = within(parent).getByRole("textbox", { name: "Comment" });
+    fireEvent.change(input, { target: { value: "Ready for review" } });
+    fireEvent.keyDown(input, { key: "Enter", ctrlKey: true });
+    const replies = await within(parent).findByRole("list", { name: "Replies" });
+    expect(within(replies).getByText("Ready for review")).toBeTruthy();
+    const call = command.mock.calls.find(([, op]) => op === "thread.reply");
+    expect(call?.[2]).toEqual(expect.objectContaining({ thread_id: expect.any(String), reply_to_comment_id: expect.any(String) }));
   });
   it("renders the description as Markdown and the discussion newest-first with authors", async () => {
     const w = await demoWork();

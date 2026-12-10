@@ -146,7 +146,7 @@ it.each([true, false])(
       expect(result.attachments.get(id)?.map((f) => f.fields.summary)).toEqual(["notes.txt"]);
       expect(
         rpc.mock.calls.filter(
-          ([method, p]) => method === "edge.list_batch" && (p as { kind?: string }).kind === "attached_to",
+          ([method, p]) => method === "edge.list_batch" && (p as { direction?: string; kind?: string }).direction === "in" && !(p as { kind?: string }).kind,
         ),
       ).toHaveLength(1);
     }
@@ -248,9 +248,11 @@ it("records a manager chat before notifying a different live agent", async () =>
     };
   });
   renderWork(w, <ProjectOverview node={node} tab="overview" openProject={vi.fn()} />);
-  const select = (await screen.findByRole("combobox", { name: "Message target" })) as HTMLSelectElement;
-  expect(select.value).toBe("a");
-  fireEvent.change(select, { target: { value: "b" } });
+  const select = await screen.findByRole("button", { name: "Message target" });
+  fireEvent.keyDown(select, { key: "ArrowDown" });
+  const targets = await screen.findAllByRole("menuitemradio");
+  expect(targets.find(o => o.getAttribute("aria-label")?.startsWith("Agent a"))?.getAttribute("aria-checked")).toBe("true");
+  fireEvent.click(targets.find(o => o.getAttribute("aria-label")?.startsWith("Agent b"))!);
   const composer = screen.getByRole("textbox", { name: "Project message" });
   fireEvent.change(composer, { target: { value: "Review this" } });
   fireEvent.click(screen.getByRole("button", { name: "Send" }));
@@ -332,12 +334,13 @@ it("offers directory agents in task discussions when the target route is unavail
     ],
   });
   const view = renderWork(w, <Detail node={w.graph.byId.get("issue-148")!} />);
-  const select = await screen.findByRole("combobox", { name: "Notify agent in Paseo" });
+  const select = await screen.findByRole("button", { name: "Notify agent in Paseo" });
+  fireEvent.keyDown(select, { key: "ArrowDown" });
   expect(lookup).toHaveBeenCalledWith("issue-148", "target");
-  expect(within(select).getByRole("option", { name: /Peer · QA/ })).toBeTruthy();
-  expect(within(select).queryByRole("option", { name: /Old/ })).toBeNull();
+  expect(await screen.findByRole("menuitemradio", { name: /Peer · QA/ })).toBeTruthy();
+  expect(screen.queryByRole("menuitemradio", { name: /Old/ })).toBeNull();
   view.rerenderWork({ ...w, plugins: [] });
-  expect(screen.queryByRole("combobox", { name: "Notify agent in Paseo" })).toBeNull();
+  expect(screen.queryByRole("button", { name: "Notify agent in Paseo" })).toBeNull();
   expect(screen.getByRole("textbox", { name: "Comment" })).toBeTruthy();
 });
 
