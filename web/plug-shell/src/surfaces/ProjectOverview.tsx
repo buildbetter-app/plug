@@ -3,6 +3,7 @@ import { lazy, useEffect, useMemo, useState } from "react";
 import { ChevronRight } from "lucide-react";
 import type { GraphNode } from "../api/types";
 import { CreateMenu, byName } from "../components/Sidebar";
+import { shellLayout } from "../shellManifest";
 import ManagerChat from "./ManagerChat";
 import { StatusIcon } from "../components/UI";
 import { Button } from "../components/ui/button";
@@ -371,8 +372,10 @@ export default function ProjectOverview({
   const chain = projectLineage(graph, node).reverse();
   const canChat = graph.ontology.node_types.project?.compose?.some((t) => t.trait === "std.commentable");
   const rules = plugins.includes("plug.subscriptions");
-  const selected = tab === "rules" && !rules || tab === "chat" && (desktop || !canChat) ? "overview" : tab;
-  const tabs = ["overview", "work", "decisions", "activity", ...(rules ? ["rules"] : []), ...(!desktop && canChat ? ["chat"] : [])];
+  const { chat } = shellLayout(graph.ontology, desktop);
+  const chatTab = chat === "tab" && canChat;
+  const selected = tab === "rules" && !rules || tab === "chat" && !chatTab ? "overview" : tab;
+  const tabs = ["overview", "work", "decisions", "activity", ...(rules ? ["rules"] : []), ...(chatTab ? ["chat"] : [])];
   return (
     <Tabs
       className="project-page"
@@ -409,8 +412,9 @@ export default function ProjectOverview({
       </TabsContent>
       {rules && <TabsContent value="rules" className="project-tab-panel"><ProjectRulesPanel project={node} /></TabsContent>}
       <TabsContent value="overview" className="workspace-body">
+        {chat === "left" && canChat && <ManagerChat node={node} side="left" />}
         <OverviewBody node={node} openProject={openProject} />
-        {desktop && canChat && <ManagerChat node={node} resizable />}
+        {chat === "right" && canChat && <ManagerChat node={node} side="right" />}
       </TabsContent>
       <TabsContent value="work" className="project-tab-panel">
         {milestone && (
@@ -426,7 +430,7 @@ export default function ProjectOverview({
       <TabsContent value="decisions" className="project-tab-panel">
         <Decisions />
       </TabsContent>
-      {!desktop && canChat && (
+      {chatTab && (
         <TabsContent value="chat" className="project-tab-panel">
           <ManagerChat node={node} />
         </TabsContent>

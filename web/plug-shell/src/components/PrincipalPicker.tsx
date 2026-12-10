@@ -22,6 +22,7 @@ export function principalOption(node: GraphNode): PrincipalOption {
 }
 export function PrincipalPicker({
   label,
+  accessory,
   value,
   options,
   empty,
@@ -30,6 +31,7 @@ export function PrincipalPicker({
   id,
 }: {
   label: string;
+  accessory?: React.ReactNode;
   value: string;
   options: PrincipalOption[];
   empty?: string;
@@ -56,6 +58,7 @@ export function PrincipalPicker({
         >
           {selected && selected.avatar !== false && (selected.id || selected.node) && portrait(selected)}
           <span className="truncate">{selectedLabel}</span>
+          {accessory}
           <ChevronDown className="ml-auto shrink-0 text-muted-foreground" />
         </Button>
       </Menu.Trigger>

@@ -18,6 +18,7 @@ import {
   Sun,
   X,
 } from "lucide-react";
+import { shellLayout } from "./shellManifest";
 import { PlugClient } from "./api/plugClient";
 import type { GraphNode, LiveStatus, Session, Spec } from "./api/types";
 import { AuthGate, PasskeyStepUp, type StepRequest } from "./components/AuthGate";
@@ -381,7 +382,18 @@ function Shell({
     [graph],
   );
   const title = viewTitle(view, surface);
-  const detailNode = drawerId ? graph?.byId.get(drawerId) : undefined;
+  const cachedDetail = drawerId ? graph?.byId.get(drawerId) : undefined;
+  const [fetchedDetail, setFetchedDetail] = useState<{ id: string; rev: number; node?: GraphNode }>();
+  useEffect(() => {
+    if (!drawerId || cachedDetail || !graph) return;
+    let active = true;
+    client.rpc("node.get", { node_id: drawerId }).then(node => {
+      if (active) setFetchedDetail({ id: drawerId, rev: revision, node });
+    }).catch(() => { if (active) setFetchedDetail({ id: drawerId, rev: revision }); });
+    return () => { active = false; };
+  }, [drawerId, cachedDetail, client, graph, revision]);
+  const fetched = fetchedDetail?.id === drawerId && fetchedDetail?.rev === revision ? fetchedDetail : undefined;
+  const detailNode = cachedDetail ?? fetched?.node;
   const searchable = view?.name === "decisions" || view?.name === "work";
 
   const work: Work | null = graph
@@ -565,7 +577,8 @@ function Shell({
     </NativeSelect>
   );
 
-  const sidebar = <Sidebar graph={graph} session={session} view={view} route={route}
+  const { navigation } = shellLayout(graph?.ontology, desktop);
+  const sidebar = <Sidebar side={navigation === "right" ? "right" : "left"} graph={graph} session={session} view={view} route={route}
     spacePicker={spacePicker} tools={workspaceTools(false)} orphanMilestones={orphanMilestones}
     hasSubscriptions={plugins.includes("plug.subscriptions")} needsYou={needsYou} go={go} inspect={inspect} setScope={setScope} openProject={openProject} create={create} />;
 
@@ -653,7 +666,7 @@ function Shell({
 
   return (
     <div className="flex h-dvh overflow-hidden bg-background text-foreground">
-      {desktop && <Workspace.Provider value={work}>{sidebar}</Workspace.Provider>}
+      {navigation === "left" && <Workspace.Provider value={work}>{sidebar}</Workspace.Provider>}
       <main className="flex min-w-0 flex-1 flex-col">
         {view?.name !== "project" && header}
         {!desktop && view?.name !== "project" && scopeChips && (
@@ -695,8 +708,9 @@ function Shell({
             </div>
           )}
         </div>
-        {!desktop && tabs}
+        {navigation === "bottom" && tabs}
       </main>
+      {navigation === "right" && <Workspace.Provider value={work}>{sidebar}</Workspace.Provider>}
 
       {work && (
         <Workspace.Provider value={work}>
@@ -725,7 +739,7 @@ function Shell({
               </DialogBody>
             </DialogContent>
           </Dialog>
-          <Sheet open={!!detailNode} onOpenChange={(o) => !o && closeDetail()}>
+          <Sheet open={!!drawerId} onOpenChange={(o) => !o && closeDetail()}>
             <SheetContent side={desktop ? "right" : "bottom"} className={desktop ? undefined : "h-[92dvh]"} aria-describedby={undefined}>
               <SheetHeader className="border-b border-border">
                 <SheetTitle className="flex items-center gap-2 text-[13px] font-medium text-muted-foreground">
@@ -734,6 +748,7 @@ function Shell({
                 </SheetTitle>
               </SheetHeader>
               <SheetBody className="pt-4 desk:px-6">
+                {!detailNode && <p role="status">{fetched ? "This item is unavailable." : "Loading item…"}</p>}
                 {detailNode && <Detail key={detailNode.id} node={detailNode} onOpenGraph={id => {
                   detailPushed.current = false;
                   go({name: "work", mode: "graph"}, {project: "", milestone: "", node: id});
@@ -741,7 +756,7 @@ function Shell({
               </SheetBody>
             </SheetContent>
           </Sheet>
-          {!desktop && (
+          {navigation === "bottom" && (
             <>
               <Sheet open={sheet === "projects"} onOpenChange={(o) => !o && setSheet("")}>
                 <SheetContent side="bottom" aria-describedby="projects-desc">

@@ -4,6 +4,7 @@ import ReactMarkdown, { defaultUrlTransform, type Components } from "react-markd
 import remarkGfm from "remark-gfm";
 import { cn } from "../../lib/utils";
 
+const graphLink = /^plug:node\/([^\s/]+)$/;
 const blobImage = /^plug:blob\/([a-f0-9]{64})$/;
 export function BlobImage({ digest, alt }: { digest: string; alt: string }) {
   const client = useContext(Workspace)?.client;
@@ -25,9 +26,16 @@ export function BlobImage({ digest, alt }: { digest: string; alt: string }) {
 }
 
 const components: Components = {
-  a: ({ node: _node, ...props }) => (
-    <a {...props} target="_blank" rel="noreferrer noopener" />
-  ),
+  a: ({ node: _node, href, children, ...props }) => {
+    const mention = graphLink.exec(href ?? "");
+    if (mention) {
+      try {
+        const id = decodeURIComponent(mention[1]);
+        return <a {...props} href={"#/work/list?node=" + encodeURIComponent(id)}>{children}</a>;
+      } catch { return <span>{children}</span>; }
+    }
+    return <a {...props} href={href} target="_blank" rel="noreferrer noopener">{children}</a>;
+  },
   img: ({ src, alt }) => typeof src === "string" && blobImage.test(src)
     ? <BlobImage digest={src.slice(10)} alt={alt ?? ""} /> : (
     // Never fetch remote images from user content; show the alt text instead.
@@ -48,7 +56,7 @@ export const Markdown = memo(function Markdown({
 }) {
   return (
     <div className={cn("markdown", className)}>
-      <ReactMarkdown remarkPlugins={[remarkGfm]} components={components} urlTransform={(url, key) => key === "src" && blobImage.test(url) ? url : defaultUrlTransform(url)} skipHtml>
+      <ReactMarkdown remarkPlugins={[remarkGfm]} components={components} urlTransform={(url, key) => (key === "src" && blobImage.test(url)) || (key === "href" && graphLink.test(url)) ? url : defaultUrlTransform(url)} skipHtml>
         {children}
       </ReactMarkdown>
     </div>

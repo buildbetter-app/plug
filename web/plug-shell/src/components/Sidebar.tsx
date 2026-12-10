@@ -380,8 +380,8 @@ export function ProjectTree({
   );
 }
 
-export function Sidebar({ hasSubscriptions, graph, session, view, route, spacePicker, tools, orphanMilestones, needsYou, inspect, go, setScope, openProject, create }: {
-  hasSubscriptions: boolean; graph: Graph | null; session: Session; view?: View; route: Route; spacePicker: React.ReactNode;
+export function Sidebar({ side = "left", hasSubscriptions, graph, session, view, route, spacePicker, tools, orphanMilestones, needsYou, inspect, go, setScope, openProject, create }: {
+  side?: "left" | "right"; hasSubscriptions: boolean; graph: Graph | null; session: Session; view?: View; route: Route; spacePicker: React.ReactNode;
   tools: React.ReactNode; orphanMilestones: GraphNode[]; needsYou: number; inspect: Work["inspect"];
   go: (view: View) => void; setScope: (scope: Partial<Pick<Route, "project" | "milestone">>) => void;
   openProject: (id: string, tab?: ProjectTab, milestone?: string) => void; create: Work["create"];
@@ -394,7 +394,7 @@ export function Sidebar({ hasSubscriptions, graph, session, view, route, spacePi
   const resize = (w: number) => setWidth(clamp(w));
   useEffect(() => { localStorage.setItem("plug.sidebar.width", String(width)); }, [width]);
   return (
-    <aside style={{ width }} className="relative flex shrink-0 flex-col border-r border-window bg-sidebar">
+    <aside style={{ width }} className={cn("relative flex shrink-0 flex-col border-window bg-sidebar", side === "left" ? "border-r" : "border-l")}>
       <div className="flex h-12 shrink-0 items-center gap-1.5 px-3">
         <span className="inline-flex size-[21px] shrink-0 items-center justify-center rounded-[5px] bg-foreground text-background">
           <Cable className="size-3.5" />
@@ -464,15 +464,18 @@ export function Sidebar({ hasSubscriptions, graph, session, view, route, spacePi
       </div>
       <div role="separator" tabIndex={0} aria-label="Resize sidebar" aria-orientation="vertical"
         aria-valuemin={200} aria-valuemax={480} aria-valuenow={width}
-        className="absolute inset-y-0 -right-1 z-10 w-2 cursor-col-resize touch-none select-none hover:bg-primary/15 focus-visible:bg-primary/20"
+        className={cn("absolute inset-y-0 z-10 w-2 cursor-col-resize touch-none select-none hover:bg-primary/15 focus-visible:bg-primary/20", side === "left" ? "-right-1" : "-left-1")}
         onPointerDown={e => { if (e.button === 0) { e.preventDefault(); e.currentTarget.setPointerCapture(e.pointerId); } }}
-        onPointerMove={e => { if (e.currentTarget.hasPointerCapture(e.pointerId)) resize(e.clientX - e.currentTarget.parentElement!.getBoundingClientRect().left); }}
+        onPointerMove={e => { if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+          const rect = e.currentTarget.parentElement!.getBoundingClientRect();
+          resize(side === "left" ? e.clientX - rect.left : rect.right - e.clientX);
+        } }}
         onPointerUp={e => { if (e.currentTarget.hasPointerCapture(e.pointerId)) e.currentTarget.releasePointerCapture(e.pointerId); }}
         onDoubleClick={() => resize(268)}
         onKeyDown={e => {
           if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
           e.preventDefault();
-          resize(width + (e.key === "ArrowRight" ? 8 : -8));
+          resize(width + ((e.key === "ArrowRight") === (side === "left") ? 8 : -8));
         }}
       />
     </aside>

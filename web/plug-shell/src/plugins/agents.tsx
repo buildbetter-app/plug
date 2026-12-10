@@ -118,19 +118,16 @@ function presenceLabel(status?: string) {
 
 export function ChannelContractBar({
   agent,
-  node,
   provider,
   presence,
 }: {
   agent?: string;
-  node?: GraphNode;
   provider?: string;
   presence?: string;
 }) {
   return (
     <div className="grid gap-1 text-xs text-muted-foreground" role="status">
       <p>
-        {agent && provider && <Avatar node={node} fallback={agent} size="xs" decorative />}{" "}
         {agent && provider
           ? `Replies appear here in Plug · Wakes ${agent} via ${provider}`
           : "Saved in Plug only · No agent will be woken"}
@@ -142,7 +139,7 @@ export function ChannelContractBar({
   );
 }
 
-export function useDiscussionChannel(target: GraphNode, managerChat: boolean) {
+export function useDiscussionChannel(target: GraphNode, managerChat: boolean, mentions: string[] = []) {
   const { graph, plugins } = useWork();
   const enabled = plugins.includes("plug.subscriptions") && plugins.includes("plug.agents");
   const discovery = usePluginQuery<{ providers: AgentProvider[] }>("plug.agents", "providers", {}, enabled);
@@ -160,7 +157,8 @@ export function useDiscussionChannel(target: GraphNode, managerChat: boolean) {
     const node = row.principal_id && graph.byId.get(row.principal_id);
     return node && node.fields.active !== false && providers.some((p) => p.id === row.provider) ? [node] : [];
   });
-  const selected = value === "" ? manager : agents.find((n) => n.id === value);
+  const defaultRecipient = mentions.length ? graph.byId.get(mentions[0]) : manager;
+  const selected = value === "" ? defaultRecipient : agents.find((n) => n.id === value);
   const lookup = usePluginQuery<{ presence: Presence[] }>(
     "plug.agents",
     "presence",
@@ -172,31 +170,33 @@ export function useDiscussionChannel(target: GraphNode, managerChat: boolean) {
   const recipient = selected && provider ? nameOf(selected) : undefined;
   const staleSelection = !!value && value !== "plug-only" && !selected;
   // A disappeared binding must never silently retarget an explicit message.
-  const to = value === "plug-only" || staleSelection ? [] : value ? [value] : undefined;
+  const addressed = [...new Set([...(value && value !== "plug-only" ? [value] : []), ...mentions])];
+  const to = value === "plug-only" || staleSelection ? [] : addressed.length ? addressed : undefined;
   const checking = enabled && (!discovery || (selected && providers.length > 0 && !lookup));
   const uncertain = discovery?.error || lookup?.error;
-  const panel = (managerChat || enabled) && (
+  const panel = (managerChat || enabled || mentions.length > 0) && (
     <div className="grid min-w-0 grid-cols-1 gap-1.5">
       {enabled && providers.length > 0 && (
         <div className="flex items-center gap-1.5">
-          <AgentPresenceDot presence={presence?.presence} />
-          <PrincipalPicker label="Message target" className="shrink text-xs" value={staleSelection ? "plug-only" : value}
+          <PrincipalPicker accessory={provider && selected ? <AgentPresenceDot presence={presence?.presence} /> : undefined} label="Message target" className="shrink text-xs" value={staleSelection ? "plug-only" : value}
             onChange={id => setSelection({ target: target.id, value: id })} options={[
-              { id: "", name: manager ? nameOf(manager) : "Default route", node: manager, avatar: !!manager,
-                label: "To: " + (manager ? nameOf(manager) : "Default route") + (!value && presence ? " (" + presenceLabel(presence.presence) + ")" : "") },
+              { id: "", name: defaultRecipient ? nameOf(defaultRecipient) : "Default route", node: defaultRecipient, avatar: !!defaultRecipient,
+                label: "To: " + (defaultRecipient ? nameOf(defaultRecipient) : "Default route") + (!value && presence ? " (" + presenceLabel(presence.presence) + ")" : "") },
               { id: "plug-only", name: "Plug discussion only", avatar: false },
               ...agents.map(n => ({ id: n.id, name: nameOf(n), node: n, label: "To: " + nameOf(n) + (value === n.id && presence ? " (" + presenceLabel(presence.presence) + ")" : "") })),
             ]} />
         </div>
       )}
-      {checking ? (
+      {mentions.length > 0 && to?.length ? (
+        <p className="text-xs text-muted-foreground">Addressed to {to.map(id => graph.byId.has(id) ? nameOf(graph.byId.get(id)) : id).join(", ")}</p>
+      ) : checking ? (
         <p className="text-xs text-muted-foreground">Checking agent availability…</p>
       ) : uncertain ? (
         <p className="text-xs text-muted-foreground">Agent availability is unknown. Replies appear here in Plug.</p>
       ) : !managerChat && enabled && providers.length > 0 && value !== "plug-only" && !staleSelection ? (
         <p className="text-xs text-muted-foreground">Replies appear here in Plug · Space rules determine delivery</p>
       ) : (
-        <ChannelContractBar node={selected} agent={recipient} provider={provider?.display_name} presence={presence?.presence} />
+        <ChannelContractBar agent={recipient} provider={provider?.display_name} presence={presence?.presence} />
       )}
     </div>
   );

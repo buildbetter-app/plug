@@ -1,0 +1,12 @@
+{
+  "version": 1,
+  "layout": {
+    "desktop": { "navigation": "left", "project_chat": "right" },
+    "mobile": { "navigation": "bottom", "project_chat": "tab" }
+  },
+  "mentions": {
+    "node_types": "*",
+    "address_principals": true,
+    "label_fields": { "comment": "body" }
+  }
+}
