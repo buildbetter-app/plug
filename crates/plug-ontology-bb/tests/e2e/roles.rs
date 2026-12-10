@@ -264,7 +264,7 @@ async fn admin_can_manage_credentials_and_rails_and_other_roles_cannot() {
             .unwrap()
             .unwrap()
             .ontology_rev,
-        2
+        plan.base_ontology_rev + 1
     );
 }
 
@@ -305,6 +305,21 @@ async fn domain_writes_comments_artifacts_and_read_only_observers() {
     let tmp = f
         .create(member, "project", json!({"name":"Temp"}))
         .await;
+    assert!(
+        f.tx(
+            member,
+            vec![Op::DeleteNode {
+                target: NodeRef::Id(tmp)
+            }]
+        )
+        .await
+        .unwrap_err()
+        .message
+        .contains("project_archive_before_delete")
+    );
+    f.tx(member, vec![patch(tmp, json!({"archived":true}))])
+        .await
+        .unwrap();
     denied(
         f.tx(
             coord,
@@ -476,6 +491,9 @@ async fn manager_grant_requires_an_authorized_assignment_and_is_revocable() {
         )
         .await,
     );
+    f.tx(coord, vec![patch(p, json!({"archived":true}))])
+        .await
+        .unwrap();
     denied(
         f.tx(
             worker,
@@ -485,6 +503,9 @@ async fn manager_grant_requires_an_authorized_assignment_and_is_revocable() {
         )
         .await,
     );
+    f.tx(coord, vec![patch(p, json!({"archived":false}))])
+        .await
+        .unwrap();
     let placed: ChangeSet = serde_json::from_value(json!({"ops":[
         {"op":"create_node","node_type":"milestone","temp_key":"$m","fields":{"name":"M2"}},
         {"op":"link_edge","from":"$m","kind":"in_project","to":{"kind":"local","value":p}}

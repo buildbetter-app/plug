@@ -1855,6 +1855,7 @@ impl Kernel {
                 reader: &overlay,
                 plugin_id: plugin.manifest().plugin_id,
                 node_diffs: &node_diffs,
+                edge_diffs: &rev_edge_diffs,
                 added_edges: &added_edges,
                 removed_edges: &removed_edges,
             };

@@ -22,6 +22,10 @@ impl Event {
             ("event".into(), json!(self.name)),
             ("node".into(), node_value(&self.node)),
             ("before".into(), self.before.clone()),
+            (
+                "creator_principal_id".into(),
+                json!(self.node.created_by.as_str().strip_prefix("node:")),
+            ),
             ("edge".into(), self.edge.clone()),
             ("changed_fields".into(), json!(self.changed)),
             ("commit".into(), commit),

@@ -10,7 +10,7 @@ use tokio::sync::{mpsc, oneshot};
 use crate::evaluator::from_json;
 use crate::{node_value, violation};
 
-pub(crate) const HELPERS: [&str; 11] = [
+pub(crate) const HELPERS: [&str; 12] = [
     "has_edge",
     "edge_exists",
     "edge_count",
@@ -22,6 +22,7 @@ pub(crate) const HELPERS: [&str; 11] = [
     "open_incoming_edges",
     "obligation_satisfied",
     "obligation_response",
+    "work_lease_held_by",
 ];
 const MAX_DEPTH: i64 = 16;
 const MAX_VISITED: usize = 5_000;
@@ -202,6 +203,12 @@ async fn evaluate(
             )
             .await?
             .into()),
+        ("work_lease_held_by", [Str(node), Str(actor), Int(now)]) => {
+            let lease = plug_std_work_lease::get_lease(reader, node.parse()?, *now).await?;
+            Ok(lease
+                .is_some_and(|lease| lease.holder.as_str() == actor.as_str())
+                .into())
+        }
         ("edge_count", [Str(node), Str(dir), Str(kind)]) => {
             let node = node.parse()?;
             let kind = EdgeKindKey::parse(kind.as_str())?;

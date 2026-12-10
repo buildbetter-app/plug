@@ -225,6 +225,37 @@ async fn release(client: &PlugClient, cmd: Release, dry: bool) -> Result<Value> 
     }
 }
 
+fn choice_schema(options: &[String], recommended: Option<&str>) -> Result<Value> {
+    let mut choices = Vec::new();
+    let mut keys = std::collections::BTreeSet::new();
+    for option in options {
+        let mut parts = option.splitn(3, ':').map(str::trim);
+        let (Some(key), Some(label), Some(description)) =
+            (parts.next(), parts.next(), parts.next())
+        else {
+            return Err("--option needs key:Label:Description".into());
+        };
+        if [key, label, description].contains(&"") || !keys.insert(key) {
+            return Err("--option needs a unique key and nonempty label and description".into());
+        }
+        let mut item = json!({"const":key,"title":label,"description":description});
+        if recommended == Some(key) {
+            item["recommended"] = json!(true);
+        }
+        choices.push(item);
+    }
+    if recommended.is_some_and(|key| !keys.contains(key)) {
+        return Err("--recommended must name an option key".into());
+    }
+    Ok(json!({
+        "type":"object", "required":["choice"], "additionalProperties":false,
+        "properties":{
+            "choice":{"type":"string","oneOf":choices},
+            "notes":{"type":"string"}
+        }
+    }))
+}
+
 async fn obligation(client: &PlugClient, cmd: Obligation, dry: bool) -> Result<Value> {
     let (name, params) = match cmd {
         Obligation::Open {
@@ -233,16 +264,52 @@ async fn obligation(client: &PlugClient, cmd: Obligation, dry: bool) -> Result<V
             digest,
             prompt,
             response_schema,
-        } => (
-            "obligation.open",
-            json!({
-                "target_id": target_id,
-                "policy_key": policy,
-                "sealed_digest": digest,
-                "prompt": prompt,
-                "response_schema": response_schema
-            }),
-        ),
+            option,
+            recommended,
+        } => {
+            let response_schema = if option.is_empty() {
+                response_schema
+            } else {
+                Some(choice_schema(&option, recommended.as_deref())?)
+            };
+            (
+                "obligation.open",
+                json!({
+                    "target_id": target_id,
+                    "policy_key": policy,
+                    "sealed_digest": digest,
+                    "prompt": prompt,
+                    "response_schema": response_schema
+                }),
+            )
+        }
+        Obligation::Dismiss {
+            id,
+            ids,
+            epoch,
+            reason,
+            note,
+            superseded_by,
+        } => {
+            if (reason == "superseded") != superseded_by.is_some() {
+                return Err(
+                    "--superseded-by is required exactly when the reason is superseded".into(),
+                );
+            }
+            let item = |id: String| {
+                compact(json!({"obligation_id":id,"expected_epoch":epoch,
+                "reason":reason,"note":note,"superseded_by":superseded_by}))
+            };
+            let params = if let Some(id) = id {
+                item(id)
+            } else {
+                if ids.len() > 50 {
+                    return Err("--ids accepts at most 50 obligations".into());
+                }
+                json!({"items":ids.into_iter().map(item).collect::<Vec<_>>()})
+            };
+            ("obligation.dismiss", params)
+        }
         Obligation::Attest {
             ob_id,
             epoch,
@@ -490,8 +557,10 @@ pub async fn execute(
             node_id,
             body,
             attach,
+            to,
+            plug_only,
         } => {
-            let (name, params) = if client.node_get(&node_id).await?["node_type"] == "thread" {
+            let (name, mut params) = if client.node_get(&node_id).await?["node_type"] == "thread" {
                 ("thread.reply", json!({"thread_id": node_id, "body": body}))
             } else {
                 (
@@ -499,6 +568,9 @@ pub async fn execute(
                     json!({"target_id": node_id, "initial_body": body}),
                 )
             };
+            if plug_only || !to.is_empty() {
+                params["to"] = json!(to);
+            }
             // Open every input before posting so a missing file cannot strand a comment.
             let mut files = Vec::new();
             for path in attach {
@@ -643,6 +715,21 @@ pub async fn execute(
         }
         Command::Surface(cmd) => surface(client, cmd, dry).await,
         Command::Auth(cmd) => auth(client, cmd, dry).await,
+        Command::Activity {
+            before_rev,
+            limit,
+            kind,
+            node,
+            within_root,
+            within_edges,
+            actor,
+        } => {
+            let within = within_root
+                .map(|root| json!({"root": root, "edges": within_edges, "max_depth": 16}));
+            let params = compact(json!({"before_rev": before_rev,"limit":limit,"kinds":kind,
+                "node_ids":node,"within":within,"actor_ids":actor}));
+            Ok(client.rpc("history.query", params).await?)
+        }
         Command::Events { after_rev, .. } => snapshot_events(client, after_rev).await,
         Command::Tx { file } => Ok(client.tx_apply(read_json(&file)?, dry).await?),
         Command::Cmd {

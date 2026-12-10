@@ -302,3 +302,72 @@ async fn task_dependencies_release_membership_and_assignment_properties() {
     assert!(!f.edge(t, "in_milestone", m).await);
     assert!(!f.edge(t, "shipped_in", rel).await);
 }
+
+#[tokio::test]
+async fn archiving_preserves_membership_and_rejects_only_new_project_links() {
+    let f = Fixture::new().await;
+    let human = &f.actors["admin"];
+    let project = f.create(human, "project", json!({"name":"Parent"})).await;
+    let child = f.create(human, "project", json!({"name":"Child"})).await;
+    let task = f.create(human, "task", task_fields("Existing")).await;
+    f.tx(human, vec![link(task, "in_project", project)])
+        .await
+        .unwrap();
+    f.tx(human, vec![patch(project, json!({"archived":true}))])
+        .await
+        .unwrap();
+    assert!(f.edge(task, "in_project", project).await);
+    f.tx(
+        human,
+        vec![Op::PatchEdge {
+            from: NodeRef::Id(task),
+            kind: "in_project".into(),
+            to: EndpointInput::Local(NodeRef::Id(project)),
+            props: Default::default(),
+        }],
+    )
+    .await
+    .unwrap();
+    let other = f.create(human, "task", task_fields("New")).await;
+    for op in [
+        link(child, "parent_project", project),
+        link(other, "in_project", project),
+    ] {
+        assert!(
+            f.tx(human, vec![op])
+                .await
+                .unwrap_err()
+                .message
+                .contains("archived_project_placement")
+        );
+    }
+    let surface = f
+        .cmd(
+            human,
+            "std.surfaces",
+            "surface.upsert",
+            json!({"scope_id":project,"surface_kind":"declarative","spec":default_surfaces()[0]}),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        surface.message.contains("archived_project_placement"),
+        "{surface}"
+    );
+    let thread = f
+        .cmd(
+            human,
+            "std.threads",
+            "thread.open",
+            json!({"target_id":project,"initial_body":"New discussion"}),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        thread.message.contains("archived_project_placement"),
+        "{thread}"
+    );
+    f.tx(human, vec![unlink(task, "in_project", project)])
+        .await
+        .unwrap();
+}

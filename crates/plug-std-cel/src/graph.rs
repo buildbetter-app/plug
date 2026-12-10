@@ -144,11 +144,12 @@ impl Rule {
         &self,
         guard: &str,
         ctx: &ValidationPhaseCtx<'_>,
+        linked_in_kinds: Option<&BTreeSet<&EdgeKindKey>>,
         id: NodeId,
         before: Option<&Node>,
         node: Option<&Node>,
     ) -> Result<(), ApiError> {
-        let bindings = eval_ctx(
+        let mut bindings = eval_ctx(
             ctx.space_id,
             ctx.actor,
             ctx.now_ms,
@@ -156,6 +157,10 @@ impl Rule {
             ctx.reader,
             before,
             node,
+        );
+        bindings.vars.insert(
+            "linked_in_kinds".into(),
+            linked_in_kinds.map_or_else(|| json!([]), |kinds| json!(kinds)),
         );
         let mut err = match CelEvaluator.eval_bool(guard, &bindings).await {
             Ok(true) => return Ok(()),
@@ -369,6 +374,8 @@ fn eval_ctx<'a>(
 /// (`kind`, `max_depth` in 1..=16) walks incoming edges from these endpoints
 /// and from changed nodes in the final overlay. For unchanged nodes reached
 /// this way, both bindings contain the same node and its revision stays intact.
+/// Guards can inspect `linked_in_kinds`, the kinds of newly added incoming local links
+/// in this commit. Patches and unchanged links are excluded.
 /// A guard sees a null `before` on creation and a null `node` on deletion.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct CelGraphPlugin;
@@ -458,6 +465,15 @@ impl GraphPlugin for CelGraphPlugin {
 
     async fn before_commit_validate(&self, ctx: &ValidationPhaseCtx<'_>) -> Result<(), ApiError> {
         crate::placement::check(ctx).await?;
+        let mut linked_in_kinds: BTreeMap<NodeId, BTreeSet<&EdgeKindKey>> = BTreeMap::new();
+        for diff in ctx.edge_diffs {
+            if diff.before.is_none()
+                && let Some(edge) = &diff.after
+                && let Endpoint::Local(to) = edge.to
+            {
+                linked_in_kinds.entry(to).or_default().insert(&edge.kind);
+            }
+        }
         for rule in rules(ctx.ontology)? {
             let Some(ref guard) = rule.validate else {
                 continue;
@@ -466,6 +482,7 @@ impl GraphPlugin for CelGraphPlugin {
                 rule.check(
                     guard,
                     ctx,
+                    linked_in_kinds.get(&diff.node_id),
                     diff.node_id,
                     diff.before.as_ref(),
                     diff.after.as_ref(),
@@ -477,7 +494,15 @@ impl GraphPlugin for CelGraphPlugin {
                     if let Some(node) = ctx.reader.get_node(id).await?
                         && rule.applies(&node.node_type)
                     {
-                        rule.check(guard, ctx, id, Some(&node), Some(&node)).await?;
+                        rule.check(
+                            guard,
+                            ctx,
+                            linked_in_kinds.get(&id),
+                            id,
+                            Some(&node),
+                            Some(&node),
+                        )
+                        .await?;
                     }
                 }
             }

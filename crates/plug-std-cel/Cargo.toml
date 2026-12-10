@@ -7,6 +7,7 @@ license.workspace = true
 [dependencies]
 async-trait.workspace = true
 cel = { version = "0.16.1", features = ["json"] }
+plug-std-work-lease = { path = "../plug-std-work-lease" }
 plug-model.workspace = true
 plug-plugin-api.workspace = true
 serde.workspace = true

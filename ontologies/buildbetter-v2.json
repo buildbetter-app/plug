@@ -1,6 +1,6 @@
 {
   "format": "plug.ontology/2",
-  "version": 1,
+  "version": 6,
   "traits": {
     "bb.project_defaults": {
       "key": "bb.project_defaults",
@@ -155,6 +155,12 @@
           },
           "status_note_at_ms": {
             "type": "integer"
+          },
+          "rank": {
+            "type": "string",
+            "maxLength": 64,
+            "pattern": "^[!-~]+$",
+            "x-plug-activity": "quiet"
           }
         },
         "required": [
@@ -661,6 +667,13 @@
           },
           "edited_at_ms": {
             "type": "integer"
+          },
+          "addressed_to": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 16
           }
         }
       },
@@ -758,7 +771,8 @@
             "enum": [
               "pending",
               "satisfied",
-              "vetoed"
+              "vetoed",
+              "dismissed"
             ]
           },
           "sealed_digest": {
@@ -773,7 +787,22 @@
           "response_schema": {
             "type": "object"
           },
-          "resolved_response": {}
+          "resolved_response": {},
+          "dismiss_reason": {
+            "type": "string"
+          },
+          "dismiss_note": {
+            "type": "string"
+          },
+          "dismissed_by": {
+            "type": "string"
+          },
+          "dismissed_at_ms": {
+            "type": "integer"
+          },
+          "superseded_by": {
+            "type": "string"
+          }
         },
         "required": [
           "policy_key",
@@ -804,7 +833,8 @@
         "project"
       ],
       "max_out": 1,
-      "acyclic": true
+      "acyclic": true,
+      "on_delete_to": "restrict"
     },
     "promoted_from": {
       "from_types": [
@@ -1036,7 +1066,7 @@
               "project"
             ]
           },
-          "body_md": "Use `plug ready --project PROJECT` to find actionable work. Choose `task` for implementation, `bug` for a defect, `spike` for investigation, and `decision` for work requiring a choice. Create with `plug task create --project PROJECT --kind KIND --title TITLE`. Record dependencies with `plug task link BLOCKER BLOCKED --kind blocks`. Open a human decision gate when an eligible principal must supply the answer."
+          "body_md": "Use `plug ready --project PROJECT` to find actionable work. Choose `task` for implementation, `bug` for a defect, `spike` for investigation, and `decision` for work requiring a choice. Create with `plug task create --project PROJECT --kind KIND --title TITLE`. Record dependencies with `plug task link BLOCKER BLOCKED --kind blocks`. Open a human decision gate when an eligible principal must supply the answer. Workers can open a human_decision on a task they own or currently lease. Record the question and options in Plug. Completing a decision task requires a satisfied gate. Resolve pending or vetoed human decisions before completing any task."
         },
         {
           "id": "buildbetter/manager-duties",
@@ -1118,9 +1148,36 @@
           ],
           "min_approvals": 1,
           "veto_on_any_reject": true,
-          "allow_custom_response_schema": true
+          "allow_custom_response_schema": true,
+          "dismiss_reasons": [
+            "proceeded_without_answer",
+            "no_longer_needed",
+            "superseded",
+            "duplicate"
+          ]
         }
-      }
+      },
+      "requirements": [
+        {
+          "id": "decision_needs_answer",
+          "policy_key": "human_decision",
+          "node_types": [
+            "task"
+          ],
+          "mode": "must_be_satisfied",
+          "applies_when": "node.fields.kind == \"decision\"",
+          "enforced_when": "node.fields.state == \"done\""
+        },
+        {
+          "id": "open_question_blocks_completion",
+          "policy_key": "human_decision",
+          "node_types": [
+            "task"
+          ],
+          "mode": "none_unanswered",
+          "enforced_when": "node.fields.state == \"done\""
+        }
+      ]
     },
     "std.cel": {
       "before_commit": [
@@ -1187,6 +1244,44 @@
             "release"
           ],
           "validate": "node == null || before == null || node.fields.state != \"live\" || node.fields.environment != \"production\" || before.fields.environment == \"production\" || obligation_satisfied(node.id, \"prod_release_go\")"
+        },
+        {
+          "id": "project_depth",
+          "node_types": [
+            "project"
+          ],
+          "validate": "node == null || ancestors(node.id, [\"parent_project\"], 9).size() <= 8",
+          "recheck": {
+            "edge_sources": [
+              "parent_project"
+            ],
+            "incoming": {
+              "kind": "parent_project",
+              "max_depth": 9
+            }
+          }
+        },
+        {
+          "id": "project_archive_before_delete",
+          "node_types": [
+            "project"
+          ],
+          "validate": "node != null || before.fields.archived == true"
+        },
+        {
+          "id": "archived_project_placement",
+          "node_types": [
+            "project"
+          ],
+          "validate": "node == null || !node.fields.archived || !linked_in_kinds.exists(k, k in [\"in_project\",\"parent_project\",\"surface_scope\",\"discusses\"])",
+          "recheck": {
+            "edge_targets": [
+              "in_project",
+              "parent_project",
+              "surface_scope",
+              "discusses"
+            ]
+          }
         }
       ],
       "policies": [
@@ -1319,6 +1414,31 @@
           "id": "subscription_worker_checkpoint",
           "effect": "permit",
           "when": "action == \"plugin_command\" && command.plugin_id == \"plug.subscriptions\" && command.name == \"checkpoint\" && actor.authentication_plugin == \"kernel.system\" && actor.id == \"system:plug-subscriptions\""
+        },
+        {
+          "id": "human_project_delete_and_dismiss",
+          "effect": "forbid",
+          "when": "((action == \"delete_node\" && before.type == \"project\") || (action == \"plugin_command\" && command.plugin_id == \"std.obligations\" && command.name == \"obligation.dismiss\")) && !(has(actor.claims.principal_node_id) && [node_get(actor.claims.principal_node_id)].exists(p, p != null && p.type == \"human\" && p.fields.active && p.fields.role in [\"admin\",\"member\"]))"
+        },
+        {
+          "id": "human_obligation_dismiss",
+          "effect": "permit",
+          "when": "(action == \"plugin_command\" && command.plugin_id == \"std.obligations\" && command.name == \"obligation.dismiss\") && has(actor.claims.principal_node_id) && [node_get(actor.claims.principal_node_id)].exists(p, p != null && p.type == \"human\" && p.fields.active && p.fields.role in [\"admin\",\"member\"])"
+        },
+        {
+          "id": "worker_decision_command",
+          "effect": "permit",
+          "when": "action == \"plugin_command\" && command.plugin_id == \"std.obligations\" && command.name == \"obligation.open\" && command.params.policy_key == \"human_decision\" && has(actor.claims.principal_node_id) && [node_get(actor.claims.principal_node_id)].exists(p, p != null && p.type == \"agent\" && p.fields.active && p.fields.role == \"worker\") && [command.params.target_id].exists(t, node_get(t).type == \"task\" && (has_edge(t,\"owned_by\",actor.claims.principal_node_id) || work_lease_held_by(t,actor.id,now_ms)))"
+        },
+        {
+          "id": "worker_decision_record",
+          "effect": "permit",
+          "when": "action == \"create_node\" && node.type == \"_obligation\" && node.fields.policy_key == \"human_decision\" && has(actor.claims.principal_node_id) && [node_get(actor.claims.principal_node_id)].exists(p, p != null && p.type == \"agent\" && p.fields.active && p.fields.role == \"worker\") && [node.fields.target_node_id].exists(t, node_get(t).type == \"task\" && (has_edge(t,\"owned_by\",actor.claims.principal_node_id) || work_lease_held_by(t,actor.id,now_ms)))"
+        },
+        {
+          "id": "worker_decision_edge",
+          "effect": "permit",
+          "when": "action == \"link_edge\" && edge.kind == \"_requires\" && [node_get(edge.to.value)].exists(o, o != null && o.fields.policy_key == \"human_decision\" && o.fields.target_node_id == edge.from) && has(actor.claims.principal_node_id) && [node_get(actor.claims.principal_node_id)].exists(p, p != null && p.type == \"agent\" && p.fields.active && p.fields.role == \"worker\") && [edge.from].exists(t, node_get(t).type == \"task\" && (has_edge(t,\"owned_by\",actor.claims.principal_node_id) || work_lease_held_by(t,actor.id,now_ms)))"
         }
       ],
       "placement_guards": [
@@ -1360,9 +1480,26 @@
             ]
           },
           "when": "commit.principal_id != null && [node_get(commit.principal_id)].exists(p,p != null && p.type == \"agent\" && p.fields.active)",
-          "recipients_expr": "[ancestors(node.id,[\"in_thread\", \"discusses\", \"in_milestone\", \"in_project\", \"parent_project\"],16).filter(p, edge_count(p,\"out\",\"agent_manager\") > 0)].map(projects, size(projects) == 0 ? [] : ancestors(projects[0],[\"agent_manager\"],1))[0]",
           "coalesce_ms": 30000,
-          "sink": "paseo"
+          "sink": "agent",
+          "route": {
+            "from": "node",
+            "along": [
+              "in_thread",
+              "discusses",
+              "in_milestone",
+              "in_project",
+              "parent_project"
+            ],
+            "recipient_edges": [
+              "agent_manager"
+            ],
+            "levels": 1
+          },
+          "reply": {
+            "target": "anchor"
+          },
+          "instruction": "Read the task activity with plug subscription inbox. If the change affects the project, refresh its status_note with plug project update {anchor} --status-note ... . Then run plug subscription ack {delivery_id}."
         },
         {
           "id": "project-manager-chat",
@@ -1376,12 +1513,88 @@
               "link_edge"
             ]
           },
-          "when": "commit.principal_id != null && [node_get(commit.principal_id)].exists(p,p != null && p.type == \"human\" && p.fields.active) && ancestors(node.id,[\"in_thread\",\"discusses\"],2).exists(n,node_get(n).type == \"project\")",
-          "recipients_expr": "[ancestors(node.id,[\"in_thread\", \"discusses\", \"in_milestone\", \"in_project\", \"parent_project\"],16).filter(p, edge_count(p,\"out\",\"agent_manager\") > 0)].map(projects, size(projects) == 0 ? [] : ancestors(projects[0],[\"agent_manager\"],1))[0]",
+          "when": "commit.principal_id != null && [node_get(commit.principal_id)].exists(p,p != null && p.type == \"human\" && p.fields.active) && ancestors(node.id,[\"in_thread\",\"discusses\"],2).exists(n,node_get(n).type == \"project\") && anchor != null && has(anchor.role) && anchor.role == \"manager_chat\"",
           "coalesce_ms": 5000,
-          "sink": "paseo"
+          "sink": "agent",
+          "route": {
+            "from": "node",
+            "along": [
+              "in_thread",
+              "discusses",
+              "in_milestone",
+              "in_project",
+              "parent_project"
+            ],
+            "recipient_edges": [
+              "agent_manager"
+            ],
+            "levels": 1
+          },
+          "reply": {
+            "target": "thread"
+          },
+          "instruction": "The operator is reading Plug, not your runtime conversation. Read the delivery with `plug subscription inbox`, reply in Plug with `plug comment {reply} --body ...` (and refresh `status_note` via `plug project update {anchor} --status-note ...` if asked for a project update), then run `plug subscription ack {delivery_id}`."
+        },
+        {
+          "id": "subproject-status-to-parent-manager",
+          "label": "Subproject status",
+          "watch": {
+            "node_types": [
+              "project"
+            ],
+            "events": [
+              "patch_node"
+            ]
+          },
+          "when": "\"status_note\" in changed_fields || \"status_health\" in changed_fields",
+          "sink": "agent",
+          "route": {
+            "from": "parents",
+            "along": [
+              "parent_project"
+            ],
+            "recipient_edges": [
+              "agent_manager"
+            ],
+            "levels": 1
+          },
+          "reply": {
+            "target": "anchor"
+          },
+          "instruction": "Read the subproject update with plug subscription inbox. If it changes the parent project outlook, use plug project update {anchor} --status-note ... . Then run plug subscription ack {delivery_id}."
+        },
+        {
+          "id": "decision-gate-outcome",
+          "label": "Decision gate outcome",
+          "watch": {
+            "node_types": [
+              "_obligation"
+            ],
+            "events": [
+              "patch_node"
+            ]
+          },
+          "when": "before != null && \"status\" in changed_fields && node.fields.status in [\"satisfied\",\"vetoed\"] && node_get(node.fields.target_node_id) != null",
+          "sink": "agent",
+          "recipients_expr": "creator_principal_id != null && [node_get(creator_principal_id)].exists(p, p != null && p.type == \"agent\" && p.fields.active) ? [creator_principal_id] : [node.fields.target_node_id].map(t, [ancestors(t,[\"owned_by\"],1).filter(id, node_get(id).type == \"agent\" && node_get(id).fields.active)].map(owners, size(owners) > 0 ? owners : [([t] + ancestors(t,[\"in_milestone\",\"in_project\",\"parent_project\"],16)).filter(p, edge_count(p,\"out\",\"agent_manager\") > 0)].map(projects, size(projects) == 0 ? [] : ancestors(projects[0],[\"agent_manager\"],1))[0])[0])[0]",
+          "reply": {
+            "target": "node"
+          },
+          "instruction": "Read the decision outcome with plug subscription inbox. Inspect the obligation {reply} and its target, then update the work in Plug to reflect the recorded answer. Run plug subscription ack {delivery_id}."
         }
       ]
+    },
+    "plug.agents": {
+      "bindings": [
+        {
+          "node_types": [
+            "agent"
+          ],
+          "provider": "paseo",
+          "id_field": "paseo_agent_id"
+        }
+      ],
+      "directory_when": "has(actor.claims.principal_node_id) && [node_get(actor.claims.principal_node_id)].exists(p, p != null && p.fields.active && (p.type == \"human\" && p.fields.role == \"admin\" || p.type == \"agent\" && p.fields.role == \"coordinator\"))"
     }
   }
 }

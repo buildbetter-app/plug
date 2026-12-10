@@ -14,8 +14,15 @@ fn domain_fragments_compose_with_the_registered_standard_bundle() {
         .iter()
         .map(|p| p.manifest())
         .collect::<Vec<_>>();
-    let skill =
-        plug_plugin_skills::compose("fixture", 1, &ontology, &manifests, vec![], None).unwrap();
+    let skill = plug_plugin_skills::compose(
+        "fixture",
+        ontology.version,
+        &ontology,
+        &manifests,
+        vec![],
+        None,
+    )
+    .unwrap();
     for expected in [
         "buildbetter/connection",
         "buildbetter/work-items",
@@ -31,6 +38,8 @@ fn domain_fragments_compose_with_the_registered_standard_bundle() {
             "missing {expected}"
         );
     }
+    assert!(skill.markdown.contains("obligation.dismiss"));
+    assert!(skill.markdown.contains("plug comment THREAD --to NODE_ID"));
     assert_eq!(
         include_bytes!("../../../ontologies/buildbetter-v2.json").as_slice(),
         include_bytes!("../../plug-migrate-v1/src/buildbetter-v2.json").as_slice()

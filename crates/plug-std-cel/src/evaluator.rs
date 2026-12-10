@@ -152,6 +152,8 @@ fn to_json(value: &Value) -> Result<Json, ApiError> {
 /// on a cycle, ambiguity or insufficient depth. Both clamp depth to 16.
 /// `open_incoming_edges(id, kind, terminal_states)` counts sources whose
 /// `fields.state` is outside the supplied list, including an absent state.
+/// `work_lease_held_by(node, actor_id, now_ms)` checks the active lease holder
+/// in the supplied snapshot. Authorization policies use `actor.id` and `now_ms`.
 /// Counts and traversals error above 5,000 neighbors or visited nodes. The
 /// storage interface returns complete adjacency lists before this check.
 #[derive(Clone, Copy, Debug, Default)]

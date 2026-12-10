@@ -183,7 +183,7 @@ async fn project_depth_is_eight_parent_edges_and_archived_projects_refuse_new_li
         "before_commit":[{
             "id":"depth","node_types":["record"],
             "validate":"node == null || ancestors(node.id, ['parent_project'], 9).size() <= 8",
-            "recheck":{"edge_sources":["parent_project"],"incoming":{"kind":"parent_project","max_depth":8}}
+            "recheck":{"edge_sources":["parent_project"],"incoming":{"kind":"parent_project","max_depth":9}}
         }],
         "policies":[{"id":"allow","effect":"permit","when":"true"},
             {"id":"archived_parent","effect":"forbid","when":"action == 'link_edge' && edge.kind == 'parent_project' && node_get(edge.to.value).fields.archived == true"}]

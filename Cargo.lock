@@ -2358,6 +2358,7 @@ dependencies = [
  "plug-kernel",
  "plug-model",
  "plug-plugin-api",
+ "plug-std-work-lease",
  "serde",
  "serde_json",
  "tokio",

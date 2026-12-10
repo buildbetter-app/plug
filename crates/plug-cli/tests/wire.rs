@@ -1038,3 +1038,90 @@ async fn skills_render_and_check_use_live_digest_and_audience() {
     let calls = m.finish();
     calls[5].rpc("plugin.query",json!({"plugin_id":"plug.skills","name":"render","params":{"audience":"manager","format":"json"}}));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn decision_choices_batch_dismiss_comment_addressing_and_activity_wire() {
+    let m = Mock::new(vec![
+        ok(json!({})),
+        ok(json!({})),
+        ok(node(TASK, "task", json!({}))),
+        ok(json!({})),
+        ok(node(PROJECT, "thread", json!({}))),
+        ok(json!({})),
+        ok(json!({})),
+    ])
+    .await;
+    m.json(&[
+        "obligation",
+        "open",
+        TASK,
+        "--policy",
+        "human_decision",
+        "--option",
+        "go:Go:Now: today",
+        "--option",
+        "wait:Wait:Tomorrow",
+        "--recommended",
+        "wait",
+    ]);
+    m.json(&[
+        "obligation",
+        "dismiss",
+        "--ids",
+        TASK,
+        PROJECT,
+        "--epoch",
+        "2",
+        "--reason",
+        "duplicate",
+        "--note",
+        "Repeated",
+    ]);
+    m.json(&[
+        "comment", TASK, "--body", "Question", "--to", TASK, "--to", PROJECT,
+    ]);
+    m.json(&["comment", PROJECT, "--body", "Local reply", "--plug-only"]);
+    m.json(&[
+        "activity",
+        "--before-rev",
+        "21",
+        "--limit",
+        "5",
+        "--kind",
+        "node:task:created",
+        "--node",
+        TASK,
+        "--within-root",
+        PROJECT,
+        "--within-edges",
+        "in_project,parent_project",
+        "--actor",
+        "node:author",
+    ]);
+    let calls = m.finish();
+    calls[0].plugin("std.obligations","obligation.open",json!({"target_id":TASK,"policy_key":"human_decision",
+        "response_schema":{"type":"object","required":["choice"],"additionalProperties":false,"properties":{
+            "choice":{"type":"string","oneOf":[{"const":"go","title":"Go","description":"Now: today"},{"const":"wait","title":"Wait","description":"Tomorrow","recommended":true}]},"notes":{"type":"string"}}}}),false);
+    calls[1].plugin(
+        "std.obligations",
+        "obligation.dismiss",
+        json!({"items":[
+        {"obligation_id":TASK,"expected_epoch":2,"reason":"duplicate","note":"Repeated"},
+        {"obligation_id":PROJECT,"expected_epoch":2,"reason":"duplicate","note":"Repeated"}]}),
+        false,
+    );
+    calls[3].plugin(
+        "std.threads",
+        "thread.open",
+        json!({"target_id":TASK,"initial_body":"Question","to":[TASK,PROJECT]}),
+        false,
+    );
+    calls[5].plugin(
+        "std.threads",
+        "thread.reply",
+        json!({"thread_id":PROJECT,"body":"Local reply","to":[]}),
+        false,
+    );
+    calls[6].rpc("history.query",json!({"before_rev":21,"limit":5,"kinds":["node:task:created"],"node_ids":[TASK],
+        "within":{"root":PROJECT,"edges":["in_project","parent_project"],"max_depth":16},"actor_ids":["node:author"]}));
+}

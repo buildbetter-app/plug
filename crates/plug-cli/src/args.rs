@@ -63,6 +63,12 @@ pub enum Command {
         body: String,
         #[arg(long)]
         attach: Vec<PathBuf>,
+        /// Address this comment to one or more principals.
+        #[arg(long, value_name = "NODE_ID", conflicts_with = "plug_only")]
+        to: Vec<String>,
+        /// Save the comment without a manager-chat notification.
+        #[arg(long)]
+        plug_only: bool,
     },
     /// Show threads discussing this node.
     Threads {
@@ -110,6 +116,24 @@ pub enum Command {
         after_rev: u64,
         #[arg(long)]
         follow: bool,
+    },
+    /// Query authorized activity in descending revision order.
+    Activity {
+        #[arg(long)]
+        before_rev: Option<u64>,
+        #[arg(long, value_parser = clap::value_parser!(u8).range(1..=100))]
+        limit: Option<u8>,
+        #[arg(long, value_delimiter = ',')]
+        kind: Vec<String>,
+        #[arg(long, value_delimiter = ',')]
+        node: Vec<String>,
+        #[arg(long, requires = "within_edges")]
+        within_root: Option<String>,
+        /// Edge kinds connecting descendants to their parent (up to 16 hops).
+        #[arg(long, requires = "within_root", value_delimiter = ',')]
+        within_edges: Vec<String>,
+        #[arg(long, value_delimiter = ',')]
+        actor: Vec<String>,
     },
     /// Submit a raw ChangeSet.
     Tx {
@@ -394,6 +418,35 @@ pub enum Obligation {
         prompt: Option<String>,
         #[arg(long, value_parser = parse_json)]
         response_schema: Option<Value>,
+        /// Add a structured answer choice. Repeat for each choice.
+        #[arg(
+            long,
+            value_name = "KEY:LABEL:DESCRIPTION",
+            conflicts_with = "response_schema"
+        )]
+        option: Vec<String>,
+        /// Mark one of the option keys as recommended.
+        #[arg(long, value_name = "KEY", requires = "option")]
+        recommended: Option<String>,
+    },
+    /// Close pending obligations without approval. Batch items share the epoch and reason.
+    Dismiss {
+        #[arg(
+            value_name = "ID",
+            required_unless_present = "ids",
+            conflicts_with = "ids"
+        )]
+        id: Option<String>,
+        #[arg(long, value_name = "ID", num_args = 1.., value_delimiter = ',')]
+        ids: Vec<String>,
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+        epoch: u64,
+        #[arg(long)]
+        reason: String,
+        #[arg(long)]
+        note: Option<String>,
+        #[arg(long, value_name = "ID")]
+        superseded_by: Option<String>,
     },
     Attest {
         ob_id: String,

@@ -203,6 +203,40 @@ fn expected_prefix<'a>(
     Ok(n)
 }
 
+/// Replaying a v1 state machine enters done through real transitions. A closed
+/// historical decision has no v2 approval to replay. In a fresh offline target,
+/// restore those transitions one revision before cutover. Only the importer
+/// can access this staging ontology. Never downgrade an existing space.
+fn historical_import_ontology(doc: &OntologyDocument, plan: &Plan) -> Option<OntologyDocument> {
+    if doc.version < 2
+        || !plan.nodes.iter().any(|r| {
+            r.key.ty == "task"
+                && r.fields.get("kind") == Some(&json!("decision"))
+                && r.fields.get("state") == Some(&json!("done"))
+        })
+    {
+        return None;
+    }
+    let mut staging = doc.clone();
+    let rules = staging
+        .plugins
+        .get_mut(&"std.obligations".into())?
+        .get_mut("requirements")?
+        .as_array_mut()?;
+    let decision_rule = rules.iter().position(|rule| {
+        rule["id"] == "decision_needs_answer"
+            && rule["policy_key"] == "human_decision"
+            && rule["mode"] == "must_be_satisfied"
+    })?;
+    rules.remove(decision_rule);
+    staging.plugins.get_mut(&"std.cel".into())?.get_mut("policies")?.as_array_mut()?.push(json!({
+        "id":"v1_offline_replay", "effect":"forbid",
+        "when":r#"actor.authentication_plugin != "kernel.system" || actor.id != "system:plug-migrate-v1""#
+    }));
+    staging.version -= 1;
+    Some(staging)
+}
+
 pub async fn migrate(
     source: &Snapshot,
     kernel: &Kernel,
@@ -216,15 +250,26 @@ pub async fn migrate(
         space,
         actor: importer(),
     };
+    let staging = historical_import_ontology(ontology, &p);
     if kernel.get_space_meta(space).await?.is_none() {
         kernel
-            .create_space(&w.actor, space.clone(), ontology.clone(), None)
+            .create_space(
+                &w.actor,
+                space.clone(),
+                staging.as_ref().unwrap_or(ontology).clone(),
+                None,
+            )
             .await?;
     }
     let reader = kernel.storage().snapshot(space).await?;
     let meta = reader.space_meta().await?;
+    let active = reader
+        .get_ontology(meta.ontology_rev)
+        .await?
+        .context("missing target ontology")?;
+    let staged = staging.as_ref() == Some(&active);
     ensure!(
-        reader.get_ontology(meta.ontology_rev).await?.as_ref() == Some(ontology),
+        staged || &active == ontology,
         "target ontology differs from the requested ontology"
     );
     let graph = Graph::read(reader.as_ref()).await?;
@@ -360,5 +405,10 @@ pub async fn migrate(
             .await?;
         }
     }
-    verify::verify_plan(source, &p, kernel, space).await
+    let report = verify::verify_plan(source, &p, kernel, space).await?;
+    if staged && report.ok {
+        let cutover = kernel.rail_plan(&w.actor, space, ontology.clone()).await?;
+        kernel.rail_apply(&w.actor, space, &cutover, None).await?;
+    }
+    Ok(report)
 }
