@@ -1,0 +1,13 @@
+[package]
+name = "plug-capability-api"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+plug-model.workspace = true
+plug-plugin-api.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+

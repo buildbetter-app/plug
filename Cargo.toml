@@ -24,6 +24,8 @@ members = [
     "crates/plug-net",
     "crates/plug-plugin-skills",
     "crates/plug-plugin-paseo",
+    "crates/plug-capability-api",
+    "crates/plug-plugin-agents",
     "crates/plug-plugin-subscriptions",
     "crates/plug-plugin-editorial-guard",
     "crates/plugd",
@@ -55,3 +57,4 @@ ulid = { version = "1", features = ["serde"] }
 plug-model = { path = "crates/plug-model" }
 plug-plugin-api = { path = "crates/plug-plugin-api" }
 plug-kernel = { path = "crates/plug-kernel" }
+plug-capability-api = { path = "crates/plug-capability-api" }

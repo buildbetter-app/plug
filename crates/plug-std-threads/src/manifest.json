@@ -49,6 +49,7 @@
         "properties": {
           "thread_id": { "type": "string" },
           "body": { "type": "string", "minLength": 1 },
+          "addressed_to": { "type": "array", "items": { "type": "string" }, "maxItems": 16 },
           "edited_at_ms": { "type": "integer" }
         }
       },
@@ -67,6 +68,7 @@
       "params_schema": {
         "type": "object", "required": ["target_id"], "additionalProperties": false,
         "properties": {
+          "to": { "type": "array", "items": { "type": "string" }, "maxItems": 16 },
           "target_id": { "type": "string" }, "title": { "type": "string" },
           "anchor": { "type": "object" }, "initial_body": { "type": "string", "minLength": 1 }
         }
@@ -79,6 +81,7 @@
         "type": "object", "required": ["thread_id", "body"], "additionalProperties": false,
         "properties": {
           "thread_id": { "type": "string" }, "body": { "type": "string", "minLength": 1 },
+          "to": { "type": "array", "items": { "type": "string" }, "maxItems": 16 },
           "reply_to_comment_id": { "type": "string" }
         }
       }

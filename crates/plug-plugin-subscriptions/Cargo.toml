@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+plug-capability-api.workspace = true
 async-trait.workspace = true
 plug-kernel.workspace = true
 plug-model.workspace = true

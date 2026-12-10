@@ -1,8 +1,10 @@
 //! Expression-based subscriptions and durable reference deliveries.
+mod audit;
 mod evaluate;
 mod extension;
 mod identity;
 mod model;
+mod routing;
 #[cfg(test)]
 mod tests;
 mod worker;
@@ -40,43 +42,22 @@ async fn ontology(r: &dyn StorageReader) -> Result<Arc<OntologyDocument>, ApiErr
         .await?
         .ok_or_else(|| invalid("missing ontology"))
 }
-#[derive(Clone, PartialEq, Serialize, Deserialize)]
-pub struct Notification {
-    pub delivery_id: String,
-    pub space_id: SpaceId,
-    pub subscription_id: String,
-    pub rule_label: String,
-    pub item_count: usize,
-    pub node_ids: Vec<NodeId>,
-    pub instruction: String,
-}
-
-// Routing happens in-process through the recipient's authorized snapshot.
-// Only the reference notification crosses the delivery boundary.
-pub struct DeliveryRequest<'a> {
-    pub notification: &'a Notification,
-    pub subscriber_id: NodeId,
-    pub reader: &'a plug_kernel::AuthorizedReader,
-}
-pub enum DeliveryOutcome {
-    Delivered,
-    Skipped,
-}
-#[async_trait]
-pub trait DeliverySink: Send + Sync {
-    fn id(&self) -> &str;
-    async fn deliver(&self, req: &DeliveryRequest<'_>) -> Result<DeliveryOutcome, String>;
-}
+use plug_capability_api::notify::{
+    DeliveryOutcome, DeliveryRequest, Notification, NotificationSink, ReplyTarget,
+};
 #[derive(Clone, Default)]
 pub struct SubscriptionsPlugin {
     wake: Arc<Notify>,
-    sinks: BTreeMap<String, Arc<dyn DeliverySink>>,
+    sinks: BTreeMap<String, Arc<dyn NotificationSink>>,
 }
 impl SubscriptionsPlugin {
-    pub fn new(sinks: Vec<Arc<dyn DeliverySink>>) -> Self {
+    pub fn new(sinks: Vec<Arc<dyn NotificationSink>>) -> Self {
         Self {
             wake: Default::default(),
-            sinks: sinks.into_iter().map(|s| (s.id().into(), s)).collect(),
+            sinks: sinks
+                .iter()
+                .flat_map(|s| s.ids().iter().map(|id| ((*id).into(), s.clone())))
+                .collect(),
         }
     }
 }
@@ -135,7 +116,11 @@ impl GraphPlugin for SubscriptionsPlugin {
                 return Err(invalid("duplicate implied rule"));
             }
             CelEvaluator.validate_expr(&i.when)?;
-            CelEvaluator.validate_expr(&i.recipients_expr)?;
+            match (&i.rule.route, &i.recipients_expr) {
+                (Some(_), None) => {}
+                (None, Some(expr)) => CelEvaluator.validate_expr(expr)?,
+                _ => return Err(invalid("provide exactly one of route and recipients_expr")),
+            }
         }
         Ok(())
     }
@@ -183,6 +168,11 @@ impl GraphPlugin for SubscriptionsPlugin {
                     let def: Subscription = serde_json::from_value(value)
                         .map_err(|_| invalid("invalid subscription definition"))?;
                     def.rule.validate()?;
+                    if (def.rule.route.is_some() || def.rule.instruction.is_some())
+                        && !identity::privileged(r, actor, space, &cfg, Some(target), now).await?
+                    {
+                        return Err(denied());
+                    }
                     CelEvaluator.validate_expr(&def.expr)?;
                     if state.subscriptions.contains_key(id)
                         || cfg.implied.iter().any(|i| i.rule.id == id)
@@ -195,7 +185,7 @@ impl GraphPlugin for SubscriptionsPlugin {
                     if !identity::eligible(r, &doc, target, actor, now).await? {
                         return Err(invalid("inactive or unavailable subscriber"));
                     }
-                    let own = Some(target) == owner;
+                    let own = Some(target) == owner && def.rule.route.is_none();
                     state.subscriptions.insert(
                         id.into(),
                         Explicit {
@@ -231,6 +221,11 @@ impl GraphPlugin for SubscriptionsPlugin {
                         .get_mut(id)
                         .filter(|d| d.def.subscriber_id == target)
                         .ok_or_else(denied)?;
+                    if (d.def.rule.route.is_some() || d.def.rule.instruction.is_some())
+                        && !identity::privileged(r, actor, space, &cfg, Some(target), now).await?
+                    {
+                        return Err(denied());
+                    }
                     if cmd.name == "unsubscribe" {
                         state.subscriptions.remove(id);
                     } else {
@@ -238,7 +233,20 @@ impl GraphPlugin for SubscriptionsPlugin {
                         d.since = head.next();
                     }
                     if cmd.name != "resume" {
-                        state.batches.retain(|_, b| b.request.subscription_id != id);
+                        let keys: Vec<_> = state
+                            .batches
+                            .iter()
+                            .filter(|(_, b)| b.request.subscription_id == id)
+                            .map(|(key, _)| key.clone())
+                            .collect();
+                        for key in keys {
+                            if let Some(batch) = state.batches.remove(&key)
+                                && !batch.finalized
+                            {
+                                state.receipt(&batch, now, "suppressed").reason =
+                                    Some(cmd.name.to_string());
+                            }
+                        }
                     }
                 }
                 _ => return Err(invalid("unknown subscription command")),

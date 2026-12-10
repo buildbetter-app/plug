@@ -23,8 +23,43 @@ fn max_wait() -> i64 {
 fn pull() -> String {
     "pull".into()
 }
+#[derive(Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Start {
+    #[default]
+    Node,
+    Parents,
+}
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Route {
+    pub along: Vec<String>,
+    pub recipient_edges: Vec<String>,
+    #[serde(default)]
+    pub levels: Option<usize>,
+    #[serde(default)]
+    pub from: Start,
+}
+#[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReplyKind {
+    Thread,
+    Anchor,
+    Node,
+}
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Reply {
+    pub target: ReplyKind,
+}
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct Rule {
+    #[serde(default)]
+    pub route: Option<Route>,
+    #[serde(default)]
+    pub reply: Option<Reply>,
+    #[serde(default)]
+    pub instruction: Option<String>,
     pub id: String,
     pub label: String,
     #[serde(default)]
@@ -42,6 +77,34 @@ pub struct Rule {
 }
 impl Rule {
     pub fn validate(&self) -> Result<(), ApiError> {
+        if let Some(route) = &self.route
+            && (route.recipient_edges.is_empty()
+                || route.along.len() > 16
+                || route.recipient_edges.len() > 16
+                || route.levels.is_some_and(|n| !(1..=16).contains(&n))
+                || route
+                    .along
+                    .iter()
+                    .chain(&route.recipient_edges)
+                    .any(String::is_empty))
+        {
+            return Err(invalid("invalid route edges or levels"));
+        }
+        if let Some(text) = &self.instruction {
+            let mut literal = text.clone();
+            for key in [
+                "{anchor}",
+                "{reply}",
+                "{delivery_id}",
+                "{space_id}",
+                "{subscription_id}",
+            ] {
+                literal = literal.replace(key, "");
+            }
+            if text.len() > 600 || literal.contains(['{', '}']) {
+                return Err(invalid("invalid instruction placeholder or length"));
+            }
+        }
         if self.id.is_empty()
             || self.id.len() > 128
             || !self
@@ -94,12 +157,13 @@ pub struct Explicit {
     pub ceiling: Option<TokenCaveats>,
     pub credential: Option<String>,
 }
-#[derive(Clone, PartialEq, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct Implied {
     #[serde(flatten)]
     pub rule: Rule,
     pub when: String,
-    pub recipients_expr: String,
+    #[serde(default)]
+    pub recipients_expr: Option<String>,
 }
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -123,6 +187,16 @@ impl Settings {
 }
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct Batch {
+    #[serde(default)]
+    pub thread_id: Option<NodeId>,
+    #[serde(default)]
+    pub group: Option<NodeId>,
+    #[serde(default)]
+    pub loop_scope: Option<NodeId>,
+    #[serde(default)]
+    pub authors: BTreeSet<String>,
+    #[serde(default)]
+    pub sources: Vec<NodeId>,
     pub request: Notification,
     #[serde(default)]
     pub inbox_seq: u64,
@@ -144,6 +218,16 @@ pub struct Batch {
 }
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct Receipt {
+    #[serde(default)]
+    pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request: Option<Notification>,
+    #[serde(default)]
+    pub thread_id: Option<NodeId>,
+    #[serde(default)]
+    pub authors: BTreeSet<String>,
+    #[serde(default)]
+    pub sink: String,
     pub delivery_id: String,
     pub subscription_id: String,
     pub subscriber_id: NodeId,
@@ -197,8 +281,13 @@ impl State {
             .map(Option::unwrap_or_default)
             .map_err(|_| ApiError::new(ErrorCode::InternalError, "invalid subscription state"))
     }
-    pub fn receipt(&mut self, b: &Batch, now: i64, status: &str) {
+    pub fn receipt(&mut self, b: &Batch, now: i64, status: &str) -> &mut Receipt {
         self.receipts.push(Receipt {
+            reason: None,
+            request: Some(b.request.clone()),
+            thread_id: b.thread_id,
+            authors: b.authors.clone(),
+            sink: b.sink.clone(),
             delivery_id: b.request.delivery_id.clone(),
             subscription_id: b.request.subscription_id.clone(),
             subscriber_id: b.subscriber,
@@ -208,6 +297,7 @@ impl State {
         if self.receipts.len() > 1024 {
             self.receipts.drain(..self.receipts.len() - 1024);
         }
+        self.receipts.last_mut().expect("just appended receipt")
     }
     pub fn expire(&mut self, now: i64) {
         self.batches.retain(|_, b| b.expires > now);

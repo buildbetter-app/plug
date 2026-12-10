@@ -5,12 +5,8 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+plug-capability-api.workspace = true
 async-trait.workspace = true
-plug-kernel.workspace = true
-plug-model.workspace = true
-plug-net = { path = "../plug-net" }
-plug-plugin-api.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["process"] }
-ulid.workspace = true

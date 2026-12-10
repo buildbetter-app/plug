@@ -4,6 +4,9 @@
 //! independently of the state machine plugin. `std.threads.membership` grants
 //! this plugin ownership of the indexed `thread_id` field on comments.
 
+mod addressing;
+pub use addressing::RecipientReadPolicy;
+
 use std::sync::LazyLock;
 
 use async_trait::async_trait;
@@ -14,7 +17,7 @@ use plug_model::{
 };
 use plug_plugin_api::{
     ActionAvailability, ActorContext, GraphPlugin, GraphPluginManifest, MutationPhaseCtx,
-    PluginCommand, PluginCommandPlan, PluginIntent, StorageReader,
+    PluginCommand, PluginCommandPlan, PluginIntent, StorageReader, ValidationPhaseCtx,
 };
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -39,6 +42,7 @@ pub struct ThreadsPlugin;
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Open {
+    to: Option<Vec<NodeId>>,
     target_id: NodeId,
     title: Option<String>,
     anchor: Option<JsonMap>,
@@ -48,6 +52,7 @@ struct Open {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Reply {
+    to: Option<Vec<NodeId>>,
     thread_id: NodeId,
     body: String,
     reply_to_comment_id: Option<NodeId>,
@@ -96,7 +101,12 @@ fn link(key: &str, kind: &str, to: NodeRef) -> Op {
     }
 }
 
-fn add_comment(ops: &mut Vec<Op>, thread: NodeRef, body: String) -> Result<(), ApiError> {
+fn add_comment(
+    ops: &mut Vec<Op>,
+    thread: NodeRef,
+    body: String,
+    to: Option<Vec<NodeId>>,
+) -> Result<(), ApiError> {
     if body.is_empty() {
         return Err(ApiError::new(
             ErrorCode::InvalidRequest,
@@ -104,6 +114,15 @@ fn add_comment(ops: &mut Vec<Op>, thread: NodeRef, body: String) -> Result<(), A
         ));
     }
     let mut fields = JsonMap::from_iter([("body".into(), body.into())]);
+    if let Some(ids) = to {
+        if ids.len() > 16 {
+            return Err(ApiError::new(
+                ErrorCode::InvalidRequest,
+                "at most 16 recipients",
+            ));
+        }
+        fields.insert("addressed_to".into(), json!(ids));
+    }
     if let NodeRef::Id(id) = thread {
         fields.insert("thread_id".into(), id.to_string().into());
     }
@@ -117,6 +136,12 @@ fn add_comment(ops: &mut Vec<Op>, thread: NodeRef, body: String) -> Result<(), A
 }
 
 fn open(p: Open) -> Result<PluginCommandPlan, ApiError> {
+    if p.to.is_some() && p.initial_body.is_none() {
+        return Err(ApiError::new(
+            ErrorCode::InvalidRequest,
+            "to requires an initial comment",
+        ));
+    }
     let mut plan = PluginCommandPlan::default();
     let mut fields = JsonMap::from_iter([("status".into(), "open".into())]);
     if let Some(title) = p.title {
@@ -138,6 +163,7 @@ fn open(p: Open) -> Result<PluginCommandPlan, ApiError> {
             &mut plan.changeset.ops,
             NodeRef::TempKey("$thread".into()),
             body,
+            p.to,
         )?;
         plan.intents.push(PluginIntent {
             plugin_id: MANIFEST.plugin_id.clone(),
@@ -191,7 +217,12 @@ async fn check_parent(
 
 fn reply(p: Reply) -> Result<PluginCommandPlan, ApiError> {
     let mut plan = PluginCommandPlan::default();
-    add_comment(&mut plan.changeset.ops, NodeRef::Id(p.thread_id), p.body)?;
+    add_comment(
+        &mut plan.changeset.ops,
+        NodeRef::Id(p.thread_id),
+        p.body,
+        p.to,
+    )?;
     if let Some(parent) = p.reply_to_comment_id {
         plan.changeset
             .ops
@@ -326,6 +357,54 @@ impl GraphPlugin for ThreadsPlugin {
         Ok(())
     }
 
+    async fn before_commit_validate(&self, ctx: &ValidationPhaseCtx<'_>) -> Result<(), ApiError> {
+        for diff in ctx.node_diffs {
+            let Some(n) = &diff.after else { continue };
+            if n.node_type.as_str() != "comment" {
+                continue;
+            }
+            let Some(to) = n.fields.get("addressed_to") else {
+                continue;
+            };
+            if diff
+                .before
+                .as_ref()
+                .and_then(|n| n.fields.get("addressed_to"))
+                == Some(to)
+            {
+                continue;
+            }
+            let ids: Vec<NodeId> = serde_json::from_value(to.clone()).map_err(|_| {
+                ApiError::new(ErrorCode::InvalidRequest, "invalid comment recipients")
+            })?;
+            if ids.len() > 16 {
+                return Err(ApiError::new(
+                    ErrorCode::InvalidRequest,
+                    "at most 16 recipients",
+                ));
+            }
+            for id in ids {
+                let principal = ctx
+                    .reader
+                    .get_node(id)
+                    .await?
+                    .and_then(|n| ctx.ontology.node_types.get(&n.node_type))
+                    .is_some_and(|ty| {
+                        ty.compose
+                            .iter()
+                            .any(|t| t.trait_key.as_str() == "std.principal")
+                    });
+                if !principal {
+                    return Err(ApiError::new(
+                        ErrorCode::Forbidden,
+                        "unavailable comment recipient",
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
     async fn introspect_actions(
         &self,
         _space: &SpaceId,
@@ -369,6 +448,7 @@ mod tests {
     fn open_only_stages_membership_binding_when_creating_a_comment() {
         for (initial_body, ops, bindings) in [(None, 2, 0), (Some("first".to_owned()), 4, 1)] {
             let plan = open(Open {
+                to: None,
                 target_id: NodeId::new(),
                 title: None,
                 anchor: None,
@@ -392,10 +472,45 @@ mod tests {
     }
 
     #[test]
+    fn explicit_addressing_is_bounded_and_atomic() {
+        let target = NodeId::new();
+        for count in [0, 1, 16, 17] {
+            let ids = vec![NodeId::new(); count];
+            let plan = reply(Reply {
+                thread_id: target,
+                body: "reply".into(),
+                to: Some(ids.clone()),
+                reply_to_comment_id: None,
+            });
+            if count > 16 {
+                assert!(plan.is_err());
+                continue;
+            }
+            let plan = plan.unwrap();
+            let Op::CreateNode { fields, .. } = &plan.changeset.ops[0] else {
+                panic!("missing comment")
+            };
+            assert_eq!(fields["addressed_to"], json!(ids));
+        }
+        assert!(
+            open(Open {
+                target_id: target,
+                to: Some(vec![]),
+                anchor: None,
+                title: None,
+                initial_body: None
+            })
+            .is_err()
+        );
+    }
+    #[test]
     fn thread_parameter_types_match_the_manifest_for_optional_inputs() {
         let id = NodeId::new();
         for value in [
             json!([id]),
+            json!({"target_id":id,"to":null}),
+            json!({"target_id":id,"to":"not-an-array"}),
+            json!({"target_id":id,"to":["another-space/ref"]}),
             json!({"target_id":id,"initial_body":null}),
             json!({"target_id":id,"anchor":"a string"}),
             json!({"target_id":id,"initial_comment":"wrong key"}),
