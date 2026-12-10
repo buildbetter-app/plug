@@ -173,16 +173,19 @@ export async function postComment(
   body: string,
   threads: GraphNode[] = [],
   title = "Question for the agent",
+  to?: string[],
 ) {
   const open = threads.find((t) => field(t, "status") === "open");
   if (open)
     return client.command("std.threads", "thread.reply", {
       thread_id: open.id,
+      ...(to !== undefined ? { to } : {}),
       body,
     });
   return client.command("std.threads", "thread.open", {
     target_id: targetId,
     title,
     initial_body: body,
+    ...(to !== undefined ? { to } : {}),
   });
 }

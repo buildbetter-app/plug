@@ -6,7 +6,7 @@ import type {
   GraphNode,
   Op,
 } from "../api/types";
-import { apply, fieldOptions, flatten, humanize, linkOp } from "../model";
+import { apply, fieldOptions, flatten, humanize, linkOp, nameOf } from "../model";
 import { useWork } from "../workspace";
 import { Button } from "../components/ui/button";
 import { Input, Label, NativeSelect } from "../components/ui/input";
@@ -14,7 +14,7 @@ import { Textarea } from "../components/ui/textarea";
 
 interface DecisionGate {
   key: string;
-  params: { policy_key: "human_decision"; target_id: string; prompt: string; response_schema?: Fields };
+  params: { policy_key: string; target_id: string; prompt: string; response_schema?: Fields };
 }
 
 function parseResponseSchema(raw: string): Fields | undefined {
@@ -56,6 +56,7 @@ export default function SchemaForm({
   only,
   scope,
   decision = false,
+  gatePolicy,
 }: {
   type: string;
   node?: GraphNode;
@@ -63,6 +64,8 @@ export default function SchemaForm({
   only?: string[];
   scope?: { project: string; milestone?: string };
   decision?: boolean;
+  /** Open a gate on the supplied node without editing or recreating it. */
+  gatePolicy?: string;
 }) {
   const work = useWork();
   const { graph, client, run } = work;
@@ -113,7 +116,7 @@ export default function SchemaForm({
     );
   const [base, setBase] = useState(() => ({ node, values: initial() })),
     [values, setValues] = useState<Record<string, string>>(initial),
-    [prompt, setPrompt] = useState(""),
+    [prompt, setPrompt] = useState(gatePolicy && node ? nameOf(node) : ""),
     [responseSchema, setResponseSchema] = useState(""),
     [pendingGate, setPendingGate] = useState<DecisionGate>(),
     [busy, setBusy] = useState(false),
@@ -124,7 +127,8 @@ export default function SchemaForm({
         Unknown node type {type}
       </p>
     );
-  const needsDecision = !node && type === "task" && (decision || values.kind === "decision");
+  const existingGate = node && gatePolicy;
+  const needsDecision = !!existingGate || !node && type === "task" && (decision || values.kind === "decision");
   async function openGate(gate: DecisionGate) {
     setBusy(true);
     setMessage("");
@@ -147,7 +151,7 @@ export default function SchemaForm({
   if (pendingGate) return (
     <section className="grid gap-3.5" aria-label="Decision gate pending">
       <p role="status" className="text-sm">
-        Task <code className="break-all">{pendingGate.params.target_id}</code> was created. Its decision gate is pending.
+        Task <code className="break-all">{pendingGate.params.target_id}</code> {existingGate ? "is waiting for its decision gate." : "was created. Its decision gate is pending."}
       </p>
       {message && <p role="alert" className="text-sm text-destructive">{message}</p>}
       <Button type="button" size="touch" className="justify-self-start" disabled={busy} onClick={() => openGate(pendingGate)}>
@@ -174,6 +178,13 @@ export default function SchemaForm({
             setMessage(error instanceof Error ? error.message : String(error));
             return;
           }
+        }
+        if (node && gatePolicy) {
+          const gate = { key: randomId(), params: { policy_key: gatePolicy, target_id: node.id,
+            prompt: prompt.trim(), ...(response ? { response_schema: response } : {}) } };
+          setPendingGate(gate);
+          await openGate(gate);
+          return;
         }
         setBusy(true);
         setMessage("");
@@ -240,7 +251,7 @@ export default function SchemaForm({
         }
       }}
     >
-      {props.map(([key, s]) => {
+      {!existingGate && props.map(([key, s]) => {
         if (decision && key === "kind") return null;
         const label = s.title ?? humanize(key);
         const t = inputType(s);
@@ -309,7 +320,7 @@ export default function SchemaForm({
         <Button type="submit" size="touch" disabled={busy}>
           {busy
             ? "Saving…"
-            : node
+            : existingGate ? "Open decision gate" : node
               ? "Save changes"
               : needsDecision ? "Create decision" : "Create " + def.display_name.toLowerCase()}
         </Button>

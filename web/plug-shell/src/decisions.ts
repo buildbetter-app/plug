@@ -341,6 +341,52 @@ export function pendingByTarget(graph: Graph): Map<string, GraphNode[]> {
   return map;
 }
 
+interface GateRequirement {
+  node_types: string[];
+  mode: string;
+  applies_when?: string;
+  policy_key: string;
+}
+
+// The shipped requirements use field/literal predicates. Unknown expressions
+// stay server-authoritative rather than presenting a false missing-gate claim.
+function appliesToNode(node: GraphNode, expression?: string) {
+  if (!expression || expression.trim() === "true") return true;
+  const match = /^node[.]fields[.](\w+)\s*(==|!=|in)\s*(.+)$/.exec(expression.trim());
+  if (!match || !Object.hasOwn(node.fields, match[1])) return false;
+  try {
+    const raw = match[3];
+    const literal = /^'[^'\\]*'$/.test(raw) ? raw.slice(1, -1) : JSON.parse(raw);
+    const field = node.fields[match[1]];
+    if (match[2] === "in") return Array.isArray(literal) && literal.includes(field);
+    return match[2] === "==" ? field === literal : field !== literal;
+  } catch { return false; }
+}
+
+export function ungatedDecisionTasks(graph: Graph) {
+  const requirements = (graph.ontology.plugins?.["std.obligations"]?.requirements ?? []) as GateRequirement[];
+  const gates = new Map<string, GraphNode[]>();
+  for (const n of graph.nodes) {
+    if (n.node_type !== "_obligation" || n.fields.status === "dismissed") continue;
+    const key = field(n, "target_node_id");
+    const list = gates.get(key) ?? [];
+    list.push(n);
+    gates.set(key, list);
+  }
+  return graph.nodes.flatMap(target => {
+    if (isTerminal(graph, target)) return [];
+    const requirement = requirements.find(r => r.mode === "must_be_satisfied" &&
+      r.node_types.includes(target.node_type) && appliesToNode(target, r.applies_when) &&
+      !(gates.get(target.id) ?? []).some(g => g.fields.policy_key === r.policy_key && g.fields.status !== "vetoed"));
+    return requirement ? [{ target, policyKey: requirement.policy_key }] : [];
+  });
+}
+
+export function dismissReasons(item: DecisionItem): string[] {
+  const reasons = item.policy?.dismiss_reasons;
+  return !item.presence && Array.isArray(reasons) ? reasons.filter((r): r is string => typeof r === "string") : [];
+}
+
 /** Projects including descendants via parent_project edges. */
 export function projectFamily(graph: Graph, root: string): Set<string> {
   const out = new Set([root]);
@@ -358,7 +404,7 @@ export function projectFamily(graph: Graph, root: string): Set<string> {
 
 export function inScope(
   graph: Graph,
-  item: DecisionItem,
+  item: Pick<DecisionItem, "target">,
   project: string,
   milestone: string,
 ) {
@@ -378,7 +424,7 @@ export function inScope(
 export interface QueueSplit {
   /** Actionable decisions: pending, target still open, not yet voted by me. */
   needsYou: DecisionItem[];
-  /** Pending, but the target was already closed (read-only). */
+  /** Pending on a closed target, eligible for explicit close-out. */
   closed: DecisionItem[];
   /** Pending, already voted by me at this epoch, waiting on others. */
   waiting: DecisionItem[];
@@ -391,7 +437,7 @@ export function splitQueue(
   const out: QueueSplit = { needsYou: [], closed: [], waiting: [] };
   for (const item of items) {
     if (item.terminal) out.closed.push(item);
-    else if (item.voted || hidden.has(item.obligation.id)) out.waiting.push(item);
+    else if (!item.target || item.voted || hidden.has(item.obligation.id)) out.waiting.push(item);
     else out.needsYou.push(item);
   }
   out.needsYou = sortDecisions(out.needsYou);
