@@ -32,6 +32,15 @@ export function shellLayout(ontology: Ontology | undefined, desktop: boolean) {
   };
 }
 
+export function ontologyViewSettings(ontology: Ontology) {
+  const view = record(config(ontology).ontology_view);
+  return {
+    initialType: typeof view.initial_type === "string" ? view.initial_type : defaults.ontology_view.initial_type,
+    descriptions: record(view.type_descriptions),
+    relationships: record(view.relationship_labels),
+  };
+}
+
 export function mentionSettings(ontology: Ontology) {
   const settings = { ...defaults.mentions, ...record(config(ontology).mentions) };
   const types = settings.node_types;

@@ -12,6 +12,11 @@ For example, this space uses bottom navigation on desktop, chat beside the overv
       "desktop": { "navigation": "bottom", "project_chat": "left" },
       "mobile": { "navigation": "bottom", "project_chat": "tab" }
     },
+    "ontology_view": {
+      "initial_type": "supplier",
+      "type_descriptions": { "supplier": "Organizations supplying this project." },
+      "relationship_labels": { "supplied_by": "is supplied by" }
+    },
     "mentions": {
       "node_types": "*",
       "address_principals": true,
@@ -28,3 +33,6 @@ In chat, comments, or replies, type `@` followed by a name, handle, key, or node
 Task labels come from `node_types.task.display_name` in the space ontology. Existing Work URLs still open the corresponding task views.
 
 With `address_principals` enabled, selected nodes that compose `std.principal` are explicit recipients of the thread command. They replace the implicit route, or join a recipient explicitly selected in the picker. Repeated mentions address the same principal once. “Plug discussion only” overrides delivery, and setting `address_principals` to false makes mentions references only. The server checks recipient access and controls delivery through the space's subscription rules and provider bindings. An ordinary node link creates no additional recipient.
+
+
+The Ontology explorer reads the active space schema at `#/admin/ontology`. A link such as `#/admin/ontology?type=supplier` selects a declared type. The optional `ontology_view` section controls the initial type, short descriptions and forward relationship labels. Incoming connections keep the same source-to-target ordering. Type and relationship keys, bounds and field definitions are available on demand. The JSON editor and plan review are accessible through **Review JSON**.

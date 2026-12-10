@@ -67,7 +67,7 @@ import Decisions from "./surfaces/Decisions";
 import DeclarativeRenderer from "./surfaces/DeclarativeRenderer";
 import Detail from "./surfaces/Detail";
 import IssueViews from "./surfaces/IssueViews";
-import { RailPlanReview, Timeline } from "./surfaces/Reviews";
+import { Timeline } from "./surfaces/Reviews";
 import SchemaForm from "./surfaces/SchemaForm";
 import { SEARCH_EVENT, Workspace, type Work } from "./workspace";
 
@@ -99,6 +99,8 @@ function ConnectionDot({ status, label }: { status: LiveStatus; label?: boolean 
   );
 }
 
+const OntologyExplorer = lazy(() => import("./ontology/Explorer"));
+
 const viewTitle = (view: View | undefined, tasksLabel: string, surface?: GraphNode) => {
   switch (view?.name) {
     case "activity": return "Activity";
@@ -110,7 +112,7 @@ const viewTitle = (view: View | undefined, tasksLabel: string, surface?: GraphNo
     case "releases":
       return "Releases & Milestones";
     case "admin":
-      return "Ontology review";
+      return "Ontology";
     case "surface":
       return surface ? surfaceTitle(surface) : "Surface";
     default:
@@ -461,7 +463,7 @@ function Shell({
         content = <Timeline />;
         break;
       case "admin":
-        content = <RailPlanReview />;
+        content = <OntologyExplorer selected={view.type} onSelect={type => navigate({ view: { ...view, type } }, { replace: false })} />;
         break;
       case "surface":
         if (!surface) content = <Empty>This surface no longer exists.</Empty>;
@@ -517,7 +519,7 @@ function Shell({
     <div className="grid gap-0.5">
       <NavItem
         icon={<SlidersHorizontal />}
-        label="Ontology review"
+        label="Ontology"
         active={view?.name === "admin"}
         className={touch ? "h-11 text-[15px]" : undefined}
         onClick={() => go({ name: "admin", tool: "ontology" })}
