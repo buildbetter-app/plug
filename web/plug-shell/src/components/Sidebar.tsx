@@ -1,12 +1,12 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { Activity, Workflow, Bot, Cable, ChevronDown, ChevronRight, Columns3, Flag, Folder, GitPullRequest, Hand, Layers, Plus, Wrench } from "lucide-react";
+import { Activity, Workflow, Cable, ChevronDown, ChevronRight, Columns3, Flag, Folder, GitPullRequest, Hand, Layers, Plus, Wrench } from "lucide-react";
 import type { GraphNode, Session } from "../api/types";
 import { cn } from "../lib/utils";
 import { field, nameOf, related, type Graph } from "../model";
 import type { View, Route, ProjectTab } from "../route";
 import { compareProjects, handleProjectShortcut, ProjectMenu, reorderProject, setProjectArchived, useProjectDrag, type UndoProjectMove } from "../projects";
 import { useWork, type Work } from "../workspace";
-import { Principal, StatusIcon } from "./UI";
+import { Avatar, Principal, StatusIcon } from "./UI";
 import { Button } from "./ui/button";
 import { CountBadge } from "./ui/badge";
 import { DropdownMenu, DropdownMenuTrigger, DropdownMenuContent, DropdownMenuItem } from "./ui/dropdown-menu";
@@ -248,17 +248,7 @@ export function ProjectTree({
 
     const managers = ["human_manager", "agent_manager"].flatMap((k) =>
       related(graph, n, k).map((m) => (
-        <span
-          key={k + m.id}
-          aria-label={k + " " + nameOf(m)}
-          title={k.replace("_", " ") + " · " + nameOf(m)}
-          className={cn(
-            "inline-flex size-4 items-center justify-center rounded-full text-[9px] font-semibold",
-            m.node_type === "agent" ? "bg-state-review/15 text-state-review" : "bg-secondary text-subtle-foreground",
-          )}
-        >
-          {m.node_type === "agent" ? <Bot className="size-2.5" /> : nameOf(m)[0]}
-        </span>
+        <Avatar key={k + m.id} node={m} size="xs" title={k.replace("_", " ") + " · " + nameOf(m)} />
       )),
     );
 

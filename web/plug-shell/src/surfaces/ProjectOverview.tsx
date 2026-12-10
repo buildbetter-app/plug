@@ -1,5 +1,6 @@
+import { ActorAvatar, Avatar } from "../components/Avatar";
 import { lazy, useEffect, useMemo, useState } from "react";
-import { Bot, ChevronRight, UserRound } from "lucide-react";
+import { ChevronRight } from "lucide-react";
 import type { GraphNode } from "../api/types";
 import { CreateMenu, byName } from "../components/Sidebar";
 import { DiscussionTimeline } from "../components/Discussion";
@@ -12,7 +13,6 @@ import { projectFamily } from "../decisions";
 import { useDiscussion } from "../hooks/useDiscussion";
 import {
   apply,
-  authorName,
   field,
   flatten,
   humanize,
@@ -104,9 +104,9 @@ function ProjectStatus({ node }: { node: GraphNode }) {
         <div>
           <h2 className="section-title">Project status</h2>
           {author ? (
-            <span className="status-card-author">{authorName(graph, author)}</span>
+            <span className="status-card-author"><ActorAvatar actor={author} full size="xs" /></span>
           ) : (
-            node.created_by && <span>Project created by {authorName(graph, node.created_by)}</span>
+            node.created_by && <span>Project created by <ActorAvatar actor={node.created_by} full size="xs" /></span>
           )}
           {touchedAt(node) > 0 && (
             <time title={new Date(touchedAt(node)).toLocaleString()}>
@@ -278,14 +278,12 @@ function OverviewBody({ node, openProject }: { node: GraphNode; openProject: Ope
           <div className="manager-line">
             {human && (
               <span>
-                <UserRound />
-                {nameOf(human)}
+                <Avatar node={human} full />
               </span>
             )}
             {manager && (
               <span>
-                <Bot />
-                {nameOf(manager.agent)}{" "}
+                <Avatar node={manager.agent} full />
                 {manager.owner.id !== node.id && <small>Inherited from {nameOf(manager.owner)}</small>}
               </span>
             )}
@@ -304,9 +302,8 @@ function OverviewBody({ node, openProject }: { node: GraphNode; openProject: Ope
                     <span>{nameOf(child)}</span>
                     <Health node={child} />
                     <small>
-                      {[manager && nameOf(manager), projectTasks(graph, child.id, true).length + " items"]
-                        .filter(Boolean)
-                        .join(" · ")}
+                      {manager && <><Avatar node={manager} size="xs" full /> · </>}
+                      {projectTasks(graph, child.id, true).length} items
                     </small>
                   </button>
                 );
@@ -366,7 +363,7 @@ function Chat({ node }: { node: GraphNode }) {
     <aside className="agent-rail" aria-label="Manager chat">
       <header className="rail-header">
         <div>
-          <h2 className="agent-name">{manager ? nameOf(manager.agent) : "Project discussion"}</h2>
+          <h2 className="agent-name">{manager ? <Avatar node={manager.agent} full /> : "Project discussion"}</h2>
           {manager && (
             <p className="agent-role">
               Managing agent{manager.owner.id !== node.id && " · Inherited from " + nameOf(manager.owner)}

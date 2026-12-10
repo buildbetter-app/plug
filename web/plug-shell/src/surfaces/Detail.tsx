@@ -1,3 +1,5 @@
+import { PrincipalPicker, principalOption } from "../components/PrincipalPicker";
+import { ActorAvatar, Avatar } from "../components/Avatar";
 import { DiscussionTimeline, FilesPopover } from "../components/Discussion";
 import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import * as Y from "yjs";
@@ -274,6 +276,9 @@ function Relations({ node, onOpenGraph }: DetailProps) {
     [target, setTarget] = useState("");
   const current = related(graph, node, kind);
   const links = kinds.flatMap((k) => related(graph, node, k).map((n) => [k, n] as const));
+  const candidates = graph.nodes.filter(n => allowed[kind].includes(n.node_type)
+    && n.id !== node.id && !current.some(c => c.id === n.id));
+  const pickingPrincipal = allowed[kind].every(type => type === "human" || type === "agent");
   return (
     <section className="grid min-w-0 grid-cols-1 gap-2.5">
       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -292,7 +297,9 @@ function Relations({ node, onOpenGraph }: DetailProps) {
           {links.map(([k, n]) => (
             <li key={k + n.id} className="flex min-h-9 items-center gap-2 rounded-md px-1 text-[13px]">
               <span className="w-24 shrink-0 text-muted-foreground">{humanize(k)}</span>
-              <strong className="min-w-0 flex-1 truncate font-medium text-foreground">{nameOf(n)}</strong>
+              <strong className="min-w-0 flex-1 truncate font-medium text-foreground">
+                {n.node_type === "agent" || n.node_type === "human" ? <Avatar node={n} full /> : nameOf(n)}
+              </strong>
               <Button
                 variant="ghost"
                 size="icon-sm"
@@ -331,27 +338,16 @@ function Relations({ node, onOpenGraph }: DetailProps) {
             </option>
           ))}
         </NativeSelect>
-        <NativeSelect
-          aria-label="Related node"
-          wrapperClassName="min-w-40 flex-1"
-          required
-          value={target}
-          onChange={(e) => setTarget(e.target.value)}
-        >
-          <option value="">Select node…</option>
-          {graph.nodes
-            .filter(
-              (n) =>
-                allowed[kind].includes(n.node_type) &&
-                n.id !== node.id &&
-                !current.some((c) => c.id === n.id),
-            )
-            .map((n) => (
-              <option value={n.id} key={n.id}>
-                {nameOf(n)}
-              </option>
-            ))}
-        </NativeSelect>
+        {pickingPrincipal ? (
+          <PrincipalPicker label="Related node" empty="Select person or agent…" value={target}
+            onChange={setTarget} options={candidates.map(principalOption)} className="min-w-40 flex-1" />
+        ) : (
+          <NativeSelect aria-label="Related node" wrapperClassName="min-w-40 flex-1" required
+            value={target} onChange={e => setTarget(e.target.value)}>
+            <option value="">Select node…</option>
+            {candidates.map(n => <option value={n.id} key={n.id}>{nameOf(n)}</option>)}
+          </NativeSelect>
+        )}
         <Button type="submit" variant="secondary" size="icon" className="size-10 desk:size-9" aria-label="Add relationship">
           <Plus className="size-4" />
         </Button>
@@ -419,7 +415,7 @@ export default function Detail({ node, onOpenGraph }: DetailProps) {
           </Button>
         </div>
         <h2 className="break-words text-[20px] leading-tight font-semibold tracking-[-0.015em] desk:text-[21px]">
-          {nameOf(node)}
+          {node.node_type === "agent" || node.node_type === "human" ? <Avatar node={node} size="md" full /> : nameOf(node)}
         </h2>
         <div className="flex flex-wrap items-center gap-3">
           <StateBadge state={field(node, "state")} className="text-[13px]" />
@@ -459,7 +455,7 @@ export default function Detail({ node, onOpenGraph }: DetailProps) {
           <div className="flex min-h-9 items-center gap-3 text-[13px]">
             <span className="min-w-0 flex-1 text-subtle-foreground">
               {active
-                ? lease.holder + " · until " + new Date(lease.expires_at_ms).toLocaleTimeString()
+                ? <><ActorAvatar actor={lease.holder} size="xs" full /> · until {new Date(lease.expires_at_ms).toLocaleTimeString()}</>
                 : "Available to claim"}
             </span>
             <Button
@@ -536,13 +532,13 @@ export function DetailView({ type, target }: { type: string; target?: string }) 
     <div className="mx-auto grid w-full max-w-[760px] gap-5 px-4 py-5 desk:px-8">
       <Label>
         Inspect {type}
-        <NativeSelect value={id} onChange={(e) => setId(e.target.value)}>
+        {type === "human" || type === "agent" ? <PrincipalPicker label={"Inspect " + type} value={id} onChange={setId} options={nodes.map(principalOption)} /> : <NativeSelect value={id} onChange={(e) => setId(e.target.value)}>
           {nodes.map((n) => (
             <option key={n.id} value={n.id}>
               {nameOf(n)}
             </option>
           ))}
-        </NativeSelect>
+        </NativeSelect>}
       </Label>
       {node ? <Detail node={node} key={id} /> : <Empty>No items to inspect</Empty>}
     </div>

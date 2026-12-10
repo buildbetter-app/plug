@@ -1,3 +1,4 @@
+import { PrincipalPicker } from "../components/PrincipalPicker";
 import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react";
 import {
   Columns3,
@@ -423,6 +424,11 @@ export default function IssueViews({
           {fields.map((k, i) => (
             <Label key={k} className="desk:w-40">
               {labels[i]}
+              {k === "owned_by" ? <PrincipalPicker label="Owner" empty="All" value={filters[k] ?? ""}
+                onChange={id => setFilters({ ...filters, [k]: id })}
+                options={[...new Set(all.map(n => value(n, k)).filter(Boolean))].sort().map(id => ({
+                  id, name: graph.byId.has(id) ? nameOf(graph.byId.get(id)) : id, node: graph.byId.get(id),
+                }))} /> : (
               <NativeSelect
                 value={filters[k] ?? ""}
                 onChange={(e) => setFilters({ ...filters, [k]: e.target.value })}
@@ -435,7 +441,7 @@ export default function IssueViews({
                       {graph.byId.has(v) ? nameOf(graph.byId.get(v)) : k === "kind" ? kindName(type, v) : humanize(v)}
                     </option>
                   ))}
-              </NativeSelect>
+              </NativeSelect>)}
             </Label>
           ))}
           <Button

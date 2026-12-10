@@ -1,5 +1,7 @@
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "../components/ui/dropdown-menu";
 import { MoreHorizontal } from "lucide-react";
+import { CommentRow } from "../components/CommentRow";
+import { ActorAvatar, Avatar } from "../components/Avatar";
 import { useEditorialExplanation } from "../plugins/editorialGuard";
 import { Dialog, DialogBody, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "../components/ui/dialog";
 import { AttachmentQueue } from "../components/AttachmentQueue";
@@ -49,7 +51,6 @@ import {
 import { postComment, useDiscussion } from "../hooks/useDiscussion";
 import { cn } from "../lib/utils";
 import {
-  authorName,
   field,
   humanize,
   nameOf,
@@ -59,7 +60,6 @@ import {
 } from "../model";
 import { useWork } from "../workspace";
 import {
-  Avatar,
   PriorityPill,
   SectionLabel,
   StateBadge,
@@ -106,7 +106,7 @@ function FieldHead({
   htmlFor,
   as = "label",
 }: {
-  label: string;
+  label: React.ReactNode;
   required?: boolean;
   description?: string;
   htmlFor?: string;
@@ -341,7 +341,6 @@ function LatestDiscussion({
 }: {
   discussion: ReturnType<typeof useDiscussion>;
 }) {
-  const { graph } = useWork();
   const [all, setAll] = useState(false);
   const latest = discussion.data?.latest ?? [];
   const shown = all ? latest : latest.slice(0, 2);
@@ -389,21 +388,11 @@ function LatestDiscussion({
         </p>
       )}
       {shown.length > 0 && (
-        <ol className="grid min-w-0 grid-cols-1 gap-3">
+        <ol className="comment-list">
           {shown.map(({ comment, thread }) => (
-            <li key={comment.id} className="grid min-w-0 grid-cols-1 gap-1.5 rounded-lg border border-border bg-card px-3.5 py-3">
-              <div className="flex min-w-0 items-center gap-2 text-xs text-muted-foreground">
-                <Avatar node={graph.byId.get(comment.created_by ?? "")} />
-                <span className="font-medium text-foreground">
-                  {authorName(graph, comment.created_by)}
-                </span>
-                <span>{relTime(comment.created_at_ms)}</span>
-                {field(thread, "title") && (
-                  <span className="ml-auto truncate">in {field(thread, "title")}</span>
-                )}
-              </div>
-              <Markdown className="text-[14px] desk:text-[13.5px]">{field(comment, "body")}</Markdown>
-            </li>
+            <CommentRow key={comment.id} comment={comment} detail={field(thread, "title")}>
+              <Markdown>{field(comment, "body")}</Markdown>
+            </CommentRow>
           ))}
         </ol>
       )}
@@ -489,7 +478,7 @@ function AuditTrail({
                     <Badge tone={v.props.outcome === "veto" ? "danger" : "success"} size="sm">
                       {String(v.props.outcome)}
                     </Badge>
-                    <span className="font-medium text-foreground">{authorName(graph, v.from)}</span>
+                    <span className="font-medium text-foreground"><ActorAvatar actor={v.from} full /></span>
                     <span className="text-muted-foreground">epoch {String(v.props.epoch)}</span>
                     {stale && <Badge tone="stale" size="sm">Earlier epoch</Badge>}
                     {v.props.response != null && (
@@ -919,12 +908,13 @@ export default function DecisionReader({
         {askOpen && target && (
           <section aria-label="Ask agent" onPaste={askBusy ? undefined : askFiles.paste} className="grid min-w-0 grid-cols-1 gap-2 rounded-lg border border-border bg-card p-3.5">
             <FieldHead
-              label={"Ask " + agentName}
+              label={owner?.node_type === "agent" ? <>Ask <Avatar node={owner} size="xs" full /></> : "Ask " + agentName}
               htmlFor={n.id + "-ask"}
               description={"Posts a comment on " + ticket(target) + ". It does not vote."}
             />
             <Textarea
               id={n.id + "-ask"}
+              aria-label={"Ask " + agentName}
               autoFocus
               rows={3}
               placeholder="What do you need to know before deciding?"

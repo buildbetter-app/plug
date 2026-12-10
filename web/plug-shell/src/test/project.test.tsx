@@ -109,7 +109,7 @@ it("opens naturally sorted milestones and shows inherited manager and status fal
   ]);
   fireEvent.click(rows[0]);
   expect(open).toHaveBeenCalledWith("identity", "work", "m-1");
-  expect(screen.queryByLabelText("Message target")).toBeNull();
+  expect(screen.queryByRole("button", { name: /^Message target/ })).toBeNull();
 });
 
 it.each([true, false])(
@@ -146,7 +146,7 @@ it.each([true, false])(
       expect(result.attachments.get(id)?.map((f) => f.fields.summary)).toEqual(["notes.txt"]);
       expect(
         rpc.mock.calls.filter(
-          ([method, p]) => method === "edge.list_batch" && (p as { kind?: string }).kind === "attached_to",
+          ([method, p]) => method === "edge.list_batch" && (p as { direction?: string; kind?: string }).direction === "in" && !(p as { kind?: string }).kind,
         ),
       ).toHaveLength(1);
     }

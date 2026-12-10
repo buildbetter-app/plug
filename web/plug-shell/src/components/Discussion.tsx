@@ -1,11 +1,13 @@
+import { Avatar } from "./Avatar";
+import { CommentRow } from "./CommentRow";
 import { useEffect, useRef, useState } from "react";
 import * as Popover from "@radix-ui/react-popover";
-import { ArrowUp, Paperclip } from "lucide-react";
+import { ArrowUp, Paperclip, Reply } from "lucide-react";
 import { PlugError, randomId } from "../api/plugClient";
 import type { GraphNode } from "../api/types";
 import { useAttachments } from "../hooks/useAttachments";
 import type { useDiscussion } from "../hooks/useDiscussion";
-import { authorName, field, nameOf, related, relTime } from "../model";
+import { authorName, field, nameOf, related } from "../model";
 import { useDiscussionChannel, useThreadDeliveries, MessageDeliveryStrip } from "../plugins/agents";
 import { useWork } from "../workspace";
 import { AttachmentQueue } from "./AttachmentQueue";
@@ -84,9 +86,17 @@ export function DiscussionTimeline({
   const { graph, client, run, refresh, session } = useWork();
   const queue = useAttachments(client, canAttach ? node.id : undefined);
   const delivery = useDiscussionChannel(node, managerChat);
-  const [body, setBody] = useState("");
+  const [drafts, setDrafts] = useState<Record<string, string>>({});
   const [busy, setBusy] = useState(false);
   const [posted, setPosted] = useState(false);
+  const [replyTo, setReplyTo] = useState<string>();
+  const draftId = replyTo ?? "";
+  const body = drafts[draftId] ?? "";
+  const setBody = (value: string) => setDrafts((current) => ({ ...current, [draftId]: value }));
+  const input = useRef<HTMLTextAreaElement>(null);
+  useEffect(() => {
+    if (replyTo) input.current?.focus();
+  }, [replyTo]);
   const [threadId, setThreadId] = useState<string>();
   const [error, setError] = useState("");
   const pending = useRef<{ signature: string; key: string; thread?: string } | undefined>(undefined);
@@ -103,7 +113,7 @@ export function DiscussionTimeline({
   const events = [
     ...comments.map(({ comment, thread }) => ({ node: comment, thread })),
     ...legacy.map((node) => ({ node, thread: undefined })),
-  ].sort((a, b) => (managerChat ? 1 : -1) * ((a.node.created_at_ms ?? 0) - (b.node.created_at_ms ?? 0)));
+  ].sort((a, b) => (a.node.created_at_ms ?? 0) - (b.node.created_at_ms ?? 0));
   const feed = useRef<HTMLOListElement>(null);
   useEffect(() => {
     if (managerChat && feed.current) feed.current.scrollTop = feed.current.scrollHeight;
@@ -118,7 +128,14 @@ export function DiscussionTimeline({
     }
   }, [posted, queue.files, queue.clear, discussion.reload, refresh]);
   async function submit() {
-    if (busy || posted || !queue.ready || (canComment && discussion.status !== "ready")) return;
+    if (
+      (replyTo && !thread) ||
+      busy ||
+      posted ||
+      !queue.ready ||
+      (canComment && discussion.status !== "ready")
+    )
+      return;
     const message = body.trim() || queue.names;
     if (!message) return;
     setBusy(true);
@@ -126,13 +143,13 @@ export function DiscussionTimeline({
     try {
       let destination = node.id;
       if (canComment) {
-        const signature = JSON.stringify([node.id, threadId, message, delivery.to]);
+        const signature = JSON.stringify([node.id, threadId, replyTo, message, delivery.to]);
         if (pending.current?.signature !== signature) {
           pending.current = { signature, key: randomId(), thread: thread?.id };
         }
         const attempt = pending.current;
         const params = attempt.thread
-          ? { thread_id: attempt.thread, body: message }
+          ? { thread_id: attempt.thread, body: message, ...(replyTo ? { reply_to_comment_id: replyTo } : {}) }
           : {
               target_id: node.id,
               title: managerChat ? "Manager chat" : "Discussion",
@@ -142,15 +159,14 @@ export function DiscussionTimeline({
         const result = await client.command(
           "std.threads",
           attempt.thread ? "thread.reply" : "thread.open",
-          { ...params, ...(delivery.to !== undefined ? { to: delivery.to } : {}) },
+          { ...params, ...(delivery.to !== undefined ? {to: delivery.to} : {}) },
           undefined,
           attempt.key,
         );
         const commentId = result.results.find((r) => r.temp_key === "$comment")?.node_id;
         const commentType = graph.ontology.node_types.comment;
         const attachedTo = graph.ontology.edge_types?.attached_to as
-          | { to_types?: string[]; to_traits?: string[] }
-          | undefined;
+          { to_types?: string[]; to_traits?: string[] } | undefined;
         if (
           commentId &&
           (commentType?.compose?.some((t) => t.trait === "std.attachable") ||
@@ -159,6 +175,7 @@ export function DiscussionTimeline({
           destination = commentId;
         pending.current = undefined;
         setBody("");
+        setReplyTo(undefined);
         setThreadId(undefined);
         discussion.reload();
       }
@@ -174,92 +191,26 @@ export function DiscussionTimeline({
       setBusy(false);
     }
   }
-  return (
-    <section
-      aria-label={managerChat ? "Project discussion" : "Discussion"}
-      className={managerChat ? "chat-layout" : "grid min-w-0 gap-3"}
+  const composer = (
+    <form
+      className="thread-composer"
+      onDragOver={(e) => {
+        if (canAttach && e.dataTransfer.types.includes("Files")) e.preventDefault();
+      }}
+      onDrop={(e) => {
+        if (!canAttach || !e.dataTransfer.files.length) return;
+        e.preventDefault();
+        if (!busy && !posted) queue.add(Array.from(e.dataTransfer.files));
+      }}
+      onSubmit={(e) => {
+        e.preventDefault();
+        void submit();
+      }}
     >
-      {!managerChat && <h3 className="text-sm font-medium">Discussion</h3>}
-      {discussion.status === "error" && canComment && (
-        <p
-          role="alert"
-          className={`min-w-0 break-words rounded-md bg-destructive/10 px-3 py-2 text-xs text-destructive${managerChat ? " mx-4 mt-3" : ""}`}
-        >
-          {discussion.error}{" "}
-          <Button size="xs" variant="link" onClick={discussion.reload}>
-            Try again
-          </Button>
-        </p>
-      )}
-      <ol
-        ref={feed}
-        className={managerChat ? "rail-thread" : "grid min-w-0 gap-4"}
-        aria-label={managerChat ? "Chat messages" : "Comments, newest first"}
-      >
-        {events.map(({ node: item, thread: t }) => (
-          <li
-            key={item.id}
-            className={
-              managerChat
-                ? item.created_by === session.actor?.id
-                  ? "msg user"
-                  : "msg"
-                : "grid min-w-0 gap-1"
-            }
-          >
-            <div className="flex flex-wrap items-baseline gap-2 text-xs text-muted-foreground">
-              <span className="font-medium text-subtle-foreground">{authorName(graph, item.created_by)}</span>
-              {!t && "attached"} <span>{relTime(item.created_at_ms)}</span>
-              {t && !managerChat && threads.length > 1 && (
-                <span>
-                  {field(t, "title") || "Discussion"} · {field(t, "status")}
-                </span>
-              )}
-            </div>
-            {t ? (
-              <>
-                <Markdown>{field(item, "body")}</Markdown>
-                {(discussion.data?.attachments.get(item.id) ?? []).map((f) => (
-                  <Artifact
-                    key={f.id}
-                    node={f}
-                    inline={!field(item, "body").includes("plug:blob/" + field(f, "blob_digest"))}
-                  />
-                ))}
-                <MessageDeliveryStrip receipts={receipts.filter(r => r.thread_id === t.id && r.node_ids.includes(item.id))} />
-              </>
-            ) : (
-              <Artifact node={item} />
-            )}
-          </li>
-        ))}
-        {!events.length && (
-          <li className="text-xs text-muted-foreground">
-            {canComment && discussion.status === "loading" ? "Loading discussion…" : "No messages yet."}
-          </li>
-        )}
-      </ol>
-      <form
-        className={
-          managerChat
-            ? "rail-composer grid gap-2"
-            : "grid min-w-0 gap-2 rounded-lg border border-border bg-card p-3"
-        }
-        onDragOver={(e) => {
-          if (canAttach && e.dataTransfer.types.includes("Files")) e.preventDefault();
-        }}
-        onDrop={(e) => {
-          if (!canAttach || !e.dataTransfer.files.length) return;
-          e.preventDefault();
-          if (!busy && !posted) queue.add(Array.from(e.dataTransfer.files));
-        }}
-        onSubmit={(e) => {
-          e.preventDefault();
-          void submit();
-        }}
-      >
-        {!managerChat && open.length > 0 && (
-          <div className="flex min-w-0 gap-2">
+      {!replyTo && !managerChat && open.length > 0 && (
+        <details className="composer-thread-options">
+          <summary>Thread options</summary>
+          <div className="mt-1 flex min-w-0 gap-2">
             <NativeSelect
               aria-label="Reply in thread"
               value={thread?.id ?? ""}
@@ -290,24 +241,30 @@ export function DiscussionTimeline({
               </Button>
             )}
           </div>
-        )}
-        {canComment && delivery.panel}
-        <div className={managerChat ? "composer-box" : "grid min-w-0 gap-2"}>
+        </details>
+      )}
+      {canComment && delivery.panel}
+      <div className="grid min-w-0 gap-1">
+        <div
+          className={replyTo ? "grid min-w-0 grid-cols-[20px_minmax(0,1fr)] items-start gap-2" : undefined}
+        >
+          {replyTo && (
+            <Avatar node={session.principal_node} fallback={session.actor?.id || "You"} size="sm" />
+          )}
           {canComment && (
             <Textarea
-              rows={managerChat ? 1 : 3}
-              className={
-                managerChat
-                  ? "min-h-0 resize-none border-0 bg-transparent py-1 pl-1.5 shadow-none focus-visible:ring-0 desk:text-[12.5px]"
-                  : undefined
-              }
+              ref={input}
+              rows={2}
+              className="min-h-0 resize-y rounded-none border-0 bg-transparent p-0 shadow-none focus-visible:ring-0 desk:text-[13px]"
               aria-label={managerChat ? "Project message" : "Comment"}
               placeholder={
                 managerChat
                   ? delivery.recipient
                     ? "Message " + delivery.recipient + "…"
                     : "Post to project discussion…"
-                  : "Leave a comment…"
+                  : replyTo
+                    ? "Write a reply…"
+                    : "Leave a comment…"
               }
               value={body}
               disabled={busy || posted}
@@ -321,39 +278,169 @@ export function DiscussionTimeline({
               }}
             />
           )}
-          <div className="flex min-w-0 items-end justify-between gap-2">
-            {canAttach && <AttachmentQueue compact queue={queue} disabled={busy} locked={posted} />}
+        </div>
+        <div className="flex min-w-0 items-end justify-between gap-2">
+          {canAttach && <AttachmentQueue compact queue={queue} disabled={busy} locked={posted} />}
+          <div className="ml-auto flex items-center gap-2">
+            {replyTo && (
+              <Button
+                type="button"
+                variant="ghost"
+                size="xs"
+                disabled={busy || posted || queue.files.length > 0}
+                onClick={() => {
+                  setReplyTo(undefined);
+                  setThreadId(undefined);
+                }}
+              >
+                Cancel reply
+              </Button>
+            )}
             {!posted && (
               <Button
                 type="submit"
-                size={managerChat ? "icon-sm" : "sm"}
-                variant={managerChat ? "secondary" : "default"}
+                size="sm"
+                variant="secondary"
                 aria-label={canComment ? "Send" : "Attach"}
-                className={
-                  managerChat
-                    ? "size-[26px] border-transparent hover:bg-primary hover:text-primary-foreground"
-                    : "ml-auto"
-                }
+                className="min-h-8"
                 disabled={
                   busy ||
+                  (Boolean(replyTo) && !thread) ||
                   !queue.ready ||
                   (!body.trim() && !queue.files.length) ||
                   (canComment && discussion.status !== "ready")
                 }
               >
-                <ArrowUp />
-                {!managerChat && (canComment ? "Send" : "Attach")}
+                {managerChat ? <ArrowUp /> : !canComment ? "Attach" : replyTo ? "Reply" : "Comment"}
               </Button>
             )}
           </div>
         </div>
-        {error && (
-          <p role="alert" className="text-xs text-destructive">
-            {posted ? "File attachment failed. " : ""}
-            {error}
-          </p>
+      </div>
+      {error && (
+        <p role="alert" className="text-xs text-destructive">
+          {posted ? "File attachment failed. " : ""}
+          {error}
+        </p>
+      )}
+    </form>
+  );
+  // Keep each reply chain inside its original comment card, at one readable indent.
+  const parents = new Map<string, string>();
+  const replies = new Map<string, typeof events>();
+  if (!managerChat && discussion.data?.replyParents.size) {
+    const byId = new Map(events.map((e) => [e.node.id, e]));
+    for (const event of events) {
+      let root = event;
+      const seen = new Set([event.node.id]);
+      for (;;) {
+        const id = discussion.data.replyParents.get(root.node.id);
+        const parent = id && byId.get(id);
+        if (!parent || parent.thread?.id !== event.thread?.id || seen.has(parent.node.id)) break;
+        seen.add(parent.node.id);
+        root = parent;
+      }
+      if (root !== event && !discussion.data.replyParents.has(root.node.id)) {
+        parents.set(event.node.id, root.node.id);
+        const children = replies.get(root.node.id) ?? [];
+        children.push(event);
+        replies.set(root.node.id, children);
+      }
+    }
+  }
+  function renderComment(
+    { node: item, thread: t }: (typeof events)[number],
+    children: typeof events = [],
+  ): React.ReactNode {
+    return (
+      <CommentRow
+        key={item.id}
+        comment={item}
+        detail={!t ? "Attachment" : !managerChat && threads.length > 1 ? field(t, "title") : undefined}
+        action={
+          t &&
+          canComment &&
+          !managerChat &&
+          field(t, "status") === "open" && (
+            <Button
+              type="button"
+              size="icon-sm"
+              variant="ghost"
+              className="comment-reply"
+              disabled={busy || posted || queue.files.length > 0}
+              title="Reply"
+              aria-label={"Reply to " + authorName(graph, item.created_by)}
+              onClick={() => {
+                setThreadId(t.id);
+                setReplyTo(item.id);
+              }}
+            >
+              <Reply />
+            </Button>
+          )
+        }
+        replies={
+          children.length > 0 && (
+            <ol className="comment-replies" aria-label="Replies">
+              {children.map((child) => renderComment(child))}
+            </ol>
+          )
+        }
+        reply={replyTo === item.id ? composer : undefined}
+      >
+        {t ? (
+          <>
+            <Markdown>{field(item, "body")}</Markdown>
+            {(discussion.data?.attachments.get(item.id) ?? []).map((f) => (
+              <Artifact
+                key={f.id}
+                node={f}
+                inline={!field(item, "body").includes("plug:blob/" + field(f, "blob_digest"))}
+              />
+            ))}
+            <MessageDeliveryStrip receipts={receipts.filter(r => r.thread_id === t.id && r.node_ids.includes(item.id))} />
+          </>
+        ) : (
+          <Artifact node={item} />
         )}
-      </form>
+      </CommentRow>
+    );
+  }
+  return (
+    <section
+      aria-label={managerChat ? "Project discussion" : "Discussion"}
+      className={managerChat ? "chat-layout" : "grid min-w-0 gap-3"}
+    >
+      {!managerChat && <h3 className="text-sm font-medium">Discussion</h3>}
+      {discussion.status === "error" && canComment && (
+        <p
+          role="alert"
+          className={`min-w-0 break-words rounded-md bg-destructive/10 px-3 py-2 text-xs text-destructive${managerChat ? " mx-4 mt-3" : ""}`}
+        >
+          {discussion.error}{" "}
+          <Button size="xs" variant="link" onClick={discussion.reload}>
+            Try again
+          </Button>
+        </p>
+      )}
+      <ol
+        ref={feed}
+        className={managerChat ? "comment-list rail-thread" : "comment-list"}
+        aria-label={managerChat ? "Chat messages" : "Comments, oldest first"}
+      >
+        {events.filter((e) => !parents.has(e.node.id)).map((e) => renderComment(e, replies.get(e.node.id)))}
+        {!events.length && (
+          <li className="text-xs text-muted-foreground">
+            {canComment && discussion.status === "loading" ? "Loading discussion…" : "No messages yet."}
+          </li>
+        )}
+      </ol>
+      {!events.some((event) => event.node.id === replyTo) && (
+        <div className={managerChat ? "composer-row rail-composer" : "composer-row"}>
+          <Avatar node={session.principal_node} fallback={session.actor?.id || "You"} size="md" />
+          {composer}
+        </div>
+      )}
     </section>
   );
 }
