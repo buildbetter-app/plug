@@ -65,6 +65,31 @@ describe("queue model", () => {
 });
 
 describe("Decisions view", () => {
+  it.each([
+    { layout: "mobile", desktop: false, reduced: false, behavior: "smooth" },
+    { layout: "desktop", desktop: true, reduced: true, behavior: "auto" },
+  ])("scrolls the $layout reader to the next decision only after the vote succeeds", async ({ desktop, reduced, behavior }) => {
+    vi.stubGlobal("matchMedia", (query: string) => ({
+      matches: query === "(prefers-reduced-motion: reduce)" && reduced,
+    }));
+    const w = await demoWork({ desktop });
+    vi.spyOn(w.client, "command").mockRejectedValueOnce(new TypeError("Failed to fetch"));
+    renderWork(w, <Decisions />);
+    const first = await reader(REDIS);
+    const pane = screen.getByRole("region", { name: "Decision" });
+    pane.scrollTop = 300;
+    pane.scrollTo = vi.fn(() => {
+      expect(within(pane).getByRole("article", { name: COOKIES })).toBeTruthy();
+    });
+    fireEvent.click(within(first).getByRole("radio", { name: /Scale cluster/ }));
+    fireEvent.click(within(first).getByRole("button", { name: "Confirm: Scale cluster" }));
+    const retry = await within(first).findByRole("button", { name: "Retry" });
+    expect(pane.scrollTo).not.toHaveBeenCalled();
+    fireEvent.click(retry);
+    await reader(COOKIES);
+    expect(pane.scrollTo).toHaveBeenCalledExactlyOnceWith({ top: 0, behavior });
+  });
+
   it("preuploads dropped files, removes a queued file, and links the remaining blob on confirm", async () => {
     const w = await demoWork();
     const upload = vi.spyOn(w.client, "upload");

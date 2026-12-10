@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   CheckCheck,
   ChevronLeft,
@@ -206,6 +206,8 @@ export default function Decisions({
   const [waitingOpen, setWaitingOpen] = useState(false);
   const search = useRef<HTMLInputElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
+  const readerPane = useRef<HTMLElement>(null);
+  const scrollAfterVote = useRef<string | undefined>(undefined);
 
   const items = useMemo(() => decisionItems(graph, session).map((item) =>
     recorded.get(item.obligation.id) === Number(item.obligation.fields.epoch)
@@ -315,8 +317,18 @@ export default function Decisions({
     if (reading !== id) return;
     const at = list.findIndex((i) => i.obligation.id === id);
     const next = at >= 0 ? (list[at + 1] ?? list[at - 1]) : list[0];
+    scrollAfterVote.current = next?.obligation.id;
     go(next?.obligation.id, { replace: true });
   }, [notice]);
+  useLayoutEffect(() => {
+    const destination = scrollAfterVote.current;
+    scrollAfterVote.current = undefined;
+    const pane = readerPane.current;
+    if (!destination || destination !== current || !pane || pane.scrollTop === 0) return;
+    const reduceMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    pane.scrollTo({ top: 0, behavior: reduceMotion ? "auto" : "smooth" });
+  }, [current]);
+
   const dismissToast = useCallback((id: number) => setToasts((prev) => prev.filter((t) => t.id !== id)), []);
 
   // Keyboard: j/k to move, / to search (never while typing or in a dialog).
@@ -516,6 +528,15 @@ export default function Decisions({
   );
 
   const toastEl = <ToastStack toasts={toasts} barHeight={selected ? barHeight : 0} onDismiss={dismissToast} />;
+  const readerSection = (
+    <section
+      ref={readerPane}
+      aria-label="Decision"
+      className={cn("min-h-0 min-w-0 flex-1 overflow-y-auto", !desktop && "overscroll-contain")}
+    >
+      {reader}
+    </section>
+  );
 
   if (desktop)
     return (
@@ -524,9 +545,7 @@ export default function Decisions({
           <div className="border-b border-border p-3">{filters}</div>
           <div className="min-h-0 flex-1 overflow-y-auto">{queue}</div>
         </aside>
-        <section aria-label="Decision" className="min-w-0 flex-1 overflow-y-auto">
-          {reader}
-        </section>
+        {readerSection}
         {toastEl}
       </div>
     );
@@ -563,7 +582,7 @@ export default function Decisions({
           <ChevronRight />
         </Button>
       </div>
-      <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain">{reader}</div>
+      {readerSection}
       <Sheet open={listOpen} onOpenChange={setListOpen}>
         <SheetContent side="bottom" className="h-[88dvh]" aria-describedby="decisions-sheet-desc">
           <SheetHeader>
