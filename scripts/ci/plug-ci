@@ -1,0 +1,204 @@
+#!/usr/bin/env python3
+"""Run, publish or verify Plug's local commit gate."""
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import signal
+import sys
+import tempfile
+import time
+
+sys.dont_write_bytecode = True
+from ci_github import GitHub, Publication, description
+from ci_local import (COUNTS, Error, REPO, SUITES, Suites, check_origin, checkout,
+                      empty_suite, git, identity, ms, new_receipt, now, private_dir,
+                      receipt_lock, save, tool_env, toolchains)
+
+
+def arguments(argv):
+    parser = argparse.ArgumentParser(description=__doc__)
+    subs = parser.add_subparsers(dest="command", required=True)
+    run = subs.add_parser("run", help="test a detached checkout (default command)")
+    run.add_argument("revision", nargs="?", default=None)
+    run.add_argument("--sha", help="commit to check (default HEAD)")
+    run.add_argument("--working-tree", action="store_true", help="test local edits, ineligible for certification")
+    for suite in (*SUITES, "all"):
+        run.add_argument("--" + suite, action="store_true")
+    run.add_argument("--no-release", action="store_true")
+    run.add_argument("--export-artifacts", type=Path, metavar="DIR")
+    run.add_argument("--certify", action="store_true")
+    certify = subs.add_parser("certify", help="publish a completed clean receipt")
+    verify = subs.add_parser("verify", help="check GitHub's current result (JSON, exit 0 on pass)")
+    for p in (certify, verify):
+        p.add_argument("revision", metavar="SHA")
+    for p in (run, certify, verify):
+        p.add_argument("--method", choices=("auto", "check-run", "status"), default="auto")
+    for p in (run, certify):
+        p.add_argument("--receipt-dir", type=Path, default=Path(os.getenv("PLUG_CI_RECEIPT_DIR",
+                                                                          "/tmp/plug-ci/receipts")))
+        p.add_argument("--pr", type=int, help="require this PR head and update its verification comment")
+    if not argv or argv[0] not in ("run", "certify", "verify", "-h", "--help"):
+        argv = ["run", *argv]
+    args = parser.parse_args(argv)
+    if args.command == "run":
+        if args.sha and args.revision:
+            parser.error("choose one revision argument")
+        args.revision = args.sha or args.revision or "HEAD"
+        args.selected = [s for s in SUITES if getattr(args, s)]
+        if args.all or not args.selected:
+            args.selected = list(SUITES)
+        if args.no_release:
+            if args.build:
+                parser.error("--build conflicts with --no-release")
+            args.selected = [s for s in args.selected if s != "build"]
+        if args.export_artifacts and "build" not in args.selected:
+            parser.error("--export-artifacts requires the build suite")
+        if args.working_tree and args.certify:
+            parser.error("--working-tree cannot be used with --certify")
+        if args.certify and not {"rust", "shell"}.issubset(args.selected):
+            parser.error("plug/local-ci certification requires the rust and shell test suites")
+        if args.pr and not args.certify:
+            parser.error("--pr requires --certify")
+    if getattr(args, "pr", None) is not None and args.pr < 1:
+        parser.error("--pr must be positive")
+    return args
+
+
+def validate_pass(r, sha, tree):
+    """Reject incomplete, inconsistent, partial or working-tree receipts before any success write."""
+    if (r["schema_version"], r["repo"], r["commit_sha"], r["tree_sha"], r["mode"], r["status"]) != (
+            1, REPO, sha, tree, "commit", "passed"):
+        raise Error("receipt is not a passed clean run of this commit and tree")
+    if r["selected"] not in (["rust", "shell"], list(SUITES)) or set(r["suites"]) != set(SUITES):
+        raise Error("receipt does not cover the required suites")
+    if not r["finished_at"] or not r["started_at"] or not re.fullmatch("[0-9a-f]{32}", r["run_id"]):
+        raise Error("incomplete receipt metadata")
+    for name, suite in r["suites"].items():
+        if name not in r["selected"]:
+            if suite != empty_suite():
+                raise Error("inconsistent skipped suite")
+            continue
+        if (suite["status"] != "passed" or suite["exit_code"] != 0 or suite["failed"] != 0
+                or any(type(suite[k]) is not int or suite[k] < 0 for k in (*COUNTS, "duration_ms"))
+                or (name != "build" and suite["passed"] < 1)):
+            raise Error(f"missing passing evidence for {name}")
+    artifacts = r["artifacts"]
+    if "build" in r["selected"]:
+        if not {"plug", "plugd", "plug-shell/dist/index.html"}.issubset(artifacts):
+            raise Error("release manifest is incomplete")
+        if not all(re.fullmatch("[a-f0-9]{64}", value) for value in artifacts.values()):
+            raise Error("invalid artifact digest")
+    elif artifacts:
+        raise Error("unexpected artifacts without a release build")
+
+
+def publisher(args, root, env, sha, tree):
+    check_origin(root, env)
+    gh = GitHub(root, env)
+    gh.remote_commit(sha, tree)
+    if args.pr:
+        gh.pr_head(args.pr, sha)
+    return Publication(gh, sha, args.method)
+
+
+def publish_comment(pub, args, receipt):
+    if args.pr:
+        pub.gh.comment(args.pr, receipt, pub.links)
+
+
+def replay(args, path, sha, tree, root, env):
+    receipt = json.loads(path.read_text())
+    validate_pass(receipt, sha, tree)
+    pub = publisher(args, root, env, sha, tree)
+    try:
+        pub.begin(receipt["run_id"])
+    except BaseException:
+        pub.finish(receipt, False)
+        raise
+    pub.finish(receipt, True)
+    publish_comment(pub, args, receipt)
+    print(f"Published {sha}: {description(receipt)}")
+    return 0
+
+
+def local_run(args, path, sha, tree, root, env):
+    if args.working_tree and sha != git(root, env, "rev-parse", "HEAD"):
+        raise Error("--working-tree can only run the current HEAD with local edits")
+    dest = args.export_artifacts.absolute() if args.export_artifacts else None
+    if dest and dest.exists() and (not dest.is_dir() or any(dest.iterdir())):
+        raise Error("export destination must be new or empty")
+    pub = publisher(args, root, env, sha, tree) if args.certify else None
+    receipt = new_receipt(sha, tree, args.selected, args.working_tree, env)
+    logs = private_dir(path.parent / "runs" / receipt["run_id"])
+    start = time.monotonic_ns()
+    save(path, receipt)
+    print(f"Commit {sha}, tree {tree}, receipt {path}", flush=True)
+    passed = False
+    try:
+        if pub:
+            pub.begin(receipt["run_id"])
+        with tempfile.TemporaryDirectory(prefix="plug-ci-") as temp:
+            scratch = Path(temp)
+            with checkout(root, env, sha, args.working_tree, scratch) as source:
+                receipt["toolchains"] = toolchains(source, env)
+                runner = Suites(source, env, scratch, logs, receipt, dest)
+                for s in args.selected:
+                    runner.run(s)
+        passed = all(receipt["suites"][s]["status"] == "passed" for s in args.selected)
+    finally:
+        receipt.update(status="passed" if passed else "failed", finished_at=now(), duration_ms=ms(start))
+        success = False
+        try:
+            if pub and passed:
+                validate_pass(receipt, sha, tree)
+            save(logs / "receipt.json", receipt)
+            save(path, receipt)
+            success = passed
+        finally:
+            if pub:
+                pub.finish(receipt, success)
+    if pub:
+        publish_comment(pub, args, receipt)
+    print(f"{receipt['status'].upper()} {description(receipt)}", flush=True)
+    return 0 if passed else 1
+
+
+def main(argv):
+    args = arguments(argv)
+    env = tool_env()
+    root = Path(git(Path.cwd(), env, "rev-parse", "--show-toplevel"))
+    if args.command == "verify":
+        sha = args.revision if re.fullmatch("[0-9a-f]{40}", args.revision) else identity(root, env, args.revision)[0]
+        check_origin(root, env)
+        result = GitHub(root, env).verify(sha, args.method)
+        print(json.dumps(result, indent=2, sort_keys=True))
+        return 0 if result["passed"] else 1
+    sha, tree = identity(root, env, args.revision)
+    directory = args.receipt_dir.absolute()
+    if directory == Path("/tmp/plug-ci/receipts"):
+        private_dir(directory.parent)
+    private_dir(directory)
+    if getattr(args, "working_tree", False):
+        directory = private_dir(directory / "working-tree")
+    path = directory / (sha + ".json")
+    with receipt_lock(directory, sha):
+        if args.command == "certify":
+            return replay(args, path, sha, tree, root, env)
+        return local_run(args, path, sha, tree, root, env)
+
+
+def interrupt(signum, frame):
+    raise KeyboardInterrupt
+
+
+if __name__ == "__main__":
+    os.umask(0o077)
+    signal.signal(signal.SIGTERM, interrupt)
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except KeyboardInterrupt:
+        sys.exit("plug-ci interrupted")
+    except (Error, OSError, ValueError, KeyError, TypeError) as exc:
+        sys.exit(f"plug-ci: {exc}")
