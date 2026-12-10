@@ -209,7 +209,12 @@ describe("archive-before-delete", () => {
     expect(picker.value).toBe("dest");
     expect((within(picker).getByRole("option", { name: /Top-level/ }) as HTMLOptionElement).disabled).toBe(true);
     expect(within(picker).queryByRole("option", { name: /child/ })).toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: "Move contents, then delete" }));
+    const confirm = screen.getByRole("button", { name: "Move contents, then delete" }) as HTMLButtonElement;
+    expect(confirm.disabled).toBe(true);
+    expect((screen.getByRole("button", {name: "Archive project"}) as HTMLButtonElement).disabled).toBe(false);
+    fireEvent.click(screen.getByRole("checkbox", {name: /permanently deletes 1 discussion thread and 1 comment/}));
+    expect(confirm.disabled).toBe(false);
+    fireEvent.click(confirm);
     await waitFor(() => expect(done).toHaveBeenCalledWith("#/project/dest"));
     expect(commits).toHaveLength(2);
     expect(commits[0].ops).toEqual([{ op: "patch_node", target: "p", fields: { archived: true } }]);
@@ -227,7 +232,9 @@ describe("archive-before-delete", () => {
     const { work, commits } = await fixture([p]);
     const done = vi.fn();
     renderWork(work, <DeleteProjectDialog project={p} onDeleted={done} onClose={vi.fn()} />);
-    fireEvent.click(await screen.findByRole("button", { name: "Delete project" }));
+    const button = await screen.findByRole("button", { name: "Delete project" });
+    expect(screen.queryByRole("checkbox")).toBeNull();
+    fireEvent.click(button);
     await waitFor(() => expect(done).toHaveBeenCalledWith("#/work/board"));
     expect(commits).toHaveLength(archived ? 1 : 2);
     expect(commits.at(-1)!.ops).toEqual([{ op: "delete_node", target: "p" }]);

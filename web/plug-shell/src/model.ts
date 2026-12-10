@@ -168,6 +168,9 @@ export function indexedAliases(graph: Graph, node: GraphNode): [string, string][
   }
   return out;
 }
+/** Placement relations traversed when browsing project activity. */
+export const projectPlacementEdges = ["in_thread", "discusses", "attached_to", "in_milestone", "in_project", "parent_project"] as const;
+
 export interface Graph {
   nodes: GraphNode[];
   byId: Map<string, GraphNode>;

@@ -1,6 +1,7 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react";
 import {
   Columns3,
+  GitFork,
   Eye,
   EyeOff,
   Hand,
@@ -12,7 +13,7 @@ import {
   X,
 } from "lucide-react";
 import type { GraphNode, Spec } from "../api/types";
-import { pendingByTarget, projectFamily } from "../decisions";
+import { decisionItems, splitQueue, projectFamily } from "../decisions";
 import { cn } from "../lib/utils";
 import {
   field,
@@ -45,7 +46,8 @@ import { Button } from "../components/ui/button";
 import { Input, Kbd, Label, NativeSelect } from "../components/ui/input";
 import { Segmented } from "../components/ui/tabs";
 
-export type IssueMode = "board" | "table";
+const DependencyGraph = lazy(() => import("../dependencies"));
+export type IssueMode = "board" | "table" | "graph";
 
 function useTransition(spec: Spec) {
   const { client, graph, run } = useWork();
@@ -119,7 +121,7 @@ function IssueCard({
   return (
     <article
       className={cn(
-        "group grid min-w-0 grid-cols-1 gap-2 rounded-lg wrap-anywhere border bg-card p-3 transition-[border-color,box-shadow] duration-150 hover:border-border-strong",
+        "group grid w-full min-w-0 grid-cols-1 overflow-hidden gap-2 rounded-lg wrap-anywhere border bg-card p-3 transition-[border-color,box-shadow] duration-150 hover:border-border-strong",
         decision ? "border-attention/35" : "border-border",
       )}
       draggable
@@ -129,7 +131,7 @@ function IssueCard({
       }}
     >
       <div className="flex min-w-0 items-center gap-2">
-        <Ticket className="truncate">{ticket(node)}</Ticket>
+        <Ticket className="min-w-0 truncate">{ticket(node)}</Ticket>
         {decision && (
           <NeedsYouBadge onClick={openDecision ? () => openDecision(decision.id) : undefined} />
         )}
@@ -143,7 +145,7 @@ function IssueCard({
         className="min-w-0 text-left text-[0.8125rem] leading-snug font-medium text-foreground hover:underline hover:decoration-border-strong hover:underline-offset-2"
         onClick={() => inspect(node)}
       >
-        <span className="line-clamp-2 min-h-[2lh]">{nameOf(node)}</span>
+        <span className="line-clamp-2 min-h-[2lh] [overflow-wrap:anywhere]">{nameOf(node)}</span>
       </button>
       <div className="flex min-h-5 flex-wrap items-center gap-2">
         <Kind node={node} />
@@ -209,7 +211,7 @@ export default function IssueViews({
   mode?: IssueMode;
   onModeChange?: (m: IssueMode) => void;
 }) {
-  const { graph, inspect, create, project, milestone, openDecision, desktop = true } =
+  const { graph, session, inspect, create, project, milestone, openDecision, graphSelection, selectGraphNode, jumpToProjectGraph, desktop = true } =
     useWork();
   const [internalMode, setInternalMode] = useState<IssueMode>(
     spec.kind === "table" ? "table" : "board",
@@ -231,8 +233,9 @@ export default function IssueViews({
     { move } = useTransition(spec);
   const fields = ["in_project", "in_milestone", "state", "kind", "owned_by", "priority"];
   const labels = ["Project", "Milestone", "State", "Kind", "Owner", "Priority"];
-  const pending = pendingByTarget(graph);
-  const decisionFor = (n: GraphNode) => pending.get(n.id)?.[0];
+  const actionable = useMemo(() => splitQueue(decisionItems(graph, session)).needsYou, [graph, session]);
+  const pending = useMemo(() => new Map(actionable.filter(i => i.target).map(i => [i.target!.id, i.obligation])), [actionable]);
+  const decisionFor = (n: GraphNode) => pending.get(n.id);
   const all = useMemo(
     () => graph.nodes.filter((n) => n.node_type === spec.node_type),
     [graph, spec.node_type],
@@ -245,7 +248,7 @@ export default function IssueViews({
     () => (project ? projectFamily(graph, project) : null),
     [graph, project],
   );
-  const terminalHidden = !showDone && !filters.state;
+  const terminalHidden = mode !== "graph" && !showDone && !filters.state;
   const list = useMemo(() => {
     const q = query.toLowerCase();
     const out = all.filter(
@@ -352,9 +355,7 @@ export default function IssueViews({
       (k) => !["title", "state", "priority", "kind", "labels", "name"].includes(k),
     ) ?? [];
   const doneCount = all.filter((n) => isTerminal(graph, n)).length;
-  const needsCount = all.filter(
-    (n) => pending.has(n.id) && (!terminalHidden || !isTerminal(graph, n)),
-  ).length;
+  const needsCount = actionable.length;
 
   const plural = itemLabel.toLowerCase() + "s";
   return (
@@ -367,6 +368,7 @@ export default function IssueViews({
           options={[
             { value: "board", label: "Board", icon: <Columns3 /> },
             { value: "table", label: "List", icon: <List /> },
+            { value: "graph", label: "Graph", icon: <GitFork /> },
           ]}
         />
         <Toggle pressed={needsYou} onChange={setNeedsYou} tone="attention">
@@ -374,11 +376,11 @@ export default function IssueViews({
           Needs you
           {needsCount > 0 && <span className="tabular-nums opacity-75">{needsCount}</span>}
         </Toggle>
-        <Toggle pressed={showDone} onChange={setShowDone}>
+        {mode !== "graph" && <Toggle pressed={showDone} onChange={setShowDone}>
           {showDone ? <Eye /> : <EyeOff />}
           Show done
           {doneCount > 0 && <span className="tabular-nums opacity-75">{doneCount}</span>}
-        </Toggle>
+        </Toggle>}
         <Button
           variant={activeFilters ? "secondary" : "ghost"}
           size="sm"
@@ -448,8 +450,13 @@ export default function IssueViews({
           </Button>
         </div>
       )}
-      {mode === "board" ? (
-        <div className="flex min-h-0 flex-1 snap-x snap-mandatory gap-3 overflow-x-auto px-3 py-3 desk:snap-none desk:px-5 desk:py-4">
+      {mode === "graph" ? (
+        <Suspense fallback={<p role="status">Loading dependency graph…</p>}>
+          <DependencyGraph graph={graph} scopeNodes={list} selectedNodeId={graphSelection ?? selected}
+            onSelectNode={selectGraphNode ?? setSelected} onInspectNode={inspect} onJumpToProject={jumpToProjectGraph} />
+        </Suspense>
+      ) : mode === "board" ? (
+        <div className="grid min-h-0 flex-1 grid-flow-col auto-cols-[min(85vw,312px)] desk:auto-cols-[var(--kanban-col-width)] snap-x snap-mandatory gap-3 overflow-x-auto overflow-y-hidden px-3 py-3 desk:snap-none desk:px-5 desk:py-4">
           {columns.map((state) => {
             const items = byState.get(state) ?? [];
             const cap = colLimits[state] ?? 30;
@@ -457,7 +464,7 @@ export default function IssueViews({
             return (
               <section
                 className={cn(
-                  "flex w-[85vw] max-w-[320px] shrink-0 snap-start flex-col rounded-lg desk:w-[284px]",
+                  "flex h-full min-h-0 w-full min-w-0 snap-start flex-col overflow-hidden rounded-lg",
                   over === state && "bg-primary/5 outline-1 outline-dashed outline-primary/50",
                 )}
                 key={state}
@@ -492,7 +499,7 @@ export default function IssueViews({
                     </Button>
                   )}
                 </div>
-                <div className="grid min-h-0 grid-cols-1 content-start gap-2 overflow-y-auto pb-2">
+                <div className="grid min-h-0 min-w-0 flex-1 grid-cols-1 content-start gap-2 overflow-x-hidden overflow-y-auto [scrollbar-gutter:stable] pb-2">
                   {visible.map((n) => (
                     <IssueCard key={n.id} node={n} spec={spec} decision={decisionFor(n)} />
                   ))}

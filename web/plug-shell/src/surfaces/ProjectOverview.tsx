@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { lazy, useEffect, useMemo, useState } from "react";
 import { Bot, ChevronRight, UserRound } from "lucide-react";
 import type { GraphNode } from "../api/types";
 import { CreateMenu, byName } from "../components/Sidebar";
@@ -19,6 +19,7 @@ import {
   milestoneProgress,
   nameOf,
   projectLineage,
+  projectPlacementEdges,
   projectManager,
   related,
   relTime,
@@ -28,7 +29,11 @@ import {
 import type { ProjectTab } from "../route";
 import { useWork } from "../workspace";
 import Decisions from "./Decisions";
-import IssueViews from "./IssueViews";
+import { compareProjects, ProjectMenu, setProjectArchived } from "../projects";
+import IssueViews, { type IssueMode } from "./IssueViews";
+
+const ActivityView = lazy(() => import("../activity"));
+const ProjectRulesPanel = lazy(() => import("../plugins/subscriptions").then(m => ({default: m.ProjectRulesPanel})));
 
 type OpenProject = (id: string, tab?: ProjectTab, milestone?: string) => void;
 
@@ -252,8 +257,8 @@ function OverviewBody({ node, openProject }: { node: GraphNode; openProject: Ope
     .filter((n) => n.node_type === "milestone")
     .sort(byName);
   const children = related(graph, node, "parent_project", "in")
-    .filter((n) => n.node_type === "project")
-    .sort(byName);
+    .filter((n) => n.node_type === "project" && n.fields.archived !== true)
+    .sort(compareProjects);
   const manager = projectManager(graph, node);
   const human = related(graph, node, "human_manager")[0];
   return (
@@ -265,7 +270,10 @@ function OverviewBody({ node, openProject }: { node: GraphNode; openProject: Ope
               <h1 className="project-title">{nameOf(node)}</h1>
               <Health node={node} />
             </div>
-            <CreateMenu full label="New in project" project={node.id} create={create} />
+            <div className="flex items-center gap-1">
+              {node.fields.archived !== true && <CreateMenu full label="New in project" project={node.id} create={create} />}
+              <ProjectMenu project={node} />
+            </div>
           </div>
           <div className="manager-line">
             {human && (
@@ -374,17 +382,22 @@ function Chat({ node }: { node: GraphNode }) {
 export default function ProjectOverview({
   node,
   tab,
+  mode,
+  onModeChange,
   openProject,
 }: {
   node: GraphNode;
   tab: ProjectTab;
+  mode?: IssueMode;
+  onModeChange?: (mode: IssueMode) => void;
   openProject: OpenProject;
 }) {
-  const { graph, desktop = true, milestone } = useWork();
+  const { graph, client, inspect, headRev, run, plugins, desktop = true, milestone } = useWork();
   const chain = projectLineage(graph, node).reverse();
   const canChat = graph.ontology.node_types.project?.compose?.some((t) => t.trait === "std.commentable");
-  const selected = tab === "chat" && (desktop || !canChat) ? "overview" : tab;
-  const tabs = ["overview", "work", "decisions", ...(!desktop && canChat ? ["chat"] : [])];
+  const rules = plugins.includes("plug.subscriptions");
+  const selected = tab === "rules" && !rules || tab === "chat" && (desktop || !canChat) ? "overview" : tab;
+  const tabs = ["overview", "work", "decisions", "activity", ...(rules ? ["rules"] : []), ...(!desktop && canChat ? ["chat"] : [])];
   return (
     <Tabs
       className="project-page"
@@ -413,6 +426,13 @@ export default function ProjectOverview({
           ))}
         </TabsList>
       </div>
+      {node.fields.archived === true && <div className="flex items-center gap-3 border-b border-border px-4 py-2 text-sm">
+        Archived project <Button size="xs" onClick={() => void run(() => setProjectArchived(client, node, false))}>Restore</Button>
+      </div>}
+      <TabsContent value="activity" className="project-tab-panel">
+        <ActivityView client={client} graph={graph} scopeNodeId={node.id} scopeLabel={nameOf(node)} placementEdges={projectPlacementEdges} headRev={headRev} onInspectNode={inspect} />
+      </TabsContent>
+      {rules && <TabsContent value="rules" className="project-tab-panel"><ProjectRulesPanel project={node} /></TabsContent>}
       <TabsContent value="overview" className="workspace-body">
         <OverviewBody node={node} openProject={openProject} />
         {desktop && canChat && <Chat node={node} />}
@@ -426,7 +446,7 @@ export default function ProjectOverview({
             </Button>
           </div>
         )}
-        <IssueViews spec={{ kind: "board", node_type: "task" }} />
+        <IssueViews mode={mode} onModeChange={onModeChange} spec={{ kind: "board", node_type: "task" }} />
       </TabsContent>
       <TabsContent value="decisions" className="project-tab-panel">
         <Decisions />

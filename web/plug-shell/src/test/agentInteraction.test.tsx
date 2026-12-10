@@ -30,7 +30,7 @@ const receipt: DeliveryReceipt = {
 it("sends to graph principals, supports Plug-only replies, and reloads asynchronous delivery receipts", async () => {
   const w = await demoWork({ plugins: ["plug.agents", "plug.subscriptions"] });
   const cmd = vi.spyOn(w.client, "command");
-  const external = vi.spyOn(w.client, "paseoDeliver");
+  const external = vi.spyOn(globalThis, "fetch");
   let receipts: DeliveryReceipt[] = [];
   const rpc = queries(w, (name, args) => {
     if (name === "providers") return { providers: [provider] };

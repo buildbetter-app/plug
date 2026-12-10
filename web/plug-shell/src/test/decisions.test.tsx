@@ -199,7 +199,7 @@ describe("Decisions view", () => {
   it("advances after the graph vote commits without a second send", async () => {
     const w = await demoWork();
     vi.spyOn(w.client, "upload").mockResolvedValue({ digest: "a".repeat(64), size_bytes: 1 });
-    const delivery = vi.spyOn(w.client, "paseoDeliver");
+    const delivery = vi.spyOn(globalThis, "fetch");
     const real = w.client.command.bind(w.client);
     let finishVote!: () => void;
     const command = vi.spyOn(w.client, "command").mockImplementation(async (...args) => {
@@ -319,7 +319,7 @@ describe("Decisions view", () => {
     schema.properties!.action["x-options"]![0].label = choice;
     vi.spyOn(w.client, "upload").mockResolvedValue({ digest: "a".repeat(64), size_bytes: 1 });
     const command = vi.spyOn(w.client, "command");
-    const send = vi.spyOn(w.client, "paseoDeliver");
+    const send = vi.spyOn(globalThis, "fetch");
     renderWork(w, <Decisions />);
     const r = await reader(REDIS);
     fireEvent.click(within(r).getByRole("radio", { name: new RegExp(choice) }));
@@ -652,7 +652,7 @@ describe("Decisions view", () => {
 
   it("reports the stored vote if another tab answered during an uncertain submission", async () => {
     const w = await demoWork();
-    const send = vi.spyOn(w.client, "paseoDeliver");
+    const send = vi.spyOn(globalThis, "fetch");
     const real = w.client.command.bind(w.client);
     vi.spyOn(w.client, "command").mockImplementationOnce(async (plugin, op, params) => {
       await real(plugin, op, { ...params, response: { action: "scale" } });

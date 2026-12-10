@@ -32,16 +32,10 @@ describe("same-origin Plug transport", () => {
     vi.stubGlobal("fetch", fetch);
     const c = client();
     await c.plugins();
-    await c.paseoAgents();
-    await c.paseoRoute("ticket #1");
-    await c.paseoDeliver({ paseo_agent_id: "agent", event_kind: "ask_agent", target_node_id: "task" });
     await c.explainDecision("ticket #1");
     await c.policyGuide();
     expect(fetch.mock.calls.map(([url, options]) => [options.method, url.slice(c.base.length)])).toEqual([
       ["GET", "/plugins"],
-      ["GET", "/plugins/paseo.bridge/agents"],
-      ["GET", "/plugins/paseo.bridge/route/ticket%20%231"],
-      ["POST", "/plugins/paseo.bridge/deliver"],
       ["POST", "/plugins/editorial.guard/explain/ticket%20%231"],
       ["GET", "/plugins/editorial.guard/guide"],
     ]);

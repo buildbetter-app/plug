@@ -1,10 +1,11 @@
-import { useEffect, useMemo, useState } from "react";
-import { Bot, Cable, ChevronDown, ChevronRight, Columns3, Flag, Folder, GitPullRequest, Hand, Layers, Plus, Wrench } from "lucide-react";
+import { useCallback, useEffect, useMemo, useState } from "react";
+import { Activity, Workflow, Bot, Cable, ChevronDown, ChevronRight, Columns3, Flag, Folder, GitPullRequest, Hand, Layers, Plus, Wrench } from "lucide-react";
 import type { GraphNode, Session } from "../api/types";
 import { cn } from "../lib/utils";
 import { field, nameOf, related, type Graph } from "../model";
 import type { View, Route, ProjectTab } from "../route";
-import type { Work } from "../workspace";
+import { compareProjects, handleProjectShortcut, ProjectMenu, reorderProject, setProjectArchived, useProjectDrag, type UndoProjectMove } from "../projects";
+import { useWork, type Work } from "../workspace";
 import { Principal, StatusIcon } from "./UI";
 import { Button } from "./ui/button";
 import { CountBadge } from "./ui/badge";
@@ -111,8 +112,13 @@ export function ProjectTree({
   // Explicit user overrides: projectId -> expanded boolean; "m:<projectId>" for milestone sub-group;
   // "t:<milestoneId>" for tasks inside a milestone.
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
+  const {client, run} = useWork();
+  const [undo, setUndo] = useState<UndoProjectMove>();
+  const moved = (action: UndoProjectMove) => setUndo(() => action);
+  const expand = useCallback((id: string) => setExpanded(prev => prev[id] ? prev : {...prev, [id]: true}), []);
+  const drag = useProjectDrag(moved, expand);
   const projects = useMemo(
-    () => graph.nodes.filter((n) => n.node_type === "project").sort(byName),
+    () => graph.nodes.filter((n) => n.node_type === "project").sort(compareProjects),
     [graph],
   );
 
@@ -223,8 +229,8 @@ export function ProjectTree({
   const render = (n: GraphNode, ancestors: string[], depth: number): React.ReactNode => {
     if (ancestors.includes(n.id)) return null;
     const subprojects = related(graph, n, "parent_project", "in")
-      .filter((c) => c.node_type === "project")
-      .sort(byName);
+      .filter((c) => c.node_type === "project" && c.fields.archived !== true)
+      .sort(compareProjects);
     const milestones = related(graph, n, "in_project", "in")
       .filter((m) => m.node_type === "milestone")
       .sort(byName);
@@ -259,7 +265,11 @@ export function ProjectTree({
     const isSelected = selectedProject === n.id && !selectedMilestone;
     return (
       <div key={n.id}>
-        <div
+        <div {...drag.rowProps(n)}
+          onKeyDown={event => handleProjectShortcut(event, direction => void run(async () => {
+            const action = await reorderProject(client, graph, n, direction);
+            if (action) moved(action);
+          }))}
           className={cn(
             "group flex items-center gap-1 rounded-md pr-1.5 transition-colors hover:bg-accent",
             touch ? "min-h-11" : "min-h-8",
@@ -309,6 +319,7 @@ export function ProjectTree({
               {milestones.length}
             </button>
           )}
+          <ProjectMenu project={n} onMoved={moved} className="size-6" />
           <CreateMenu project={n.id} create={create} label={"Create in " + nameOf(n)} />
           {managers.length > 0 && <span className="flex shrink-0 -space-x-1">{managers}</span>}
         </div>
@@ -353,19 +364,33 @@ export function ProjectTree({
       </div>
     );
   };
+  const archived = projects.filter(n => n.fields.archived === true);
   if (!projects.length)
     return <p className="px-2 py-1 text-xs text-muted-foreground">No projects</p>;
   return (
     <>
+      {undo && <div role="status" className="sticky top-0 z-10 flex items-center gap-1 rounded border border-border bg-popover p-2 text-xs">
+        Project moved <Button size="xs" onClick={async () => { if (await run(undo)) setUndo(undefined); }}>Undo</Button>
+        <Button size="xs" variant="ghost" onClick={() => setUndo(undefined)}>Dismiss</Button>
+      </div>}
+      {drag.showTopLevel && <div {...drag.topLevelProps} className="rounded border border-dashed p-2 text-xs">Move to top level</div>}
       {projects
-        .filter((n) => !related(graph, n, "parent_project").some((p) => p.node_type === "project"))
+        .filter(n => n.fields.archived !== true && !related(graph, n, "parent_project").some(p => p.node_type === "project" && p.fields.archived !== true))
         .map((n) => render(n, [], 0))}
+      {!!archived.length && <Collapsible>
+        <CollapsibleTrigger className="px-2 py-1 text-xs">Archived ({archived.length})</CollapsibleTrigger>
+        <CollapsibleContent>{archived.map(n => <div key={n.id} className="flex min-w-0 items-center gap-1 px-2">
+          <button className="min-w-0 flex-1 truncate text-left text-xs" onClick={() => chooseProject(n.id)}>{nameOf(n)}</button>
+          <Button variant="ghost" size="xs" aria-label={"Restore " + nameOf(n)} onClick={() => void run(() => setProjectArchived(client, n, false))}>Restore</Button>
+          <ProjectMenu project={n} onMoved={moved} />
+        </div>)}</CollapsibleContent>
+      </Collapsible>}
     </>
   );
 }
 
-export function Sidebar({ graph, session, view, route, spacePicker, tools, orphanMilestones, needsYou, inspect, go, setScope, openProject, create }: {
-  graph: Graph | null; session: Session; view?: View; route: Route; spacePicker: React.ReactNode;
+export function Sidebar({ hasSubscriptions, graph, session, view, route, spacePicker, tools, orphanMilestones, needsYou, inspect, go, setScope, openProject, create }: {
+  hasSubscriptions: boolean; graph: Graph | null; session: Session; view?: View; route: Route; spacePicker: React.ReactNode;
   tools: React.ReactNode; orphanMilestones: GraphNode[]; needsYou: number; inspect: Work["inspect"];
   go: (view: View) => void; setScope: (scope: Partial<Pick<Route, "project" | "milestone">>) => void;
   openProject: (id: string, tab?: ProjectTab, milestone?: string) => void; create: Work["create"];
@@ -402,6 +427,8 @@ export function Sidebar({ graph, session, view, route, spacePicker, tools, orpha
               go({ name: "work", mode: view?.name === "work" ? view.mode : "board" })
             }
           />
+          <NavItem icon={<Activity />} label="Activity" active={view?.name === "activity"} onClick={() => go({name: "activity"})} />
+          {hasSubscriptions && <NavItem icon={<Workflow />} label="Automations" active={view?.name === "automations"} onClick={() => go({name: "automations"})} />}
           <NavItem
             icon={<GitPullRequest />}
             label="Releases & Milestones"

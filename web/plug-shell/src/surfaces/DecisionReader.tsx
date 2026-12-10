@@ -1,3 +1,5 @@
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "../components/ui/dropdown-menu";
+import { MoreHorizontal } from "lucide-react";
 import { useEditorialExplanation } from "../plugins/editorialGuard";
 import { Dialog, DialogBody, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "../components/ui/dialog";
 import { AttachmentQueue } from "../components/AttachmentQueue";
@@ -1047,10 +1049,9 @@ export default function DecisionReader({
                 <Button variant="outline" onClick={() => void run(() => client.command("std.state_machine", "transition",
                   { node_id: target.id, action: "reopen" }))}>Reopen work</Button>
               </>}
-              {(mayDismiss && !item.terminal || !item.voted && (item.terminal || schema)) && <DropdownMenu>
+              {(mayDismiss && !item.terminal || !item.voted && item.terminal) && <DropdownMenu>
                 <DropdownMenuTrigger asChild><Button variant="outline" size="icon" aria-label="More decision actions" disabled={busy}><MoreHorizontal /></Button></DropdownMenuTrigger>
                 <DropdownMenuContent align="end">
-                  {!readOnly && schema && <DropdownMenuItem tone="destructive" onSelect={() => setVeto(true)}><Ban />Reject request…</DropdownMenuItem>}
                   {!item.terminal && mayDismiss && <DropdownMenuItem onSelect={() => setDismissal([item])}>Dismiss without approving…</DropdownMenuItem>}
                   {item.terminal && !item.voted && <DropdownMenuItem onSelect={() => setRetro(epoch)}>Approve retroactively</DropdownMenuItem>}
                 </DropdownMenuContent>

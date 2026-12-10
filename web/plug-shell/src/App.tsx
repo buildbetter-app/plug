@@ -1,5 +1,7 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  Activity,
+  Workflow,
   Blocks,
   Box,
   Columns3,
@@ -50,6 +52,7 @@ import {
   field,
   loadGraph,
   nameOf,
+  projectPlacementEdges,
   related,
   specOf,
   surfaceTitle,
@@ -69,6 +72,9 @@ import { SEARCH_EVENT, Workspace, type Work } from "./workspace";
 /* ------------------------------------------------------------------ */
 /* Navigation pieces                                                   */
 /* ------------------------------------------------------------------ */
+
+const ActivityView = lazy(() => import("./activity"));
+const AutomationsView = lazy(() => import("./plugins/subscriptions").then(m => ({ default: m.AutomationsView })));
 
 function ConnectionDot({ status, label }: { status: LiveStatus; label?: boolean }) {
   const tone =
@@ -93,6 +99,8 @@ function ConnectionDot({ status, label }: { status: LiveStatus; label?: boolean 
 
 const viewTitle = (view: View | undefined, surface?: GraphNode) => {
   switch (view?.name) {
+    case "activity": return "Activity";
+    case "automations": return "Automations";
     case "decisions":
       return "Decisions";
     case "work":
@@ -311,7 +319,7 @@ function Shell({
 
   const go = (view: View, extra?: Partial<Route>) => {
     setSheet("");
-    navigate({ view, node: "", ...extra });
+    navigate({ view, node: "", detail: "", ...(["activity", "automations"].includes(view.name) ? {project: "", milestone: ""} : {}), ...extra });
   };
   const openProject = (id: string, tab: ProjectTab = "overview", milestone = "") =>
     go({ name: "project", id, tab }, { project: id, milestone });
@@ -325,18 +333,20 @@ function Shell({
     setNewType(type);
     setModal("create");
   }, []);
+  const graphMode = (route.view?.name === "work" || route.view?.name === "project" && route.view.tab === "work") && route.view.mode === "graph";
+  const drawerId = graphMode ? route.detail : route.node;
   const inspect = useCallback(
     (n: GraphNode) => {
-      detailPushed.current = !route.node;
-      navigate({ node: n.id });
+      detailPushed.current = !drawerId;
+      navigate(graphMode ? { detail: n.id } : { node: n.id });
     },
-    [navigate, route.node],
+    [navigate, drawerId, graphMode],
   );
   const closeDetail = () => {
     if (detailPushed.current) {
       detailPushed.current = false;
       history.back();
-    } else navigate({ node: "" }, { replace: true });
+    } else navigate(graphMode ? { detail: "" } : { node: "" }, { replace: true });
   };
   const openDecision = useCallback(
     (id: string) => {
@@ -371,7 +381,7 @@ function Shell({
     [graph],
   );
   const title = viewTitle(view, surface);
-  const detailNode = route.node ? graph?.byId.get(route.node) : undefined;
+  const detailNode = drawerId ? graph?.byId.get(drawerId) : undefined;
   const searchable = view?.name === "decisions" || view?.name === "work";
 
   const work: Work | null = graph
@@ -389,15 +399,26 @@ function Shell({
         openDecision,
         refresh: () => refresh.current(),
         desktop,
+        headRev: revision,
+        graphSelection: graphMode ? route.node : undefined,
+        selectGraphNode: graphMode ? id => navigate({node: id}, {replace: true}) : undefined,
+        jumpToProjectGraph: id => go({name: "project", id, tab: "work", mode: "graph"}, {project: id, milestone: ""}),
       }
     : null;
 
   let content: React.ReactNode = null;
   if (graph)
     switch (view?.name) {
+      case "activity":
+        content = <ActivityView client={client} graph={graph} headRev={revision} onInspectNode={inspect} placementEdges={projectPlacementEdges} />;
+        break;
+      case "automations":
+        content = plugins.includes("plug.subscriptions") ? <AutomationsView /> : <Empty>Automations are unavailable in this space.</Empty>;
+        break;
       case "project":
         content = projectNode?.node_type === "project"
-          ? <ProjectOverview key={projectNode.id} node={projectNode} tab={view.tab} openProject={openProject} />
+          ? <ProjectOverview key={projectNode.id} node={projectNode} tab={view.tab} mode={view.mode === "list" ? "table" : view.mode ?? "board"}
+              onModeChange={m => navigate({view: {...view, mode: m === "table" ? "list" : m}, node: "", detail: ""}, {replace: true})} openProject={openProject} />
           : <Empty>Project unavailable.</Empty>;
         break;
       case "decisions":
@@ -412,9 +433,9 @@ function Shell({
         content = (
           <IssueViews
             spec={{ kind: "board", node_type: "task" }}
-            mode={view.mode === "list" ? "table" : "board"}
+            mode={view.mode === "list" ? "table" : view.mode}
             onModeChange={(m) =>
-              navigate({ view: { name: "work", mode: m === "table" ? "list" : "board" } }, { replace: true })
+              navigate({ view: { name: "work", mode: m === "table" ? "list" : m }, node: "", detail: "" }, { replace: true })
             }
           />
         );
@@ -544,7 +565,7 @@ function Shell({
 
   const sidebar = <Sidebar graph={graph} session={session} view={view} route={route}
     spacePicker={spacePicker} tools={workspaceTools(false)} orphanMilestones={orphanMilestones}
-    needsYou={needsYou} go={go} inspect={inspect} setScope={setScope} openProject={openProject} create={create} />;
+    hasSubscriptions={plugins.includes("plug.subscriptions")} needsYou={needsYou} go={go} inspect={inspect} setScope={setScope} openProject={openProject} create={create} />;
 
   const header = (
     <header className="flex h-12 shrink-0 items-center gap-2 border-b border-border px-3 desk:px-5">
@@ -605,7 +626,7 @@ function Shell({
           ["Decide", <Hand key="i" />, view?.name === "decisions", () => go({ name: "decisions" }), needsYou],
           ["Work", <Columns3 key="i" />, view?.name === "work", () => go({ name: "work", mode: view?.name === "work" ? view.mode : "board" }), 0],
           ["Projects", <Layers key="i" />, sheet === "projects" || !!route.project, () => setSheet("projects"), 0],
-          ["More", <Menu key="i" />, sheet === "more" || ["releases", "admin", "surface"].includes(view?.name ?? ""), () => setSheet("more"), 0],
+          ["More", <Menu key="i" />, sheet === "more" || ["releases", "admin", "surface", "activity", "automations"].includes(view?.name ?? ""), () => setSheet("more"), 0],
         ] as const
       ).map(([label, icon, active, onClick, count]) => (
         <button
@@ -630,7 +651,7 @@ function Shell({
 
   return (
     <div className="flex h-dvh overflow-hidden bg-background text-foreground">
-      {desktop && sidebar}
+      {desktop && <Workspace.Provider value={work}>{sidebar}</Workspace.Provider>}
       <main className="flex min-w-0 flex-1 flex-col">
         {view?.name !== "project" && header}
         {!desktop && view?.name !== "project" && scopeChips && (
@@ -664,7 +685,7 @@ function Shell({
           style={desktop ? undefined : ({ "--safe-bottom": "0px" } as React.CSSProperties)}
         >
           {work ? (
-            <Workspace.Provider value={work}>{content}</Workspace.Provider>
+            <Workspace.Provider value={work}><Suspense fallback={<p role="status">Loading view…</p>}>{content}</Suspense></Workspace.Provider>
           ) : (
             <div className="flex h-full items-center justify-center gap-2 text-[13px] text-muted-foreground">
               <span className="size-2 animate-pulse rounded-full bg-primary" />
@@ -711,7 +732,10 @@ function Shell({
                 </SheetTitle>
               </SheetHeader>
               <SheetBody className="pt-4 desk:px-6">
-                {detailNode && <Detail key={detailNode.id} node={detailNode} />}
+                {detailNode && <Detail key={detailNode.id} node={detailNode} onOpenGraph={id => {
+                  detailPushed.current = false;
+                  go({name: "work", mode: "graph"}, {project: "", milestone: "", node: id});
+                }} />}
               </SheetBody>
             </SheetContent>
           </Sheet>
@@ -767,6 +791,8 @@ function Shell({
                       className="h-11 text-[15px]"
                       onClick={() => go({ name: "releases" })}
                     />
+                    <NavItem icon={<Activity />} label="Activity" active={view?.name === "activity"} onClick={() => go({name: "activity"})} />
+                    {plugins.includes("plug.subscriptions") && <NavItem icon={<Workflow />} label="Automations" active={view?.name === "automations"} onClick={() => go({name: "automations"})} />}
                     <GroupLabel>Workspace tools</GroupLabel>
                     {workspaceTools(true)}
                     {spaces.length > 1 && (

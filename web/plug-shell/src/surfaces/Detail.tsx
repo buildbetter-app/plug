@@ -1,5 +1,5 @@
 import { DiscussionTimeline, FilesPopover } from "../components/Discussion";
-import { useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import * as Y from "yjs";
 import {
   ArrowRight,
@@ -244,6 +244,8 @@ function Description({
     </section>
   );
 }
+const NodeHistoryPanel = lazy(() => import("../activity").then(m => ({ default: m.NodeHistoryPanel })));
+
 interface DetailProps {
   node: GraphNode;
   onOpenGraph?: (nodeId: string) => void;
@@ -358,7 +360,8 @@ function Relations({ node, onOpenGraph }: DetailProps) {
   );
 }
 export default function Detail({ node, onOpenGraph }: DetailProps) {
-  const { graph, client, run, session, openDecision } = useWork();
+  const { graph, client, run, session, inspect, headRev, openDecision } = useWork();
+  const [historyOpen, setHistoryOpen] = useState(false);
   const [editing, setEditing] = useState(false);
   const type = graph.ontology.node_types[node.node_type],
     traits = type?.compose?.map((c) => c.trait) ?? [];
@@ -441,6 +444,12 @@ export default function Detail({ node, onOpenGraph }: DetailProps) {
           <Description node={node} rich={false} fieldKey="description" />
         )}
       {["task", "release", "project", "milestone"].includes(node.node_type) && <Relations node={node} onOpenGraph={onOpenGraph} />}
+      <details onToggle={e => setHistoryOpen(e.currentTarget.open)}>
+        <summary className="cursor-pointer text-sm font-medium">History</summary>
+        {historyOpen && <Suspense fallback={<p role="status">Loading history…</p>}>
+          <NodeHistoryPanel nodeId={node.id} client={client} graph={graph} headRev={headRev} onInspectNode={inspect} />
+        </Suspense>}
+      </details>
       {traits.includes("std.claimable") && (
         <section className="grid gap-2.5">
           <SectionLabel>

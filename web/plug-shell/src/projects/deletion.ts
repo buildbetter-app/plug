@@ -104,7 +104,6 @@ function signature(c: ProjectContents) {
   ]);
 }
 
-type DeleteOp = Op | { op: "delete_node"; target: string };
 
 function placements(c: ProjectContents) {
   return [
@@ -159,7 +158,7 @@ export async function deleteProject(client: PlugClient, graph: Graph, session: S
   if (current.project.fields.archived !== true) throw new Error("Archive the project before deleting it.");
 
   const members = placements(current);
-  const ops: DeleteOp[] = [];
+  const ops: Op[] = [];
   for (const { node, kind } of members) {
     ops.push(linkOp(node.id, kind, project.id, true));
     if (to) ops.push(linkOp(node.id, kind, to));
@@ -169,9 +168,7 @@ export async function deleteProject(client: PlugClient, graph: Graph, session: S
   ops.push({ op: "delete_node", target: project.id });
   const observed = [current.project, ...members.map(m => m.node)];
   if (destination.project) observed.push(destination.project);
-  // The shell's shared Op union predates delete_node. Use the RPC's open
-  // overload with the locally typed operation list.
-  await client.rpc<string>("tx.apply", {
+  await client.rpc("tx.apply", {
     changeset: { ops, expect: expectations(observed) }, idempotency_key: randomId(),
   });
   return reviewed.parentId ? "#/project/" + encodeURIComponent(reviewed.parentId) : "#/work/board";

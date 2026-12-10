@@ -87,6 +87,7 @@ function countLabel(count: number, noun: string) {
 
 export function DeleteProjectDialog({ project, onClose, onDeleted }: DeleteProjectDialogProps) {
   const { client, graph, session, run } = useWork();
+  const [acknowledged, acknowledge] = useState<ProjectContents>();
   const [review, setReview] = useState<ProjectContents>();
   const [attempt, reload] = useState(0);
   const [error, setError] = useState("");
@@ -119,6 +120,9 @@ export function DeleteProjectDialog({ project, onClose, onDeleted }: DeleteProje
   const tooLarge = review && oversizedDelete(review, populated ? destination || null : null);
   const archived = (review?.project ?? project).fields.archived === true;
 
+  const losesDiscussion = !!review && review.threads.length + review.comments.length > 0;
+  const needsAcknowledgement = losesDiscussion && review !== acknowledged;
+
   async function archive() {
     if (busy) return;
     setBusy(true);
@@ -127,7 +131,7 @@ export function DeleteProjectDialog({ project, onClose, onDeleted }: DeleteProje
     } finally { setBusy(false); }
   }
   async function remove() {
-    if (!review || !valid || blocker || tooLarge || busy || error) return;
+    if (!review || !valid || blocker || tooLarge || busy || error || needsAcknowledgement) return;
     setBusy(true);
     let target: string | undefined;
     try {
@@ -177,6 +181,11 @@ export function DeleteProjectDialog({ project, onClose, onDeleted }: DeleteProje
                 ? `Deleting this project permanently removes ${countLabel(review.threads.length, "discussion thread")} and ${countLabel(review.comments.length, "comment")}. This cannot be undone.`
                 : "This project has 0 discussion threads and 0 comments. Permanent deletion cannot be undone."}
             </p>}
+            {review && !blocker && !tooLarge && losesDiscussion && <label className="flex items-start gap-2">
+              <input type="checkbox" className="mt-1" checked={acknowledged === review} disabled={busy}
+                onChange={e => acknowledge(e.target.checked ? review : undefined)} />
+              I understand this permanently deletes {countLabel(review.threads.length, "discussion thread")} and {countLabel(review.comments.length, "comment")}.
+            </label>}
             {review && !blocker && <>
               {populated && <Label>Move contents before deletion
                 <NativeSelect value={destination} onChange={e => select(e.target.value)} disabled={busy}>
@@ -195,7 +204,7 @@ export function DeleteProjectDialog({ project, onClose, onDeleted }: DeleteProje
         </DialogBody>
         <DialogFooter>
           <Button variant="ghost" disabled={busy} onClick={onClose}>Cancel</Button>
-          {review && !blocker && <Button variant="destructive-outline" disabled={busy || !valid || !!tooLarge || !!error} onClick={() => void remove()}>
+          {review && !blocker && <Button variant="destructive-outline" disabled={busy || !valid || !!tooLarge || !!error || needsAcknowledgement} onClick={() => void remove()}>
             {populated ? "Move contents, then delete" : "Delete project"}
           </Button>}
         </DialogFooter>

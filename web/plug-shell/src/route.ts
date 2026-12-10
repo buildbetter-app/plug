@@ -13,11 +13,13 @@ import { useCallback, useEffect, useRef, useState } from "react";
  * Workspace scope and the open detail drawer ride along as query parameters:
  *   #/work/list?project=bb-proj-3&milestone=bb-mile-2&node=bb-task-94
  */
-export type ProjectTab = "overview" | "work" | "decisions" | "chat";
+export type ProjectTab = "overview" | "work" | "decisions" | "chat" | "activity" | "rules";
+export type WorkLayout = "board" | "list" | "graph";
 export type View =
-  | { name: "project"; id: string; tab: ProjectTab }
+  | { name: "project"; id: string; tab: ProjectTab; mode?: WorkLayout }
   | { name: "decisions"; id?: string }
-  | { name: "work"; mode: "board" | "list" }
+  | { name: "work"; mode: WorkLayout }
+  | { name: "activity" | "automations" }
   | { name: "releases" }
   | { name: "admin"; tool: "ontology" }
   | { name: "surface"; id: string };
@@ -27,6 +29,7 @@ export interface Route {
   project: string;
   milestone: string;
   node: string;
+  detail?: string;
 }
 
 const enc = encodeURIComponent;
@@ -47,6 +50,7 @@ export function parseHash(hash: string): Route {
   const route: Route = {
     project: params.get("project") ?? "",
     milestone: params.get("milestone") ?? "",
+    ...(params.get("detail") ? { detail: params.get("detail")! } : {}),
     node: params.get("node") ?? "",
   };
   switch (parts[0]) {
@@ -54,14 +58,18 @@ export function parseHash(hash: string): Route {
       if (parts[1]) {
         const tab = parts[2];
         route.project = parts[1];
-        route.view = { name: "project", id: parts[1], tab: tab === "work" || tab === "decisions" || tab === "chat" ? tab : "overview" };
+        route.view = { name: "project", id: parts[1], tab: tab === "work" || tab === "decisions" || tab === "chat" || tab === "activity" || tab === "rules" ? tab : "overview",
+          ...(tab === "work" && ["list", "graph"].includes(params.get("mode") ?? "") ? {mode: params.get("mode") as WorkLayout} : {}) };
       }
       break;
     case "decisions":
       route.view = { name: "decisions", id: parts[1] || undefined };
       break;
     case "work":
-      route.view = { name: "work", mode: parts[1] === "list" ? "list" : "board" };
+      route.view = { name: "work", mode: parts[1] === "list" || parts[1] === "graph" ? parts[1] : "board" };
+      break;
+    case "activity": case "automations":
+      route.view = { name: parts[0] };
       break;
     case "releases":
       route.view = { name: "releases" };
@@ -90,8 +98,8 @@ export function formatHash(route: Route): string {
       case "work":
         path = "/work/" + v.mode;
         break;
-      case "releases":
-        path = "/releases";
+      case "activity": case "automations": case "releases":
+        path = "/" + v.name;
         break;
       case "admin":
         path = "/admin/" + v.tool;
@@ -103,6 +111,8 @@ export function formatHash(route: Route): string {
   const params = new URLSearchParams();
   if (route.project && v?.name !== "project") params.set("project", route.project);
   if (route.milestone) params.set("milestone", route.milestone);
+  if (v?.name === "project" && v.tab === "work" && v.mode && v.mode !== "board") params.set("mode", v.mode);
+  if (route.detail) params.set("detail", route.detail);
   if (route.node) params.set("node", route.node);
   const q = params.toString();
   return "#" + path + (q ? "?" + q : "");
@@ -117,7 +127,7 @@ function isNewPage(a: Route, b: Route) {
       a.view.id !== b.view.id) ||
     (a.view?.name === "project" && b.view?.name === "project" &&
       (a.view.id !== b.view.id || a.view.tab !== b.view.tab || a.milestone !== b.milestone)) ||
-    (!a.node && !!b.node)
+    (!a.detail && !!b.detail) || (!a.node && !!b.node)
   );
 }
 
