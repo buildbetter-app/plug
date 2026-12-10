@@ -265,7 +265,8 @@ export function ProjectTree({
             touch ? "min-h-11" : "min-h-8",
             isSelected && "bg-accent",
           )}
-          style={{ paddingLeft: 4 + depth * 14 }}
+          // Reserve room for the project name and actions in a narrow tree.
+          style={{ paddingLeft: `clamp(4px, calc(100% - 11rem), ${4 + depth * 14}px)` }}
         >
           {hasChildren ? (
             <button
