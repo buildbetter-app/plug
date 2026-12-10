@@ -1063,7 +1063,7 @@ export default function DecisionReader({
                     Cancel
                   </Button>
                   <Button
-                    variant="destructive"
+                    variant="destructive-outline"
                     size={focus ? "touch" : "default"}
                     className={focus ? "flex-1" : ""}
                     disabled={busy || !files.ready || !vetoNote.trim()}
@@ -1076,7 +1076,7 @@ export default function DecisionReader({
               ) : (
                 <>
                   <Button
-                    variant="destructive"
+                    variant="destructive-outline"
                     size={focus ? "touch" : "default"}
                     disabled={busy || !files.ready}
                     onClick={() => schema ? setVeto(true) : submit("veto")}

@@ -229,7 +229,7 @@ export function PasskeyStepUp({
             <Button
               type="submit"
               size="touch"
-              variant={request.destructive || vote?.outcome === "veto" ? "destructive" : "default"}
+              variant={vote?.outcome === "veto" ? "destructive-outline" : request.destructive ? "destructive" : "default"}
               disabled={busy || !!blocked}
             >
               <Fingerprint />
