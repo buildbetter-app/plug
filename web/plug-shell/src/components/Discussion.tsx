@@ -6,7 +6,7 @@ import type { GraphNode } from "../api/types";
 import { useAttachments } from "../hooks/useAttachments";
 import type { useDiscussion } from "../hooks/useDiscussion";
 import { authorName, field, nameOf, related, relTime } from "../model";
-import { useDiscussionDelivery } from "../plugins/paseoBridge";
+import { useDiscussionChannel, useThreadDeliveries, MessageDeliveryStrip } from "../plugins/agents";
 import { useWork } from "../workspace";
 import { AttachmentQueue } from "./AttachmentQueue";
 import { Button } from "./ui/button";
@@ -83,7 +83,7 @@ export function DiscussionTimeline({
 }) {
   const { graph, client, run, refresh, session } = useWork();
   const queue = useAttachments(client, canAttach ? node.id : undefined);
-  const delivery = useDiscussionDelivery(node);
+  const delivery = useDiscussionChannel(node, managerChat);
   const [body, setBody] = useState("");
   const [busy, setBusy] = useState(false);
   const [posted, setPosted] = useState(false);
@@ -94,6 +94,7 @@ export function DiscussionTimeline({
     const manager = (t.fields.anchor as { role?: string } | undefined)?.role === "manager_chat";
     return manager === managerChat;
   });
+  const receipts = useThreadDeliveries(threads.map(t => t.id));
   const open = threads.filter((t) => field(t, "status") === "open");
   const thread = threadId === undefined ? open[0] : open.find((t) => t.id === threadId);
   const ids = new Set(threads.map((t) => t.id));
@@ -125,7 +126,7 @@ export function DiscussionTimeline({
     try {
       let destination = node.id;
       if (canComment) {
-        const signature = JSON.stringify([node.id, threadId, message]);
+        const signature = JSON.stringify([node.id, threadId, message, delivery.to]);
         if (pending.current?.signature !== signature) {
           pending.current = { signature, key: randomId(), thread: thread?.id };
         }
@@ -141,7 +142,7 @@ export function DiscussionTimeline({
         const result = await client.command(
           "std.threads",
           attempt.thread ? "thread.reply" : "thread.open",
-          params,
+          { ...params, ...(delivery.to !== undefined ? { to: delivery.to } : {}) },
           undefined,
           attempt.key,
         );
@@ -157,11 +158,6 @@ export function DiscussionTimeline({
         )
           destination = commentId;
         pending.current = undefined;
-        delivery.send(
-          commentId ?? node.id,
-          message,
-          attempt.thread ?? result.results.find((r) => r.temp_key === "$thread")?.node_id,
-        );
         setBody("");
         setThreadId(undefined);
         discussion.reload();
@@ -230,7 +226,7 @@ export function DiscussionTimeline({
                     inline={!field(item, "body").includes("plug:blob/" + field(f, "blob_digest"))}
                   />
                 ))}
-                {delivery.deliveries[item.id] && <small role="status">{delivery.deliveries[item.id]}</small>}
+                <MessageDeliveryStrip receipts={receipts.filter(r => r.thread_id === t.id && r.node_ids.includes(item.id))} />
               </>
             ) : (
               <Artifact node={item} />

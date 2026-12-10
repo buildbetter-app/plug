@@ -15,7 +15,8 @@ import {
   decisionItem,
   decisionItems,
   filterDecisions,
-  errorText,
+  dismissReasons,
+  ungatedDecisionTasks,
   inScope,
   isPending,
   priorityFilters,
@@ -25,7 +26,7 @@ import {
   type PriorityFilter,
 } from "../decisions";
 import { cn } from "../lib/utils";
-import { nameOf, relTime } from "../model";
+import { nameOf, relTime, ticket, projectsFor } from "../model";
 import { SEARCH_EVENT, useWork } from "../workspace";
 import { Empty, PriorityPill, StateBadge } from "../components/UI";
 import { Badge, CountBadge } from "../components/ui/badge";
@@ -46,7 +47,10 @@ import {
 } from "../components/ui/sheet";
 import { Segmented } from "../components/ui/tabs";
 import { ToastStack, type ToastMessage } from "../components/ui/toast";
-import type { PendingDelivery } from "../plugins/paseoBridge";
+import { EditorialRejectionsNotice } from "../plugins/editorialGuard";
+import { DismissDecisionDialog } from "./DecisionConfirm";
+import SchemaForm from "./SchemaForm";
+import { Dialog, DialogBody, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "../components/ui/dialog";
 import DecisionReader from "./DecisionReader";
 
 type Select = (id: string | undefined, opts?: { replace?: boolean }) => void;
@@ -129,6 +133,7 @@ function Bucket({
   open,
   onOpenChange,
   hint,
+  action,
 }: {
   label: string;
   icon: React.ReactNode;
@@ -138,15 +143,18 @@ function Bucket({
   open: boolean;
   onOpenChange: (o: boolean) => void;
   hint: string;
+  action?: React.ReactNode;
 }) {
-  if (!items.length) return null;
   return (
     <Collapsible open={open} onOpenChange={onOpenChange} className="border-t border-border">
-      <CollapsibleTrigger className="min-h-11 px-3 text-xs">
-        {icon}
-        {label}
-        <span className="ml-auto text-muted-foreground tabular-nums">{items.length}</span>
-      </CollapsibleTrigger>
+      <div className="flex flex-wrap items-center">
+        <CollapsibleTrigger className="min-h-11 min-w-36 flex-1 px-3 text-xs">
+          {icon}
+          {label}
+          <span className="ml-auto text-muted-foreground tabular-nums">{items.length}</span>
+        </CollapsibleTrigger>
+        {action}
+      </div>
       <CollapsibleContent>
         <p className="px-3 pb-2 text-xs text-muted-foreground">{hint}</p>
         <ul aria-label={label}>
@@ -203,6 +211,9 @@ export default function Decisions({
   const nextToastId = useRef(0);
   const [listOpen, setListOpen] = useState(false);
   const [closedOpen, setClosedOpen] = useState(false);
+  const [proceedingOpen, setProceedingOpen] = useState(false);
+  const [gate, setGate] = useState<ReturnType<typeof ungatedDecisionTasks>[number]>();
+  const [batch, setBatch] = useState<DecisionItem[]>();
   const [waitingOpen, setWaitingOpen] = useState(false);
   const search = useRef<HTMLInputElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
@@ -221,6 +232,11 @@ export default function Decisions({
       ),
     [items, graph, project, milestone],
   );
+  const proceeding = useMemo(() => ungatedDecisionTasks(graph).filter(row => inScope(graph, row, project, milestone)),
+    [graph, project, milestone]);
+  const proceedingVisible = proceeding.filter(({ target }) =>
+    (!projectFilter || (projectsFor(graph, target)[0]?.id ?? "__none__") === projectFilter) &&
+    (nameOf(target) + " " + ticket(target)).toLowerCase().includes(query.trim().toLowerCase()));
   const counts = useMemo(() => projectCounts(split.needsYou), [split]);
   const visible = useMemo(
     () => filterDecisions(split.needsYou, { query, project: projectFilter, priority }),
@@ -287,32 +303,15 @@ export default function Decisions({
   );
 
   // Auto-advance after a vote lands, using the latest queue.
-  const notice = useCallback((text: string, delivery?: PendingDelivery) => {
+  const notice = useCallback((text: string) => {
     const id = ++nextToastId.current;
-    const pendingText = delivery ? text + " · Notifying " + delivery.recipient + " in Paseo…" : text;
-    setToasts((prev) => [{ id, text: pendingText, pending: !!delivery }, ...prev]);
-    if (!delivery) return;
-    const update = (message: ToastMessage) => setToasts((prev) => prev.map((t) => t.id === id ? message : t));
-    const send = async () => {
-      try {
-        const queued = await delivery.send();
-        update({ id, text: queued ? text + " · Delivered to " + delivery.recipient : text });
-      } catch (err) {
-        update({ id, text: text + " · Couldn’t notify " + delivery.recipient + ": " + errorText(err),
-          retry: () => {
-            update({ id, text: pendingText, pending: true });
-            void send();
-          },
-        });
-      }
-    };
-    void send();
+    setToasts(prev => [{ id, text }, ...prev]);
   }, []);
   const latest = useRef({ visible, select, current });
   latest.current = { visible, select, current };
-  const onRecorded = useCallback((id: string, epoch: number, label: string, delivery?: PendingDelivery) => {
+  const onRecorded = useCallback((id: string, epoch: number, label: string) => {
     setRecorded((prev) => new Map(prev).set(id, epoch));
-    notice("Recorded: " + label, delivery);
+    notice("Recorded: " + label);
     const { visible: list, select: go, current: reading } = latest.current;
     if (reading !== id) return;
     const at = list.findIndex((i) => i.obligation.id === id);
@@ -437,6 +436,24 @@ export default function Decisions({
     </div>
   );
 
+  const eligible = closed.filter(i => dismissReasons(i).length > 0);
+  const bulkItems = eligible.slice(0, 50);
+  const dialogs = <>
+    {batch && <DismissDecisionDialog items={batch} batch onClose={() => setBatch(undefined)} />}
+    {gate && <Dialog open onOpenChange={o => { if (!o) setGate(undefined); }}>
+      <DialogContent><DialogHeader><DialogTitle>Open decision gate</DialogTitle>
+        <DialogDescription>{ticket(gate.target)} · {nameOf(gate.target)}</DialogDescription></DialogHeader>
+        <DialogBody><SchemaForm node={gate.target} type={gate.target.node_type} gatePolicy={gate.policyKey} done={() => setGate(undefined)} /></DialogBody>
+      </DialogContent>
+    </Dialog>}
+  </>;
+  function expandLane(lane: "proceeding" | "closed") {
+    setQuery("");
+    setProjectFilter("");
+    if (lane === "closed") setClosedOpen(true);
+    else setProceedingOpen(true);
+    if (!desktop) setListOpen(true);
+  }
   const queue = (
     <div ref={listRef}>
       <div className="flex items-center gap-2 px-3 pt-3 pb-1.5">
@@ -479,6 +496,20 @@ export default function Decisions({
       ) : (
         <Empty className="py-8">Nothing needs your decision.</Empty>
       )}
+      <Collapsible open={proceedingOpen} onOpenChange={setProceedingOpen} className="border-t border-border">
+        <CollapsibleTrigger className="min-h-11 px-3 text-xs">
+          Proceeding without a decision <Badge tone={proceeding.length ? "warning" : "neutral"}>{proceedingVisible.length}</Badge>
+        </CollapsibleTrigger>
+        <CollapsibleContent><ul className="grid gap-2 px-3 pb-3" aria-label="Proceeding without a decision">{proceedingVisible.map(row =>
+          <li key={row.target.id} className="grid gap-1 rounded-md border border-border p-2">
+            <span className="text-sm">{ticket(row.target)} · {nameOf(row.target)}</span>
+            <div className="flex flex-wrap gap-2">
+              <Button size="xs" variant="outline" onClick={() => setGate(row)}>Open decision gate</Button>
+              <Button size="xs" variant="ghost" onClick={() => void work.run(() => work.client.command("std.state_machine", "transition",
+                { node_id: row.target.id, action: "cancel" }))}>Cancel task</Button>
+            </div>
+          </li>)}</ul></CollapsibleContent>
+      </Collapsible>
       <Bucket
         label="Closed without your decision"
         icon={<Lock className="size-3.5 text-muted-foreground" />}
@@ -487,7 +518,12 @@ export default function Decisions({
         select={choose}
         open={closedOpen}
         onOpenChange={setClosedOpen}
-        hint="Still pending, but the work they guard is already done or cancelled. Read-only."
+        hint="The work is done or cancelled. These decisions are still pending."
+        action={bulkItems.length > 0 && (
+          <Button size="xs" variant="outline" className="m-1.5" onClick={() => setBatch(bulkItems)}>
+            {eligible.length > 50 ? "Dismiss next" : bulkItems.length === closed.length ? "Dismiss all" : "Dismiss eligible"} ({bulkItems.length})…
+          </Button>
+        )}
       />
       <Bucket
         label="Waiting on others"
@@ -497,7 +533,7 @@ export default function Decisions({
         select={choose}
         open={waitingOpen}
         onOpenChange={setWaitingOpen}
-        hint="You already voted at the current epoch."
+        hint="You already voted at this epoch, or the target is unavailable."
       />
     </div>
   );
@@ -517,13 +553,13 @@ export default function Decisions({
       <span className="inline-flex size-11 items-center justify-center rounded-full bg-primary/10 text-primary">
         <CheckCheck className="size-5" />
       </span>
-      <h2 className="text-[17px] font-semibold tracking-[-0.01em]">You're all caught up</h2>
+      <h2 className="text-[17px] font-semibold tracking-[-0.01em]">{proceeding.length || split.closed.length ? "Nothing needs your decision" : "You're all caught up"}</h2>
       <p className="max-w-xs text-[13px] text-muted-foreground">
         No decision is waiting on you
         {project || milestone ? " in this scope" : ""}.
-        {split.closed.length > 0 &&
-          ` ${split.closed.length} closed without your decision.`}
       </p>
+      {proceeding.length > 0 && <Button variant="link" onClick={() => expandLane("proceeding")}>View {proceeding.length} proceeding without a decision</Button>}
+      {split.closed.length > 0 && <Button variant="link" onClick={() => expandLane("closed")}>View {split.closed.length} closed without your decision</Button>}
     </div>
   );
 
@@ -541,11 +577,13 @@ export default function Decisions({
   if (desktop)
     return (
       <div className="relative flex h-full min-h-0">
-        <aside aria-label="Decision queue" className="flex w-[380px] shrink-0 flex-col border-r border-border">
+        <aside aria-label="Decision queue" className="flex w-[clamp(238px,calc(100vw_-_662px),380px)] shrink-0 flex-col border-r border-border">
+          <EditorialRejectionsNotice />
           <div className="border-b border-border p-3">{filters}</div>
           <div className="min-h-0 flex-1 overflow-y-auto">{queue}</div>
         </aside>
         {readerSection}
+        {dialogs}
         {toastEl}
       </div>
     );
@@ -553,6 +591,7 @@ export default function Decisions({
   const position = index >= 0 ? `${index + 1} of ${visible.length}` : selected?.terminal ? "Closed" : `${visible.length} pending`;
   return (
     <div className="relative flex h-full min-h-0 flex-col">
+      <EditorialRejectionsNotice />
       <div className="flex h-12 shrink-0 items-center gap-2 border-b border-border px-2">
         <Button variant="outline" size="sm" className="h-9" onClick={() => setListOpen(true)}>
           <ListFilter />
@@ -596,6 +635,7 @@ export default function Decisions({
           <SheetBody className="px-0">{queue}</SheetBody>
         </SheetContent>
       </Sheet>
+      {dialogs}
       {toastEl}
     </div>
   );

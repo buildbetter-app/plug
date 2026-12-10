@@ -1,8 +1,8 @@
 import { useEditorialExplanation } from "../plugins/editorialGuard";
-import { usePaseoDelivery, type PendingDelivery } from "../plugins/paseoBridge";
+import { Dialog, DialogBody, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "../components/ui/dialog";
 import { AttachmentQueue } from "../components/AttachmentQueue";
 import { useAttachments } from "../hooks/useAttachments";
-import { DecisionConfirm } from "./DecisionConfirm";
+import { DecisionConfirm, DismissDecisionDialog } from "./DecisionConfirm";
 import { useEffect, useId, useMemo, useRef, useState, type Ref } from "react";
 import {
   ArrowRight,
@@ -32,6 +32,7 @@ import type {
 import {
   buildResponsePayload,
   choiceSummary,
+  dismissReasons,
   errorText,
   extractOptions,
   formatResponse,
@@ -97,10 +98,10 @@ export interface ReaderProps {
   item: DecisionItem;
   layout: "split" | "focus";
   /** Called once Plug has recorded the vote; label is the exact outcome. */
-  onRecorded: (obligationId: string, epoch: number, label: string, delivery?: PendingDelivery) => void;
+  onRecorded: (obligationId: string, epoch: number, label: string) => void;
   onSkip?: () => void;
   barRef?: Ref<HTMLDivElement>;
-  onNotice: (text: string, delivery?: PendingDelivery) => void;
+  onNotice: (text: string) => void;
 }
 
 function FieldHead({
@@ -524,13 +525,15 @@ export default function DecisionReader({
   barRef,
   onNotice,
 }: ReaderProps) {
-  const { client, graph, session, inspect, stepUp, refresh } = useWork();
+  const { client, graph, session, inspect, stepUp, refresh, run } = useWork();
   const n = item.obligation;
   const target = item.target;
   const epoch = Number(n.fields.epoch);
   const schema: ObjectSchema | undefined = item.schema;
   const pending = field(n, "status") === "pending";
-  const readOnly = item.terminal || !pending || item.voted;
+  const [dismissal, setDismissal] = useState<DecisionItem[]>();
+  const [retro, setRetro] = useState<number>();
+  const readOnly = !target || item.terminal || !pending || item.voted;
   const focus = layout === "focus";
 
   const [draft, setDraft] = useState<Fields>(() => (schema ? initialDraft(schema) : {}));
@@ -549,7 +552,6 @@ export default function DecisionReader({
   const [askText, setAskText] = useState("");
   const [askBusy, setAskBusy] = useState(false);
   const [askError, setAskError] = useState("");
-  const delivery = usePaseoDelivery(n.id, target?.id, readOnly);
   const explanation = useEditorialExplanation(n.id, Boolean(item.prompt));
   const votes = votesOn(graph, n);
   const conflicting = new Set(votes.map((v) => String(v.props.outcome))).size > 1;
@@ -581,6 +583,7 @@ export default function DecisionReader({
     files.clear();
     askFiles.clear();
     setVeto(false);
+    setRetro(undefined);
     setFailure(null);
     setChanged(epochMoved ? "epoch" : "target");
     if (epochMoved) setAuditOpen(true);
@@ -640,8 +643,9 @@ export default function DecisionReader({
     }
   }
 
-  function submit(outcome: "approve" | "veto") {
-    if (readOnly || busy || !files.ready) return;
+  function submit(outcome: "approve" | "veto", retroactive = false) {
+    const canRetroactivelyApprove = retroactive && retro === epoch && pending && item.terminal && target && !item.voted && outcome === "approve";
+    if ((readOnly && !canRetroactivelyApprove) || busy || !files.ready) return;
     setFailure(null);
     let response: Fields | undefined;
     const details: [string, string][] = [];
@@ -671,8 +675,7 @@ export default function DecisionReader({
     };
     if (files.names) details.push(["Attachments", files.names]);
     const recorded = (vote?: Edge) => {
-      // Recovery can observe a vote submitted from another tab. Only deliver
-      // the proposed answer when the stored attestation matches this action.
+      // Recovery can observe a different vote submitted from another tab.
       const stored = vote?.props.response as Fields | null | undefined;
       const matches = !vote || (
         vote.props.outcome === outcome && (vote.props.note ?? "") === trimmed &&
@@ -680,13 +683,8 @@ export default function DecisionReader({
         Object.entries(response ?? {}).every(([key, value]) => JSON.stringify(stored?.[key]) === JSON.stringify(value))
       );
       const recordedLabel = matches ? label : (schema && stored && choiceSummary(schema, stored)) || humanize(String(vote?.props.outcome));
-      const message = matches ? delivery.deliveryFor({
-        event_kind: "decision_attested",
-        decision_label: label,
-        response,
-        note: files.deliveryText(trimmed) || undefined,
-      }) : undefined;
-      onRecorded(n.id, epoch, recordedLabel, message);
+      setRetro(undefined);
+      onRecorded(n.id, epoch, recordedLabel);
       refresh?.();
     };
     const save = async (assertion?: Assertion) => {
@@ -732,8 +730,7 @@ export default function DecisionReader({
     try {
       await askFiles.attach();
       await postComment(client, target.id, body, discussion.data?.threads);
-      const question = askFiles.deliveryText(body);
-      onNotice("Question posted to " + ticket(target), delivery.deliveryFor({ event_kind: "ask_agent", question }));
+      onNotice("Question posted to " + ticket(target));
       askFiles.clear();
       setAskText("");
       setAskOpen(false);
@@ -745,13 +742,15 @@ export default function DecisionReader({
     }
   }
 
-  const closedBanner = item.terminal ? (
+  const mayDismiss = pending && dismissReasons(item).length > 0;
+  const closedBanner = !target ? (
+    <Callout tone="info" role="note">The target is unavailable in this space.</Callout>
+  ) : item.terminal && pending ? (
     <Callout tone="warning" icon={<Lock />} role="note">
       <strong className="font-semibold">Closed without your decision</strong>
       <span className="text-subtle-foreground">
         {target ? ticket(target) : "The target"} is already{" "}
-        {humanize(item.targetState).toLowerCase()}, so this gate can no longer
-        change anything. Voting is disabled.
+        {humanize(item.targetState).toLowerCase()}. This decision is still pending.
       </span>
       {target && (
         <Button variant="link" size="sm" className="justify-self-start" onClick={() => inspect(target)}>
@@ -826,7 +825,7 @@ export default function DecisionReader({
             {item.subject}
           </h2>
           {item.prompt && (
-            <div className="grid min-w-0 grid-cols-1 gap-1.5 rounded-lg border border-border border-l-2 border-l-attention bg-card px-4 py-3">
+            <div className="grid min-w-0 grid-cols-1 gap-1.5 rounded-lg border border-border bg-card px-4 py-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <span className="flex items-center gap-1.5 text-[11px] font-semibold tracking-[0.06em] text-muted-foreground uppercase">
                   <Bot className="size-3.5" />
@@ -956,7 +955,6 @@ export default function DecisionReader({
           </section>
         )}
 
-        {delivery.panel}
 
         <AuditTrail item={item} open={auditOpen} onOpenChange={setAuditOpen} />
       </div>
@@ -968,7 +966,7 @@ export default function DecisionReader({
           "sticky bottom-0 z-10 mt-auto border-t border-border bg-background/95 backdrop-blur-md supports-[backdrop-filter]:bg-background/85",
           focus
             ? "px-3 pt-2.5 pb-[calc(0.625rem+var(--safe-bottom,env(safe-area-inset-bottom)))]"
-            : "px-8 py-3",
+            : "px-4 py-3 min-[1120px]:px-8",
         )}
       >
         {failure && (
@@ -1043,6 +1041,25 @@ export default function DecisionReader({
               <ArrowRight />
             </Button>
           </div>
+          {pending && target && (mayDismiss || !item.voted) && (
+            <div role="group" aria-label={item.terminal ? "Closed decision actions" : "Decision actions"}
+              className={cn("flex min-w-0 max-w-full items-center gap-2",
+                item.terminal && "flex-wrap desk:ml-auto desk:flex-nowrap desk:overflow-x-auto desk:[&>button]:shrink-0 desk:[&>button]:whitespace-nowrap")}>
+              {item.terminal && <>
+                {mayDismiss && <Button onClick={() => setDismissal([item])}>Dismiss (not approved)…</Button>}
+                <Button variant="outline" onClick={() => void run(() => client.command("std.state_machine", "transition",
+                  { node_id: target.id, action: "reopen" }))}>Reopen work</Button>
+              </>}
+              {(mayDismiss && !item.terminal || !item.voted && (item.terminal || schema)) && <DropdownMenu>
+                <DropdownMenuTrigger asChild><Button variant="outline" size="icon" aria-label="More decision actions" disabled={busy}><MoreHorizontal /></Button></DropdownMenuTrigger>
+                <DropdownMenuContent align="end">
+                  {!readOnly && schema && <DropdownMenuItem tone="destructive" onSelect={() => setVeto(true)}><Ban />Reject request…</DropdownMenuItem>}
+                  {!item.terminal && mayDismiss && <DropdownMenuItem onSelect={() => setDismissal([item])}>Dismiss without approving…</DropdownMenuItem>}
+                  {item.terminal && !item.voted && <DropdownMenuItem onSelect={() => setRetro(epoch)}>Approve retroactively</DropdownMenuItem>}
+                </DropdownMenuContent>
+              </DropdownMenu>}
+            </div>
+          )}
           {!readOnly && (
             <div className={cn("flex min-w-0 max-w-full items-center gap-2", !focus && "ml-auto flex-wrap")}>
               {item.presence && !focus && (
@@ -1078,30 +1095,11 @@ export default function DecisionReader({
                 </>
               ) : schema ? (
                 <>
-                  <DropdownMenu>
-                    <DropdownMenuTrigger asChild>
-                      <Button
-                        variant="outline"
-                        size={focus ? "icon-touch" : "icon"}
-                        aria-label="More decision actions"
-                        disabled={busy}
-                      >
-                        <MoreHorizontal />
-                      </Button>
-                    </DropdownMenuTrigger>
-                    <DropdownMenuContent align="end">
-                      <DropdownMenuItem tone="destructive" onSelect={() => setVeto(true)}>
-                        <Ban />
-                        Reject request…
-                      </DropdownMenuItem>
-                    </DropdownMenuContent>
-                  </DropdownMenu>
                   <DecisionConfirm
                     summary={summary}
                     response={formatResponse(payload?.payload, schema)}
                     note={note.trim()}
                     files={files.files.map(({ file }) => file.name)}
-                    recipient={delivery.recipient}
                     presence={item.presence}
                     focus={focus}
                     saving={saving === "approve"}
@@ -1136,6 +1134,21 @@ export default function DecisionReader({
           )}
         </div>
       </div>
+      {dismissal && <DismissDecisionDialog items={dismissal} onClose={() => setDismissal(undefined)} />}
+      {retro === epoch && item.terminal && pending && <Dialog open onOpenChange={o => { if (!o && !busy) setRetro(undefined); }}>
+        <DialogContent>
+          <DialogHeader><DialogTitle>Approve retroactively</DialogTitle>
+            <DialogDescription>This records your approval after the work has already closed.</DialogDescription></DialogHeader>
+          <DialogBody className="grid gap-3">{schema && Object.entries(schema.properties ?? {}).map(([key, s]) =>
+            <ResponseField key={key} name={key} schema={s} required={schema.required?.includes(key) ?? false}
+              value={draft[key]} other={!!other[key]} disabled={busy} onChange={v => setField(key, v)}
+              onOther={v => setOther(o => ({ ...o, [key]: v }))} />)}
+            {failure && <p role="alert">{failure.message}</p>}
+          </DialogBody>
+          <DialogFooter><Button variant="ghost" onClick={() => setRetro(undefined)}>Cancel</Button>
+            <Button disabled={busy || missing.length > 0} onClick={() => submit("approve", true)}>Confirm retroactive approval</Button></DialogFooter>
+        </DialogContent>
+      </Dialog>}
     </article>
   );
 }
