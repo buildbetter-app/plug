@@ -426,7 +426,7 @@ export default function ProjectOverview({
       {node.fields.archived === true && <div className="flex items-center gap-3 border-b border-border px-4 py-2 text-sm">
         Archived project <Button size="xs" onClick={() => void run(() => setProjectArchived(client, node, false))}>Restore</Button>
       </div>}
-      <TabsContent value="activity" className="project-tab-panel">
+      <TabsContent value="activity" className="project-tab-panel px-3 pt-3 desk:px-5 desk:pt-4">
         <ActivityView client={client} graph={graph} scopeNodeId={node.id} scopeLabel={nameOf(node)} placementEdges={projectPlacementEdges} headRev={headRev} onInspectNode={inspect} />
       </TabsContent>
       {rules && <TabsContent value="rules" className="project-tab-panel"><ProjectRulesPanel project={node} /></TabsContent>}

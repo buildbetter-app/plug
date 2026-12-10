@@ -217,12 +217,10 @@ function Toggle({
 
 export default function IssueViews({
   spec,
-  standalone = false,
   mode: controlledMode,
   onModeChange,
 }: {
   spec: Spec;
-  standalone?: boolean;
   mode?: IssueMode;
   onModeChange?: (m: IssueMode) => void;
 }) {
@@ -471,7 +469,7 @@ export default function IssueViews({
         </div>
       )}
       {mode === "graph" ? (
-        <div className={cn("min-h-0 flex-1 overflow-auto", standalone && "px-3 pt-3 desk:px-5 desk:pt-4")}>
+        <div className="min-h-0 flex-1 overflow-auto px-3 pt-3 desk:px-5 desk:pt-4">
           <GraphView graph={graph} scopeNodes={list} selectedNodeId={graphSelection ?? selected}
             onSelectNode={selectGraphNode ?? setSelected} onInspectNode={inspect} onJumpToProject={jumpToProjectGraph} />
         </div>

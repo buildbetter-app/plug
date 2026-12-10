@@ -433,7 +433,7 @@ function Shell({
         break;
       case "work":
         content = (
-          <IssueViews standalone
+          <IssueViews
             spec={{ kind: "board", node_type: "task" }}
             mode={view.mode === "list" ? "table" : view.mode}
             onModeChange={(m) =>
