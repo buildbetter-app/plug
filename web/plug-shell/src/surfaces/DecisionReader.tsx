@@ -1,7 +1,8 @@
 import { useEditorialExplanation } from "../plugins/editorialGuard";
 import { usePaseoDelivery, type PendingDelivery } from "../plugins/paseoBridge";
 import { DecisionAttachments, useDecisionAttachments } from "./DecisionAttachments";
-import { useEffect, useId, useMemo, useRef, useState } from "react";
+import { DecisionConfirm } from "./DecisionConfirm";
+import { useEffect, useId, useMemo, useRef, useState, type Ref } from "react";
 import {
   ArrowRight,
   Ban,
@@ -97,6 +98,7 @@ export interface ReaderProps {
   /** Called once Plug has recorded the vote; label is the exact outcome. */
   onRecorded: (obligationId: string, epoch: number, label: string, delivery?: PendingDelivery) => void;
   onSkip?: () => void;
+  barRef?: Ref<HTMLDivElement>;
   onNotice: (text: string, delivery?: PendingDelivery) => void;
 }
 
@@ -161,7 +163,7 @@ function ResponseField({
     const options = extractOptions(s.items);
     const selected = (Array.isArray(value) ? value : []).map(String);
     return (
-      <fieldset className="grid gap-2.5">
+      <fieldset className="grid min-w-0 grid-cols-1 gap-2.5">
         <FieldHead as="legend" label={label} required={required} description={s.description} />
         <MultiChoiceChips
           label={label}
@@ -193,7 +195,7 @@ function ResponseField({
           ? String(value)
           : undefined;
     return (
-      <fieldset className="grid gap-2.5">
+      <fieldset className="grid min-w-0 grid-cols-1 gap-2.5">
         <FieldHead as="legend" label={label} required={required} description={s.description} />
         <RadioCardGroup
           label={label}
@@ -293,11 +295,11 @@ function TargetContext({ item }: { item: DecisionItem }) {
   const text = field(item.target, "description").trim();
   const long = text.length > LONG_DESCRIPTION || text.split("\n").length > 14;
   return (
-    <section aria-label="Target context" className="grid gap-2.5">
+    <section aria-label="Target context" className="grid min-w-0 grid-cols-1 gap-2.5">
       <SectionLabel>
         Context
         {item.target && (
-          <Ticket className="font-normal tracking-normal normal-case">
+          <Ticket className="truncate font-normal tracking-normal normal-case">
             {ticket(item.target)}
           </Ticket>
         )}
@@ -347,7 +349,7 @@ function LatestDiscussion({
   const latest = discussion.data?.latest ?? [];
   const shown = all ? latest : latest.slice(0, 2);
   return (
-    <section aria-label="Latest discussion" className="grid gap-2.5">
+    <section aria-label="Latest discussion" className="grid min-w-0 grid-cols-1 gap-2.5">
       <div className="flex items-center gap-2">
         <SectionLabel>
           <MessageSquareText />
@@ -390,9 +392,9 @@ function LatestDiscussion({
         </p>
       )}
       {shown.length > 0 && (
-        <ol className="grid gap-3">
+        <ol className="grid min-w-0 grid-cols-1 gap-3">
           {shown.map(({ comment, thread }) => (
-            <li key={comment.id} className="grid gap-1.5 rounded-lg border border-border bg-card px-3.5 py-3">
+            <li key={comment.id} className="grid min-w-0 grid-cols-1 gap-1.5 rounded-lg border border-border bg-card px-3.5 py-3">
               <div className="flex min-w-0 items-center gap-2 text-xs text-muted-foreground">
                 <Avatar node={graph.byId.get(comment.created_by ?? "")} />
                 <span className="font-medium text-foreground">
@@ -451,8 +453,8 @@ function AuditTrail({
           )}
         </span>
       </CollapsibleTrigger>
-      <CollapsibleContent className="grid gap-3 pt-2 pb-1">
-        <dl className="grid grid-cols-[max-content_1fr] gap-x-4 gap-y-1.5 text-[13px]">
+      <CollapsibleContent className="grid min-w-0 grid-cols-1 gap-3 pt-2 pb-1">
+        <dl className="grid grid-cols-[max-content_minmax(0,1fr)] gap-x-4 gap-y-1.5 text-[13px]">
           <dt className="text-muted-foreground">Policy</dt>
           <dd className="font-mono text-[12.5px] text-subtle-foreground">{field(n, "policy_key")}</dd>
           <dt className="text-muted-foreground">Epoch</dt>
@@ -518,6 +520,7 @@ export default function DecisionReader({
   layout,
   onRecorded,
   onSkip,
+  barRef,
   onNotice,
 }: ReaderProps) {
   const { client, graph, session, inspect, stepUp, refresh } = useWork();
@@ -775,16 +778,10 @@ export default function DecisionReader({
     </Callout>
   ) : null;
 
-  const primaryLabel = schema
-    ? summary
-      ? "Confirm: " + summary
-      : "Confirm response"
-    : "Approve";
-
   return (
     <article
       aria-label={item.subject}
-      className={cn("flex min-h-full min-w-0 flex-col motion-safe:animate-fade-in", focus ? "" : "mx-auto w-full max-w-[780px]")}
+      className={cn("flex min-h-full min-w-0 flex-col wrap-anywhere motion-safe:animate-fade-in", focus ? "" : "mx-auto w-full max-w-[780px]")}
     >
       <div className={cn("grid min-w-0 grid-cols-1 gap-6", focus ? "px-4 pt-4 pb-6" : "px-8 pt-7 pb-8")}>
         {closedBanner}
@@ -802,11 +799,11 @@ export default function DecisionReader({
         <header className="grid min-w-0 grid-cols-1 gap-3">
           <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1.5 text-xs text-muted-foreground">
             {item.project && (
-              <Badge tone="project">{nameOf(item.project)}</Badge>
+              <Badge tone="project"><span className="truncate">{nameOf(item.project)}</span></Badge>
             )}
             {item.priority !== undefined && <PriorityPill priority={item.priority} />}
-            {item.targetState && <StateBadge state={item.targetState} />}
-            {target && <Ticket>{ticket(target)}</Ticket>}
+            {item.targetState && <StateBadge state={item.targetState} className="whitespace-normal" />}
+            {target && <Ticket className="max-w-full truncate">{ticket(target)}</Ticket>}
             {item.blocking > 0 && (
               <Badge tone="warning">
                 Blocks {item.blocking} task{item.blocking === 1 ? "" : "s"}
@@ -828,8 +825,8 @@ export default function DecisionReader({
             {item.subject}
           </h2>
           {item.prompt && (
-            <div className="grid gap-1.5 rounded-lg border border-border border-l-2 border-l-attention bg-card px-4 py-3">
-              <div className="flex items-center justify-between gap-2">
+            <div className="grid min-w-0 grid-cols-1 gap-1.5 rounded-lg border border-border border-l-2 border-l-attention bg-card px-4 py-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
                 <span className="flex items-center gap-1.5 text-[11px] font-semibold tracking-[0.06em] text-muted-foreground uppercase">
                   <Bot className="size-3.5" />
                   Decision brief
@@ -847,7 +844,7 @@ export default function DecisionReader({
         <LatestDiscussion discussion={discussion} />
 
         {!readOnly && (
-          <section aria-label="Your decision" className="grid gap-5" onPaste={busy ? undefined : files.paste}>
+          <section aria-label="Your decision" className="grid min-w-0 grid-cols-1 gap-5" onPaste={busy ? undefined : files.paste}>
             <SectionLabel>
               <ShieldCheck />
               Your decision
@@ -921,7 +918,7 @@ export default function DecisionReader({
         )}
 
         {askOpen && target && (
-          <section aria-label="Ask agent" onPaste={askBusy ? undefined : askFiles.paste} className="grid gap-2 rounded-lg border border-border bg-card p-3.5">
+          <section aria-label="Ask agent" onPaste={askBusy ? undefined : askFiles.paste} className="grid min-w-0 grid-cols-1 gap-2 rounded-lg border border-border bg-card p-3.5">
             <FieldHead
               label={"Ask " + agentName}
               htmlFor={n.id + "-ask"}
@@ -965,6 +962,7 @@ export default function DecisionReader({
 
       {/* The decision bar: errors live here, next to the button that caused them. */}
       <div
+        ref={barRef}
         className={cn(
           "sticky bottom-0 z-10 mt-auto border-t border-border bg-background/95 backdrop-blur-md supports-[backdrop-filter]:bg-background/85",
           focus
@@ -1003,7 +1001,7 @@ export default function DecisionReader({
           </p>
         )}
         {veto && (
-          <div className="mb-2.5 grid gap-2" onPaste={busy ? undefined : files.paste}>
+          <div className="mb-2.5 grid min-w-0 grid-cols-1 gap-2" onPaste={busy ? undefined : files.paste}>
             <FieldHead label="Reason for veto" required htmlFor={n.id + "-veto"} />
             <Textarea
               id={n.id + "-veto"}
@@ -1018,8 +1016,8 @@ export default function DecisionReader({
             <QuickFill options={VETO_NOTES} onPick={setVetoNote} disabled={busy} />
           </div>
         )}
-        <div className={cn("flex gap-2", focus ? "flex-col" : "items-center")}>
-          <div className={cn("flex gap-1", focus ? "grid grid-cols-3" : "")}>
+        <div className={cn("flex min-w-0 gap-2", focus ? "flex-col" : "flex-wrap items-center")}>
+          <div className={cn("min-w-0 gap-1", focus ? "grid grid-cols-3 [&>button]:px-1" : "flex flex-wrap")}>
             <Button
               variant="ghost"
               size={focus ? "touch" : "sm"}
@@ -1045,7 +1043,7 @@ export default function DecisionReader({
             </Button>
           </div>
           {!readOnly && (
-            <div className={cn("flex items-center gap-2", focus ? "" : "ml-auto")}>
+            <div className={cn("flex min-w-0 max-w-full items-center gap-2", !focus && "ml-auto flex-wrap")}>
               {item.presence && !focus && (
                 <span className="mr-1 inline-flex items-center gap-1 text-xs text-muted-foreground">
                   <Fingerprint className="size-3.5" />
@@ -1097,16 +1095,18 @@ export default function DecisionReader({
                       </DropdownMenuItem>
                     </DropdownMenuContent>
                   </DropdownMenu>
-                  <Button
-                    size={focus ? "touch" : "default"}
-                    className={cn("min-w-0", focus ? "flex-1" : "max-w-[380px]")}
-                    title={primaryLabel}
+                  <DecisionConfirm
+                    summary={summary}
+                    response={formatResponse(payload?.payload, schema)}
+                    note={note.trim()}
+                    files={files.files.map(({ file }) => file.name)}
+                    recipient={delivery.recipient}
+                    presence={item.presence}
+                    focus={focus}
+                    saving={saving === "approve"}
                     disabled={busy || !files.ready || missing.length > 0}
-                    onClick={() => submit("approve")}
-                  >
-                    {saving === "approve" ? <LoaderCircle className="animate-spin" /> : item.presence ? <Fingerprint /> : <ShieldCheck />}
-                    <span className="truncate">{saving === "approve" ? "Saving…" : primaryLabel}</span>
-                  </Button>
+                    onConfirm={() => submit("approve")}
+                  />
                 </>
               ) : (
                 <>

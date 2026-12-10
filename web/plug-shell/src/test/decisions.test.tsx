@@ -298,6 +298,70 @@ describe("Decisions view", () => {
     );
   });
 
+  it("reviews the full response, files, note and selected recipient before confirming a long choice", async () => {
+    const w = await demoWork({ plugins: ["paseo.bridge"] });
+    const choice = "Retire idle Production & Staging caches after the final snapshot";
+    const schema = responseSchema(w.graph.byId.get("redis")!)!;
+    schema.properties!.action["x-options"]![0].label = choice;
+    const prefix = "Coordinator ".repeat(12);
+    const agents = ["east", "west"].map((id) => ({
+      id, shortId: id, workspaceTitle: "Cache", name: prefix + id, status: "idle", cwd: "/cache", provider: "gemini",
+    }));
+    vi.spyOn(w.client, "paseoRoute").mockResolvedValue({
+      available: true, live_agents: agents, deliveries: [],
+      resolution: { status: "unbound", source: "none", fallback_used: false, reason: "" },
+    });
+    vi.spyOn(w.client, "upload").mockResolvedValue({ digest: "a".repeat(64), size_bytes: 1 });
+    const command = vi.spyOn(w.client, "command");
+    const send = vi.spyOn(w.client, "paseoDeliver");
+    renderWork(w, <Decisions />);
+    const r = await reader(REDIS);
+    const select = await within(r).findByRole("combobox", { name: "Notify on action:" });
+    const labels = within(select).getAllByRole("option").slice(1).map(o => o.textContent);
+    expect(labels).toEqual(agents.map(a => `Cache · ${prefix.slice(0, 59)}… [${a.id}] · idle (gemini)`));
+    fireEvent.change(select, { target: { value: "west" } });
+    fireEvent.click(within(r).getByRole("radio", { name: new RegExp(choice) }));
+    fireEvent.click(within(r).getByRole("button", { name: "Ops" }));
+    fireEvent.click(within(r).getByRole("button", { name: "Add note" }));
+    const note = within(r).getByLabelText("Note (optional)");
+    fireEvent.change(note, { target: { value: "Snapshot verified" } });
+    fireEvent.paste(note, { clipboardData: { files: [new File(["x"], "cache.log")] } });
+    const review = within(r).getByRole("button", { name: "Review & confirm" }) as HTMLButtonElement;
+    await waitFor(() => expect(review.disabled).toBe(false));
+    fireEvent.click(review);
+    const dialog = within(await screen.findByRole("dialog", { name: "Review your decision" }));
+    expect(dialog.getByText(`Mitigation: ${choice} · Notify: Ops`)).toBeTruthy();
+    expect(dialog.getByText("Snapshot verified")).toBeTruthy();
+    expect(dialog.getByText("cache.log")).toBeTruthy();
+    expect(dialog.getByText(agents[1].name + " [west] (Cache)")).toBeTruthy();
+    fireEvent.click(dialog.getByRole("button", { name: "Cancel" }));
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(command).not.toHaveBeenCalled();
+    fireEvent.click(review);
+    fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Confirm" }));
+    await reader(COOKIES);
+    expect(command.mock.calls.map(c => c[1])).toEqual(["artifact.attach", "obligation.attest"]);
+    expect(command.mock.calls[1][2]).toMatchObject({ response: { action: "xtrim", notify: ["ops"] }, note: "Snapshot verified" });
+    expect(send).toHaveBeenCalledWith(expect.objectContaining({ paseo_agent_id: "west" }));
+  });
+
+  it("keeps recent decision notices newest first and dismisses them individually", async () => {
+    renderWork(await demoWork(), <Decisions />);
+    const r = await reader(REDIS);
+    fireEvent.click(within(r).getByRole("radio", { name: /One-time XTRIM/ }));
+    fireEvent.click(within(r).getByRole("button", { name: "Confirm: One-time XTRIM" }));
+    await reader(COOKIES);
+    fireEvent.click(within(screen.getByRole("list", { name: "Needs you" })).getByRole("button", { name: /Ship navigation v2/ }));
+    fireEvent.click(within(await reader(NAV)).getByRole("button", { name: "Approve" }));
+    const list = within(await screen.findByRole("list", { name: "Notifications" }));
+    await waitFor(() => expect(list.getAllByRole("status").map(t => t.textContent)).toEqual([
+      "Recorded: Approve", "Recorded: One-time XTRIM",
+    ]));
+    fireEvent.click(list.getAllByRole("button", { name: "Dismiss notification" })[0]);
+    expect(list.getAllByRole("status")).toHaveLength(1);
+    expect(list.getByText("Recorded: One-time XTRIM")).toBeTruthy();
+  });
+
   it("splits closed-target decisions into a collapsed, read-only bucket", async () => {
     const w = await demoWork();
     renderWork(w, <Decisions />);

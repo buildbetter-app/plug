@@ -190,7 +190,7 @@ export function MultiChoiceChips({
               onChange(on ? value.filter((k) => k !== o.key) : [...value, o.key])
             }
             className={cn(
-              "inline-flex min-h-[40px] items-center gap-1.5 rounded-full border px-3.5 text-[14px] font-medium transition-[background-color,border-color] duration-150 disabled:opacity-50 desk:min-h-8 desk:text-[13px]",
+              "inline-flex min-h-[40px] max-w-full items-center gap-1.5 rounded-full border px-3.5 text-[14px] font-medium transition-[background-color,border-color] duration-150 disabled:opacity-50 desk:min-h-8 desk:text-[13px]",
               on
                 ? "border-primary bg-primary/10 text-foreground"
                 : "border-border bg-card text-subtle-foreground hover:border-border-strong hover:text-foreground",
@@ -199,13 +199,13 @@ export function MultiChoiceChips({
             <span
               aria-hidden
               className={cn(
-                "flex size-4 items-center justify-center rounded-[4px] border",
+                "flex size-4 shrink-0 items-center justify-center rounded-[4px] border",
                 on ? "border-primary bg-primary text-primary-foreground" : "border-border-strong",
               )}
             >
               {on && <Check className="size-3" strokeWidth={3} />}
             </span>
-            {o.label}
+            <span className="min-w-0 wrap-anywhere">{o.label}</span>
             {o.recommended && (
               <Badge tone="recommended" size="sm" className="ml-0.5">
                 Rec

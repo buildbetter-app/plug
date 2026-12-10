@@ -49,7 +49,7 @@ export function useEditorialExplanation(id: string, inline: boolean) {
           </Callout>
         )}
         {explain && (
-          <div className="grid gap-3 rounded-lg border border-border bg-card/80 px-4 py-3.5">
+          <div className="grid min-w-0 grid-cols-1 gap-3 rounded-lg border border-border bg-card/80 px-4 py-3.5">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <span className="flex items-center gap-1.5 text-[11px] font-semibold tracking-[0.06em] text-muted-foreground uppercase">
                 <Sparkles className="size-3.5 text-attention" />

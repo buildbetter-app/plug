@@ -45,7 +45,7 @@ import {
   SheetTitle,
 } from "../components/ui/sheet";
 import { Segmented } from "../components/ui/tabs";
-import { Toast, type ToastMessage } from "../components/ui/toast";
+import { ToastStack, type ToastMessage } from "../components/ui/toast";
 import type { PendingDelivery } from "../plugins/paseoBridge";
 import DecisionReader from "./DecisionReader";
 
@@ -191,6 +191,15 @@ export default function Decisions({
   const [priority, setPriority] = useState<PriorityFilter>("all");
   const [recorded, setRecorded] = useState<ReadonlyMap<string, number>>(() => new Map());
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
+  const [barHeight, setBarHeight] = useState(0);
+  const measureBar = useCallback((bar: HTMLDivElement | null) => {
+    if (!bar) return;
+    const measure = () => setBarHeight(bar.offsetHeight);
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(bar);
+    return () => observer.disconnect();
+  }, []);
   const nextToastId = useRef(0);
   const [listOpen, setListOpen] = useState(false);
   const [closedOpen, setClosedOpen] = useState(false);
@@ -279,7 +288,7 @@ export default function Decisions({
   const notice = useCallback((text: string, delivery?: PendingDelivery) => {
     const id = ++nextToastId.current;
     const pendingText = delivery ? text + " · Notifying " + delivery.recipient + " in Paseo…" : text;
-    setToasts((prev) => [...prev, { id, text: pendingText, pending: !!delivery }]);
+    setToasts((prev) => [{ id, text: pendingText, pending: !!delivery }, ...prev]);
     if (!delivery) return;
     const update = (message: ToastMessage) => setToasts((prev) => prev.map((t) => t.id === id ? message : t));
     const send = async () => {
@@ -486,6 +495,7 @@ export default function Decisions({
       key={selected.obligation.id}
       item={selected}
       layout={desktop ? "split" : "focus"}
+      barRef={measureBar}
       onRecorded={onRecorded}
       onNotice={notice}
       onSkip={navList.length > 1 || navIndex < 0 ? () => step(1) : undefined}
@@ -505,16 +515,11 @@ export default function Decisions({
     </div>
   );
 
-  const toastEl = (
-    <div className={cn("pointer-events-none fixed inset-x-0 z-[60] flex max-h-[40dvh] flex-col items-center gap-1 overflow-y-auto px-3",
-      desktop ? "bottom-20" : "bottom-[calc(10.5rem+var(--safe-bottom,env(safe-area-inset-bottom)))]")}>
-      {toasts.map((toast) => <Toast key={toast.id} toast={toast} onDismiss={dismissToast} />)}
-    </div>
-  );
+  const toastEl = <ToastStack toasts={toasts} barHeight={selected ? barHeight : 0} onDismiss={dismissToast} />;
 
   if (desktop)
     return (
-      <div className="flex h-full min-h-0">
+      <div className="relative flex h-full min-h-0">
         <aside aria-label="Decision queue" className="flex w-[380px] shrink-0 flex-col border-r border-border">
           <div className="border-b border-border p-3">{filters}</div>
           <div className="min-h-0 flex-1 overflow-y-auto">{queue}</div>
@@ -528,7 +533,7 @@ export default function Decisions({
 
   const position = index >= 0 ? `${index + 1} of ${visible.length}` : selected?.terminal ? "Closed" : `${visible.length} pending`;
   return (
-    <div className="flex h-full min-h-0 flex-col">
+    <div className="relative flex h-full min-h-0 flex-col">
       <div className="flex h-12 shrink-0 items-center gap-2 border-b border-border px-2">
         <Button variant="outline" size="sm" className="h-9" onClick={() => setListOpen(true)}>
           <ListFilter />

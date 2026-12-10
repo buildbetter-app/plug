@@ -18,6 +18,11 @@ const workspace = (agent: PaseoAgentInfo) =>
   agent.workspaceTitle || agent.cwd?.split("/").filter(Boolean).pop() || agent.workspaceId || "";
 const agentName = (agent: PaseoAgentInfo) => agent.name || agent.shortId || agent.id;
 
+function optionSegment(name: string) {
+  const chars = Array.from(name.trim());
+  return chars.length > 60 ? chars.slice(0, 59).join("") + "…" : chars.join("");
+}
+
 export function usePaseoDelivery(
   obligationId: string,
   targetId: string | undefined,
@@ -60,21 +65,24 @@ export function usePaseoDelivery(
   const agents = useMemo(() => [...(paseoRoute?.live_agents ?? [])].sort((a, b) =>
     workspace(a).localeCompare(workspace(b)) || agentName(a).localeCompare(agentName(b)) || a.id.localeCompare(b.id)
   ), [paseoRoute]);
-  // A workspace can itself have multiple coordinators with identical names.
-  const displayNames = useMemo(() => {
-    const key = (a: PaseoAgentInfo) => JSON.stringify([workspace(a), agentName(a)]);
+  // Shortening a label can also make two different names look identical.
+  const suffixes = useMemo(() => {
+    const key = (a: PaseoAgentInfo) => JSON.stringify([optionSegment(workspace(a)), optionSegment(agentName(a))]);
     const counts = new Map<string, number>();
     for (const a of agents) counts.set(key(a), (counts.get(key(a)) ?? 0) + 1);
     return new Map(agents.map((a) => [
-      a.id, counts.get(key(a))! > 1 ? `${agentName(a)} [${a.shortId || a.id}]` : agentName(a),
+      a.id, counts.get(key(a))! > 1 ? ` [${a.shortId || a.id}]` : "",
     ]));
   }, [agents]);
+  const displayName = (a: PaseoAgentInfo, name = agentName(a)) => name + (suffixes.get(a.id) ?? "");
+  const title = selectedPaseoAgent && workspace(selectedPaseoAgent);
+  const recipient = installed && targetId && selectedPaseoAgent
+    ? displayName(selectedPaseoAgent) + (title ? ` (${title})` : "")
+    : undefined;
   function deliveryFor(
     action: Pick<PaseoDeliverPayload, "event_kind" | "decision_label" | "response" | "note" | "question">,
   ): PendingDelivery | undefined {
-    if (!installed || !selectedPaseoAgent || !targetId) return;
-    const title = workspace(selectedPaseoAgent);
-    const recipient = displayNames.get(selectedPaseoAgent.id) + (title ? ` (${title})` : "");
+    if (!recipient || !selectedPaseoAgent || !targetId) return;
     const payload = {
       ...action,
       paseo_agent_id: selectedPaseoAgent.id,
@@ -100,29 +108,27 @@ export function usePaseoDelivery(
       },
     };
   }
+  const offline = preferred?.status === "unreachable";
+  const statusLabel = selectedPaseoAgent
+    ? "Will notify " + [displayName(selectedPaseoAgent), workspace(selectedPaseoAgent)].filter(Boolean).join(" · ")
+    : offline
+      ? "Bound agent offline (" + [preferred.agent_name, preferred.workspace_title].filter(Boolean).join(" · ") + ")"
+      : "Plug only — no Paseo agent selected";
   const panel = installed && paseoRoute && (
     <section
       aria-label="Paseo agent routing"
-      className="grid gap-2.5 rounded-lg border border-border bg-card px-3.5 py-3"
+      className="grid min-w-0 grid-cols-1 gap-2.5 overflow-hidden rounded-lg border border-border bg-card px-3.5 py-3"
     >
-      <div className="flex flex-wrap items-center gap-2">
+      <div className="flex min-w-0 flex-wrap items-center gap-2">
         <span className="flex items-center gap-1.5 text-[11px] font-semibold tracking-[0.06em] text-muted-foreground uppercase">
           <Radio className="size-3.5" />
           Paseo delivery
         </span>
-        {selectedPaseoAgent ? (
-          <Badge tone="success" size="sm">
-            Will notify {[displayNames.get(selectedPaseoAgent.id), workspace(selectedPaseoAgent)].filter(Boolean).join(" · ")}
+        <div className="flex min-w-0 flex-1">
+          <Badge tone={selectedPaseoAgent ? "success" : offline ? "warning" : "outline"} size="sm" title={statusLabel}>
+            <span className="max-w-full truncate">{statusLabel}</span>
           </Badge>
-        ) : paseoRoute.resolution.status === "unreachable" ? (
-          <Badge tone="warning" size="sm">
-            Bound agent offline ({[paseoRoute.resolution.agent_name, paseoRoute.resolution.workspace_title].filter(Boolean).join(" · ")})
-          </Badge>
-        ) : (
-          <Badge tone="outline" size="sm">
-            Plug only — no Paseo agent selected
-          </Badge>
-        )}
+        </div>
         <Button
           variant="ghost"
           size="icon-sm"
@@ -135,7 +141,7 @@ export function usePaseoDelivery(
         </Button>
       </div>
       {paseoRoute.available ? (
-        <div className="flex flex-wrap items-center gap-2 text-[13px]">
+        <div className="grid w-full min-w-0 max-w-full grid-cols-1 items-center gap-2 text-[13px] desk:grid-cols-[auto_minmax(0,1fr)]">
           <label htmlFor={obligationId + "-paseo-target"} className="text-muted-foreground">
             Notify on action:
           </label>
@@ -145,12 +151,12 @@ export function usePaseoDelivery(
             onChange={(e) => {
               setManualSelection(e.target.value);
             }}
-            className="min-w-0 flex-1 rounded-md border border-border bg-background px-2.5 py-1.5 text-[13px] text-foreground focus:border-ring focus:outline-none"
+            className="w-full min-w-0 max-w-full truncate rounded-md border border-border bg-background px-2.5 py-1.5 text-[13px] text-foreground focus:border-ring focus:outline-none"
           >
             <option value="">Record in Plug only (don't message Paseo)</option>
             {agents.map((a) => (
               <option key={a.id} value={a.id}>
-                {[workspace(a), displayNames.get(a.id), a.status].filter(Boolean).join(" · ") + (a.provider ? " (" + a.provider + ")" : "")}
+                {[optionSegment(workspace(a)), displayName(a, optionSegment(agentName(a))), a.status].filter(Boolean).join(" · ") + (a.provider ? " (" + a.provider + ")" : "")}
               </option>
             ))}
           </select>
@@ -166,7 +172,7 @@ export function usePaseoDelivery(
           Clicking {readOnly ? "Ask agent" : "Confirm, Veto, or Ask agent"} will queue a live
           message to{" "}
           <span className="font-medium text-foreground">
-            {displayNames.get(selectedPaseoAgent.id)}
+            {displayName(selectedPaseoAgent)}
           </span>{" "}
           in Paseo (
           {workspace(selectedPaseoAgent) || selectedPaseoAgent.shortId}).
@@ -175,7 +181,7 @@ export function usePaseoDelivery(
         <p className="text-[12px] text-muted-foreground">{paseoRoute.resolution.reason}</p>
       )}
       {receipts.length > 0 && (
-        <ul className="grid gap-1 border-t border-border/70 pt-2 text-[12px]">
+        <ul className="grid min-w-0 grid-cols-1 gap-1 border-t border-border/70 pt-2 text-[12px]">
           {receipts.slice(0, 3).map((r) => (
             <li key={r.id} className="flex flex-wrap items-center gap-1.5 text-subtle-foreground">
               {r.status === "sent" ? (
@@ -193,5 +199,5 @@ export function usePaseoDelivery(
       )}
     </section>
   );
-  return { panel, deliveryFor };
+  return { panel, recipient, deliveryFor };
 }
