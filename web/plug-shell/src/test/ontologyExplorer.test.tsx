@@ -177,3 +177,39 @@ it("opens on specific incoming rules when only wildcard rules point out", async 
     screen.getByText("Relationships for any target type", { exact: false }),
   ).toBeTruthy();
 });
+
+it("names both roles in an asymmetric relationship between two records of the same type", async () => {
+  const w = await demoWork();
+  w.graph.ontology = {
+    ...fixture,
+    edge_types: {
+      replaces: {
+        from_types: ["event"],
+        to_types: ["event"],
+        on_delete_to: "restrict",
+      },
+    },
+  };
+  for (const direction of ["from", "to"] as const) {
+    const view = renderWork(
+      w,
+      <Explorer
+        selected="event"
+        direction={direction}
+        onOverview={vi.fn()}
+        onDirection={vi.fn()}
+        onSelect={vi.fn()}
+      />,
+    );
+    fireEvent.click(screen.getByText("Connection details"));
+    expect(
+      screen.getByText("Deleting the source Event removes this connection."),
+    ).toBeTruthy();
+    expect(
+      screen.getByText(
+        "Deleting the target Event is blocked while this connection exists.",
+      ),
+    ).toBeTruthy();
+    view.unmount();
+  }
+});

@@ -136,8 +136,8 @@ function Connections({
       row.types.length === 1 && !row.external && !row.any
         ? typeLabel(ontology, row.types[0])
         : null;
-    const source = incoming ? (peer ?? "source record") : name;
-    const target = incoming ? name : (peer ?? "local target record");
+    const source = incoming ? (peer ?? "record") : name;
+    const target = incoming ? name : (peer ?? "record");
     const oppositeLimit = incoming ? row.edge.max_out : row.edge.max_in;
     const detailLabel =
       oppositeLimit != null
@@ -187,12 +187,12 @@ function Connections({
               incoming
             </p>
             <p>
-              Deleting the {source}{" "}
-              {deletionText(row.edge.on_delete_from, target)}.
+              Deleting the source {source}{" "}
+              {deletionText(row.edge.on_delete_from, "local target " + target)}.
             </p>
             <p>
-              Deleting the {target}{" "}
-              {deletionText(row.edge.on_delete_to, source)}.
+              Deleting the target {target}{" "}
+              {deletionText(row.edge.on_delete_to, "source " + source)}.
             </p>
             {row.edge.acyclic && (
               <p>Cycles are prohibited for this relationship.</p>
