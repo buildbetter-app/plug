@@ -11,16 +11,16 @@ use plug_model::{
 };
 use plug_plugin_api::{
     ActionAvailability, ActorContext, AuthenticationPlugin, AuthenticationRequest,
-    AuthorizationAction, AuthorizationPlugin, AuthorizationResource, Clock, CommitBatch,
-    GraphPlugin, HookPlugin, IdempotencyRecord, IndexEntry, MutationPhaseCtx, NodeIdAllocationCtx,
-    NodeMutationDiff, PluginCommand, PluginIntent, PluginStateOp, QueryPredicate, StorageDriver,
+    AuthorizationAction, AuthorizationPlugin, AuthorizationRequest, AuthorizationResource, Clock,
+    CommitBatch, GraphPlugin, HookPlugin, IdempotencyRecord, IndexEntry, MutationPhaseCtx,
+    NodeIdAllocationCtx, NodeMutationDiff, PluginCommand, PluginIntent, PluginStateOp, QueryPredicate, StorageDriver,
     StorageReader, SystemClock, ValidationPhaseCtx,
 };
 use tokio::sync::Mutex as AsyncMutex;
 
 use crate::auth::{
-    filter_authorized_read_edges, filter_authorized_read_nodes, run_authentication_chain,
-    run_authorization_chain,
+    AuthorizationPhase, authorize_phase, filter_authorized_read_edges, filter_authorized_read_nodes,
+    run_authentication_chain, run_authorization_chain,
 };
 use crate::compiler::CompiledOntology;
 use crate::limits::*;
@@ -1257,15 +1257,17 @@ impl Kernel {
                 Op::PatchEdge { .. } => AuthorizationAction::PatchEdge,
                 Op::UnlinkEdge { .. } => AuthorizationAction::UnlinkEdge,
             };
-            run_authorization_chain(
+            authorize_phase(
                 &self.authorization_plugins,
-                space_id,
-                actor,
-                action,
-                AuthorizationResource::Space,
-                reader.as_ref(),
+                &AuthorizationRequest {
+                    space_id,
+                    actor,
+                    action,
+                    resource: AuthorizationResource::Space,
+                    reader: reader.as_ref(),
+                },
                 now_ms,
-                false,
+                AuthorizationPhase::ExternalPrecheck,
             )
             .await?;
         }

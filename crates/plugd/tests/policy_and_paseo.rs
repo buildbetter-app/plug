@@ -133,6 +133,158 @@ async fn success(request: reqwest::RequestBuilder) -> Value {
     envelope["result"].clone()
 }
 
+fn authenticated_client(token: &str) -> reqwest::Client {
+    use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue};
+
+    let mut bearer = HeaderValue::from_str(&format!("Bearer {}", token.trim())).unwrap();
+    bearer.set_sensitive(true);
+    let mut headers = HeaderMap::new();
+    headers.insert(AUTHORIZATION, bearer);
+    reqwest::Client::builder()
+        .default_headers(headers)
+        .build()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn buildbetter_agents_can_discuss_work_with_editorial_guard_registered() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("ontology.json"),
+        include_bytes!("../../../ontologies/buildbetter-v2.json"),
+    )
+    .unwrap();
+    let (daemon, base) = launch(
+        dir.path(),
+        &[
+            "--policy-mode",
+            "disabled",
+            "--no-paseo",
+            "--no-subscriptions",
+        ],
+    )
+    .await;
+    let admin = authenticated_client(&fs::read_to_string(dir.path().join("admin.key")).unwrap());
+    let mut f = Fixture {
+        _daemon: daemon,
+        base,
+        client: admin.clone(),
+    };
+    let plugins: Value = f
+        .client
+        .get(f.url("plugins"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        plugins["plugins"],
+        json!(["editorial.guard", "plug.skills"])
+    );
+
+    fn link(from: &Value, kind: &str, to: &Value) -> Value {
+        json!({"op":"link_edge","from":from,"kind":kind,"to":{"kind":"local","value":to}})
+    }
+
+    let task = |title: &str| json!({"title":title,"priority":2,"kind":"task","labels":[]});
+    let outside = f.create_node("task", task("Outside project")).await;
+    for (name, role) in [
+        ("coordinator", "coordinator"),
+        ("project-manager", "worker"),
+        ("worker", "worker"),
+    ] {
+        f.client = admin.clone();
+        let agent = f
+            .create_node("agent", json!({"name":name,"role":role,"active":true}))
+            .await;
+        let project = f.create_node("project", json!({"name":name})).await;
+        let target = f.create_node("task", task("Discussion target")).await;
+        f.rpc(
+            "tx.apply",
+            json!({"changeset":{"ops":[link(&target, "in_project", &project)]}}),
+        )
+        .await;
+        if name == "project-manager" {
+            f.rpc(
+                "tx.apply",
+                json!({"changeset":{"ops":[link(&project, "agent_manager", &agent)]}}),
+            )
+            .await;
+        }
+        let credential = f
+            .rpc(
+                "auth.api_key.mint",
+                json!({"actor_id":format!("key:{name}"),"principal_node_id":agent}),
+            )
+            .await;
+        f.client = authenticated_client(credential["token"].as_str().unwrap());
+
+        let opened = success(f.command(
+            "std.threads",
+            "thread.open",
+            json!({"target_id":target,"initial_body":"Opening"}),
+        ))
+        .await;
+        let thread = &opened["results"][0]["node_id"];
+        let reply = success(f.command(
+            "std.threads",
+            "thread.reply",
+            json!({"thread_id":thread,"body":"Reply"}),
+        ))
+        .await;
+        let comment = &reply["results"][0]["node_id"];
+        let membership = f
+            .rpc(
+                "edge.list",
+                json!({"direction":"out","node_id":comment,"kind":"in_thread"}),
+            )
+            .await;
+        assert_eq!(membership["edges"][0]["to"]["value"], *thread);
+
+        if name != "worker" {
+            f.rpc("tx.apply", json!({"changeset":{"ops":[
+                {"op":"create_node","temp_key":"$other","node_type":"task","fields":task("Dependency")},
+                link(&json!("$other"), "in_project", &project),
+                link(&target, "blocks", &json!("$other")),
+                {"op":"create_node","temp_key":"$comment","node_type":"comment","fields":{"body":"Direct","thread_id":thread}},
+                link(&json!("$comment"), "in_thread", thread)
+            ]}})).await;
+        }
+
+        let denied: Value = f
+            .request(
+                "tx.apply",
+                json!({"changeset":{"ops":[
+                    {"op":"patch_node","target":agent,"fields":{"name":"Unauthorized rename"}}
+                ]}}),
+            )
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            denied["error"]["data"]["code"], "forbidden",
+            "{name}: {denied}"
+        );
+
+        if name == "project-manager" {
+            let denied: Value = f
+                .command("std.threads", "thread.open", json!({"target_id":outside}))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            assert_eq!(denied["error"]["data"]["code"], "forbidden", "{denied}");
+        }
+    }
+}
+
 struct MockState {
     decision_calls: AtomicUsize,
     feedback_calls: AtomicUsize,

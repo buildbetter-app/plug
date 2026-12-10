@@ -1019,6 +1019,268 @@ impl AuthorizationPlugin for ExternalDenyCreateAuthorization {
     }
 }
 
+// Grants depend on both the action and the actual node or edge seen in Step 4.
+struct ResourceAuthorization;
+
+#[async_trait]
+impl AuthorizationPlugin for ResourceAuthorization {
+    fn id(&self) -> &str {
+        "test.resource"
+    }
+
+    async fn authorize(
+        &self,
+        req: &AuthorizationRequest<'_>,
+    ) -> Result<AuthorizationDecision, ApiError> {
+        assert_ne!(
+            req.actor.id.as_str(),
+            "system:vetoed",
+            "external veto must short-circuit"
+        );
+        let matches_resource = match (&req.action, &req.resource) {
+            (AuthorizationAction::SpaceAdmin, AuthorizationResource::Space) => true,
+            (
+                AuthorizationAction::CreateNode,
+                AuthorizationResource::NodeMutation {
+                    before: None,
+                    after: Some(node),
+                },
+            )
+            | (
+                AuthorizationAction::DeleteNode,
+                AuthorizationResource::NodeMutation {
+                    before: Some(node),
+                    after: None,
+                },
+            ) => node.node_type.as_str() == "box",
+            (
+                AuthorizationAction::PatchNode { changed_fields },
+                AuthorizationResource::NodeMutation {
+                    before: Some(old),
+                    after: Some(new),
+                },
+            ) => {
+                old.id == new.id
+                    && old.fields["label"] != new.fields["label"]
+                    && changed_fields.iter().any(|f| f == "label")
+            }
+            (
+                AuthorizationAction::LinkEdge
+                | AuthorizationAction::PatchEdge
+                | AuthorizationAction::UnlinkEdge,
+                AuthorizationResource::Edge(edge),
+            ) => edge.kind.as_str() == "relates",
+            _ => panic!("unexpected resource for {:?}", req.action),
+        };
+        Ok(
+            if matches_resource && req.actor.id.as_str() == "system:permitted" {
+                AuthorizationDecision::Allow
+            } else {
+                AuthorizationDecision::Abstain
+            },
+        )
+    }
+}
+
+struct ExternalAuthorization;
+
+#[async_trait]
+impl AuthorizationPlugin for ExternalAuthorization {
+    fn id(&self) -> &str {
+        "test.external"
+    }
+
+    fn is_in_process_safe(&self) -> bool {
+        false
+    }
+
+    async fn authorize(
+        &self,
+        req: &AuthorizationRequest<'_>,
+    ) -> Result<AuthorizationDecision, ApiError> {
+        assert!(matches!(req.resource, AuthorizationResource::Space));
+        Ok(match req.actor.id.as_str() {
+            "system:vetoed" => AuthorizationDecision::Deny {
+                reason: "external veto".into(),
+                policy_id: Some("veto".into()),
+            },
+            "system:externally-permitted" => AuthorizationDecision::Allow,
+            _ => AuthorizationDecision::Abstain,
+        })
+    }
+}
+
+fn create_box(label: &str) -> Op {
+    Op::CreateNode {
+        temp_key: None,
+        node_type: "box".into(),
+        fields: [("label".into(), label.into())].into_iter().collect(),
+    }
+}
+
+#[tokio::test]
+async fn mixed_mutations_require_resource_grants_and_respect_external_vetoes() {
+    let kernel = Kernel::new(
+        Arc::new(InMemoryStorageDriver::new()),
+        vec![],
+        vec![
+            Arc::new(ResourceAuthorization),
+            Arc::new(ExternalAuthorization),
+        ],
+        vec![],
+        vec![],
+    );
+    let space = SpaceId::parse("mixed-mutations").unwrap();
+    let permitted = ActorContext::system("permitted");
+    kernel
+        .create_space(&permitted, space.clone(), adversarial_ontology(), None)
+        .await
+        .unwrap();
+
+    let tx = ChangeSet {
+        ops: vec![create_box("veto")],
+        expect: vec![],
+    };
+    let mut vetoed = ActorContext::system("vetoed");
+    let err = kernel
+        .apply_tx(&vetoed, &space, tx.clone(), None, false)
+        .await
+        .unwrap_err();
+    assert_eq!(err.message, "external veto");
+    assert_eq!(err.details.unwrap()["policy_id"], "veto");
+    vetoed.caveats.allowed_actions = Some(vec![]);
+    let err = kernel
+        .apply_tx(&vetoed, &space, tx, None, false)
+        .await
+        .unwrap_err();
+    assert!(err.message.contains("caveats forbid action"));
+    assert!(
+        kernel
+            .get_space_meta(&space)
+            .await
+            .unwrap()
+            .unwrap()
+            .writer_holder
+            .is_none()
+    );
+
+    // Try each negative case before committing the permitted operation. Later ops
+    // use the node and edge actually created by the earlier commits.
+    async fn check(kernel: &Kernel, space: &SpaceId, op: Op) -> NodeId {
+        let tx = ChangeSet {
+            ops: vec![op],
+            expect: vec![],
+        };
+        for (actor, reason) in [
+            ("unpermitted", "default-deny"),
+            ("externally-permitted", "default-deny"),
+            ("vetoed", "external veto"),
+        ] {
+            let err = kernel
+                .apply_tx(&ActorContext::system(actor), space, tx.clone(), None, false)
+                .await
+                .unwrap_err();
+            assert_eq!(err.code, ErrorCode::Forbidden);
+            assert!(err.message.contains(reason), "{err}");
+        }
+        kernel
+            .apply_tx(&ActorContext::system("permitted"), space, tx, None, false)
+            .await
+            .unwrap()
+            .results[0]
+            .node_id
+            .unwrap()
+    }
+
+    let id = check(&kernel, &space, create_box("before")).await;
+    let from = NodeRef::Id(id);
+    let kind = EdgeKindKey::from("relates");
+    let to = EndpointInput::External("https://example.test".into());
+    check(
+        &kernel,
+        &space,
+        Op::PatchNode {
+            target: from.clone(),
+            fields: [("label".into(), "after".into())].into_iter().collect(),
+        },
+    )
+    .await;
+    check(
+        &kernel,
+        &space,
+        Op::LinkEdge {
+            from: from.clone(),
+            kind: kind.clone(),
+            to: to.clone(),
+            props: Default::default(),
+        },
+    )
+    .await;
+    check(
+        &kernel,
+        &space,
+        Op::PatchEdge {
+            from: from.clone(),
+            kind: kind.clone(),
+            to: to.clone(),
+            props: [("weight".into(), 1.into())].into_iter().collect(),
+        },
+    )
+    .await;
+    check(
+        &kernel,
+        &space,
+        Op::UnlinkEdge {
+            from: from.clone(),
+            kind,
+            to,
+        },
+    )
+    .await;
+    check(&kernel, &space, Op::DeleteNode { target: from }).await;
+}
+
+#[tokio::test]
+async fn external_only_mutations_require_an_allow_and_enforce_caveats() {
+    let kernel = Kernel::new(
+        Arc::new(InMemoryStorageDriver::new()),
+        vec![],
+        vec![Arc::new(ExternalAuthorization)],
+        vec![],
+        vec![],
+    );
+    let space = SpaceId::parse("external-only").unwrap();
+    let allowed = ActorContext::system("externally-permitted");
+    kernel
+        .create_space(&allowed, space.clone(), adversarial_ontology(), None)
+        .await
+        .unwrap();
+    let tx = ChangeSet {
+        ops: vec![create_box("new")],
+        expect: vec![],
+    };
+
+    let err = kernel
+        .apply_tx(&ActorContext::anonymous(), &space, tx.clone(), None, false)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::Forbidden);
+    assert!(err.message.contains("default-deny"));
+    let mut restricted = allowed.clone();
+    restricted.caveats.allowed_actions = Some(vec![]);
+    let err = kernel
+        .apply_tx(&restricted, &space, tx.clone(), None, false)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::Forbidden);
+    assert!(err.message.contains("caveats forbid action"));
+    let commit = kernel
+        .apply_tx(&allowed, &space, tx, None, false)
+        .await
+        .unwrap();
+    assert_eq!(commit.revision, Revision(1));
+}
+
 #[tokio::test]
 async fn authorization_deny_overrides_allow_default_deny_and_tier2_precheck() {
     let space = SpaceId::parse("adv-authorization-chain").unwrap();
