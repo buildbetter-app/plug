@@ -377,6 +377,7 @@ pub struct CelGraphPlugin;
 impl GraphPlugin for CelGraphPlugin {
     fn manifest(&self) -> GraphPluginManifest {
         GraphPluginManifest {
+            skills: Vec::new(),
             plugin_id: PLUGIN_ID.into(),
             traits: vec![],
             default_node_types: BTreeMap::new(),

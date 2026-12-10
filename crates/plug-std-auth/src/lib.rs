@@ -39,6 +39,7 @@ fn random_string<const N: usize>() -> Result<String, ApiError> {
 
 fn command_manifest(id: &str, commands: &[(&str, &str, Value)]) -> GraphPluginManifest {
     GraphPluginManifest {
+        skills: Vec::new(),
         plugin_id: PluginId::from(id),
         traits: vec![],
         default_node_types: Default::default(),

@@ -571,6 +571,27 @@ impl PluginExtension for PaseoBridge {
         PLUGIN_ID
     }
 
+    fn skills(
+        &self,
+        _ctx: &plug_net::PluginSkillContext<'_>,
+    ) -> Vec<plug_plugin_api::SkillFragment> {
+        let status = if self.is_configured() {
+            "Live responder lookup is configured."
+        } else {
+            "Live responder lookup is unavailable on this host."
+        };
+        let body = format!(
+            "{status} Use `plug plugin query paseo.bridge route --params '{{\"obligation_id\":\"ID\"}}'` to inspect the current responder. Reply in the Plug discussion or attest in Plug when eligible so the answer stays with the decision."
+        );
+        let mut f = plug_plugin_api::SkillFragment::new(
+            "paseo.bridge/routing",
+            "Route a decision to its responder",
+            &body,
+        );
+        f.extends = Some("std.obligations/decisions".into());
+        vec![f]
+    }
+
     async fn http(&self, ctx: PluginRequestContext<'_>) -> Result<Value, ApiError> {
         let path: Vec<_> = ctx.path.split('/').collect();
         match (ctx.method.as_str(), path.as_slice()) {

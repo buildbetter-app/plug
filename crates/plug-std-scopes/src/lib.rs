@@ -222,6 +222,7 @@ impl GraphPlugin for ScopesPlugin {
             ..plain.clone()
         };
         GraphPluginManifest {
+            skills: Vec::new(),
             plugin_id: PLUGIN_ID.into(),
             traits: vec![plain, scoped],
             commands: vec![],

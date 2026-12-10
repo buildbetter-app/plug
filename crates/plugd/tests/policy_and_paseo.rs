@@ -248,7 +248,27 @@ async fn two_stage_decision_gate_feedback_llm_explain_and_guide() {
         .json()
         .await
         .unwrap();
-    assert_eq!(plugins, json!({"plugins":["editorial.guard","plug.subscriptions"]}));
+    assert_eq!(
+        plugins,
+        json!({"plugins":["editorial.guard","plug.skills","plug.subscriptions"]})
+    );
+    let fragments = f
+        .rpc(
+            "plugin.query",
+            json!({"plugin_id":"plug.skills","name":"fragments","params":{}}),
+        )
+        .await;
+    let rows = fragments.as_array().unwrap();
+    assert!(rows.iter().any(|f| f["id"] == "editorial.guard/writing"));
+    assert!(!rows.iter().any(|f| f["id"] == "paseo.bridge/routing"));
+    let md = f
+        .client
+        .get(f.url("plugins/plug.skills/render?format=md"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(md.headers()["content-type"], "text/markdown; charset=utf-8");
+    assert!(md.text().await.unwrap().contains("plug_skill_digest:"));
 
     // 1. Policy guide returns active rubrics & never leaks API keys.
     let guide: Value = f
@@ -466,7 +486,25 @@ exit 1
         .json()
         .await
         .unwrap();
-    assert_eq!(plugins, json!({"plugins":["paseo.bridge"]}));
+    assert_eq!(plugins, json!({"plugins":["paseo.bridge","plug.skills"]}));
+    let fragments = f
+        .rpc(
+            "plugin.query",
+            json!({"plugin_id":"plug.skills","name":"fragments","params":{}}),
+        )
+        .await;
+    let rows = fragments.as_array().unwrap();
+    assert!(rows.iter().any(|f| f["id"] == "paseo.bridge/routing"));
+    assert!(!rows.iter().any(|f| f["id"] == "editorial.guard/writing"));
+    let md = f
+        .client
+        .get(f.url("plugins/plug.skills/render?format=md"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(md.headers()["content-type"], "text/markdown; charset=utf-8");
+    assert!(md.text().await.unwrap().contains("plug_skill_digest:"));
+
     assert_eq!(
         f.client
             .get(f.url("plugins/editorial.guard/guide"))

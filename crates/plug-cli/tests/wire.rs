@@ -996,3 +996,45 @@ async fn scoped_updates_patch_only_named_fields() {
         m.finish()[1].rpc("tx.apply",json!({"changeset":{"ops":[{"op":"patch_node","target":id,"fields":{(field):"Updated"}}]},"dry_run":false}));
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn skills_render_and_check_use_live_digest_and_audience() {
+    let available = || {
+        Reply::Raw(
+            200,
+            "application/json",
+            br#"{"plugins":["plug.skills"]}"#.to_vec(),
+        )
+    };
+    let hash = "a".repeat(64);
+    let md = format!("---\nplug_skill_digest: \"{hash}\"\naudience: \"manager\"\n---\n\n# Work\n");
+    let m = Mock::new(vec![
+        available(),
+        ok(json!(md)),
+        available(),
+        ok(json!(md)),
+        available(),
+        ok(json!({"skill_digest":hash})),
+        available(),
+        ok(json!({"skill_digest":"b".repeat(64)})),
+        Reply::Raw(200, "application/json", br#"{"plugins":[]}"#.to_vec()),
+    ])
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("SKILL.md");
+    let path = out.to_str().unwrap();
+    assert_eq!(m.output(&["skill", "render", "--audience", "manager"]), md);
+    m.output(&["skill", "render", "--audience", "manager", "--out", path]);
+    assert_eq!(std::fs::read_to_string(path).unwrap(), md);
+    assert_eq!(m.json(&["skill", "check", path])["matches"], true);
+    assert!(!m.run(&["skill", "check", path]).status.success());
+    let absent = m.run(&["skill", "show"]);
+    assert!(!absent.status.success());
+    assert!(
+        String::from_utf8(absent.stderr)
+            .unwrap()
+            .contains("plug.skills is not installed")
+    );
+    let calls = m.finish();
+    calls[5].rpc("plugin.query",json!({"plugin_id":"plug.skills","name":"render","params":{"audience":"manager","format":"json"}}));
+}

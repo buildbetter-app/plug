@@ -94,6 +94,7 @@ impl HookPlugin for SubscriptionsPlugin {
 impl GraphPlugin for SubscriptionsPlugin {
     fn manifest(&self) -> GraphPluginManifest {
         GraphPluginManifest {
+            skills: Vec::new(),
             plugin_id: ID.into(),
             traits: vec![],
             default_node_types: Default::default(),

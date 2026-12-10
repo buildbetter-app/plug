@@ -10,6 +10,7 @@ plug-std-surfaces = { path = "../plug-std-surfaces" }
 serde_json.workspace = true
 
 [dev-dependencies]
+plug-plugin-skills = { path = "../plug-plugin-skills" }
 base64 = "0.22"
 plug-kernel.workspace = true
 plug-plugin-api.workspace = true

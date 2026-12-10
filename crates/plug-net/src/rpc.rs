@@ -233,6 +233,7 @@ impl Server {
                     .ok_or_else(|| invalid("plugin query params must be an object"))?;
                 self.extension(&plugin_id)?
                     .query(PluginQueryContext {
+                        catalog: &self.catalog,
                         space_id: space,
                         actor,
                         kernel,

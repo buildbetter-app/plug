@@ -271,7 +271,7 @@ pub(super) fn assertion(headers: &HeaderMap) -> Result<Option<PresenceAssertion>
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(super) enum Login {
     Token(String),
     Passkey {
@@ -303,8 +303,9 @@ struct Ticket {
     space: SpaceId,
     expires: i64,
 }
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
 struct Session {
+    space: SpaceId,
     login: Login,
     actor: ActorId,
     expires: i64,
@@ -312,15 +313,149 @@ struct Session {
 pub(super) struct Sessions {
     key: hmac::Key,
     active: Mutex<HashMap<String, Session>>,
+    store: Option<SessionStore>,
 }
+#[derive(Serialize, Deserialize)]
+struct StoredSessions {
+    key: String,
+    active: HashMap<String, Session>,
+}
+
+struct SessionStore {
+    path: PathBuf,
+    encoded_key: String,
+    // Hold a stable inode across atomic replacements of the data file.
+    _lock: std::fs::File,
+}
+
+fn store_error() -> ApiError {
+    ApiError::new(
+        ErrorCode::InternalError,
+        "cannot access private session store",
+    )
+}
+
+impl SessionStore {
+    fn parent(&self) -> &std::path::Path {
+        self.path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(std::path::Path::new("."))
+    }
+
+    fn write(&self, active: &HashMap<String, Session>) -> Result<(), ApiError> {
+        #[derive(Serialize)]
+        struct Snapshot<'a> {
+            key: &'a str,
+            active: &'a HashMap<String, Session>,
+        }
+        let file = tempfile::NamedTempFile::new_in(self.parent()).map_err(|_| store_error())?;
+        serde_json::to_writer(
+            file.as_file(),
+            &Snapshot {
+                key: &self.encoded_key,
+                active,
+            },
+        )
+        .map_err(|_| store_error())?;
+        file.as_file().sync_all().map_err(|_| store_error())?;
+        file.persist(&self.path).map_err(|_| store_error())?;
+        Ok(())
+    }
+
+    fn sync_directory(&self) -> Result<(), ApiError> {
+        std::fs::File::open(self.parent())
+            .and_then(|d| d.sync_all())
+            .map_err(|_| store_error())
+    }
+}
+
 impl Sessions {
-    pub fn new() -> Result<Self, ApiError> {
+    pub fn new(path: Option<PathBuf>) -> Result<Self, ApiError> {
+        use std::fs::{File, OpenOptions};
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let mut active = HashMap::new();
+        let key;
+        let mut store = None;
+        if let Some(path) = path {
+            let mut lock_name = path.as_os_str().to_owned();
+            lock_name.push(".lock");
+            let lock = OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .mode(0o600)
+                .open(lock_name)
+                .map_err(|_| store_error())?;
+            lock.try_lock().map_err(|_| store_error())?;
+            let mut changed = true;
+            match File::open(&path) {
+                Ok(file) => {
+                    let meta = file.metadata().map_err(|_| store_error())?;
+                    if !meta.is_file() || meta.permissions().mode() & 0o777 != 0o600 {
+                        return Err(store_error());
+                    }
+                    let snapshot: StoredSessions =
+                        serde_json::from_reader(file).map_err(|_| store_error())?;
+                    if B64
+                        .decode(&snapshot.key)
+                        .map_or(true, |bytes| bytes.len() != 32)
+                    {
+                        return Err(store_error());
+                    }
+                    key = snapshot.key;
+                    active = snapshot.active;
+                    let count = active.len();
+                    let now = SystemClock.now_ms();
+                    active.retain(|_, s| s.expires > now);
+                    changed = count != active.len();
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    key = random::<32>()?;
+                }
+                Err(_) => return Err(store_error()),
+            }
+            let file = SessionStore {
+                path,
+                encoded_key: key.clone(),
+                _lock: lock,
+            };
+            if changed {
+                file.write(&active)?;
+                file.sync_directory()?;
+            }
+            store = Some(file);
+        } else {
+            key = random::<32>()?;
+        }
+        let bytes: [u8; 32] = B64
+            .decode(key)
+            .ok()
+            .and_then(|v| v.try_into().ok())
+            .ok_or_else(store_error)?;
         Ok(Self {
-            key: hmac::Key::generate(hmac::HMAC_SHA256, &SystemRandom::new()).map_err(|_| {
-                ApiError::new(ErrorCode::InternalError, "OS random source unavailable")
-            })?,
-            active: Mutex::default(),
+            key: hmac::Key::new(hmac::HMAC_SHA256, &bytes),
+            active: Mutex::new(active),
+            store,
         })
+    }
+
+    fn update(&self, change: impl FnOnce(&mut HashMap<String, Session>)) -> Result<(), ApiError> {
+        let mut active = self.active.lock().expect("sessions");
+        if let Some(store) = &self.store {
+            let mut next = active.clone();
+            let now = SystemClock.now_ms();
+            next.retain(|_, session| session.expires > now);
+            change(&mut next);
+            store.write(&next)?;
+            *active = next;
+            store.sync_directory()
+        } else {
+            let now = SystemClock.now_ms();
+            active.retain(|_, session| session.expires > now);
+            change(&mut active);
+            Ok(())
+        }
     }
     fn issue(
         &self,
@@ -341,16 +476,17 @@ impl Sessions {
         };
         let payload = B64.encode(json!(ticket).to_string());
         let tag = hmac::sign(&self.key, payload.as_bytes());
-        let mut active = self.active.lock().expect("sessions");
-        active.retain(|_, s| s.expires > now);
-        active.insert(
-            ticket.nonce,
-            Session {
-                login,
-                actor: actor.id.clone(),
-                expires,
-            },
-        );
+        self.update(|active| {
+            active.insert(
+                ticket.nonce,
+                Session {
+                    space: space.clone(),
+                    login,
+                    actor: actor.id.clone(),
+                    expires,
+                },
+            );
+        })?;
         Ok(format!("{payload}.{}", B64.encode(tag.as_ref())))
     }
     fn ticket(&self, space: &SpaceId, value: &str) -> Result<Ticket, ApiError> {
@@ -472,6 +608,9 @@ impl Server {
                 .get(&t.nonce)
                 .cloned()
                 .ok_or_else(unauth)?;
+            if session.space != *space || session.expires != t.expires {
+                return Err(unauth());
+            }
             let actor = session.login.authenticate(self, space, peer).await?;
             if actor.id != session.actor {
                 return Err(unauth());
@@ -616,11 +755,9 @@ pub(super) async fn logout(
     if let Some(v) = cookie(&h)?
         && let Ok(t) = app.sessions.ticket(&s, v)
     {
-        app.sessions
-            .active
-            .lock()
-            .expect("sessions")
-            .remove(&t.nonce);
+        app.sessions.update(|active| {
+            active.remove(&t.nonce);
+        })?;
     }
     Ok((
         [(
@@ -771,5 +908,52 @@ pub(super) async fn verify(
         Ok(app.session_response(&s, &actor, login, result)?)
     } else {
         Ok(Json(result).into_response())
+    }
+}
+
+#[cfg(test)]
+mod session_store_tests {
+    use super::*;
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    #[test]
+    fn startup_prunes_expired_sessions_and_refuses_a_second_writer() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sessions.json");
+        let store = Sessions::new(Some(path.clone())).unwrap();
+        assert!(Sessions::new(Some(path.clone())).is_err());
+        drop(store);
+        let mut snapshot: StoredSessions =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        snapshot.active.insert(
+            "expired".into(),
+            Session {
+                login: Login::Token("fixture".into()),
+                actor: ActorId::anonymous(),
+                space: SpaceId::parse("test").unwrap(),
+                expires: 0,
+            },
+        );
+        fs::write(&path, serde_json::to_vec(&snapshot).unwrap()).unwrap();
+        let reopened = Sessions::new(Some(path.clone())).unwrap();
+        assert!(reopened.active.lock().unwrap().is_empty());
+        let pruned: StoredSessions = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        assert!(pruned.active.is_empty());
+        assert!(pruned.key == snapshot.key);
+    }
+
+    #[test]
+    fn invalid_or_public_store_fails_closed_without_rotating() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sessions.json");
+        drop(Sessions::new(Some(path.clone())).unwrap());
+        let bytes = fs::read(&path).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(Sessions::new(Some(path.clone())).is_err());
+        assert!(fs::read(&path).unwrap() == bytes);
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::write(&path, b"{").unwrap();
+        assert!(Sessions::new(Some(path.clone())).is_err());
+        assert!(fs::read(path).unwrap() == b"{");
     }
 }

@@ -4,7 +4,9 @@ pub mod clock;
 pub mod expr;
 pub mod graph_plugin;
 pub mod hook;
+pub mod skill;
 pub mod storage;
+pub use skill::{SkillFragment, SkillRequires};
 
 pub use authentication::{
     ActorContext, AuthenticationOutcome, AuthenticationPlugin, AuthenticationRequest, TokenCaveats,

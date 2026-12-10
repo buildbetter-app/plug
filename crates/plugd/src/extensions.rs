@@ -50,6 +50,9 @@ impl DeliverySink for PaseoDeliverySink {
 
 #[derive(clap::Args)]
 pub(super) struct ExtensionOptions {
+    /// Disable the per-space skill catalog.
+    #[arg(long, env = "PLUG_NO_SKILLS")]
+    no_skills: bool,
     /// Path to Paseo CLI binary (auto-discovered on PATH / ~/.local/bin/paseo when omitted).
     #[arg(long, env = "PLUG_PASEO_BIN")]
     paseo_bin: Option<PathBuf>,
@@ -101,6 +104,10 @@ pub(super) struct ExtensionOptions {
 }
 impl ExtensionOptions {
     pub(super) fn mount(self, cfg: &mut Config) -> Result<(), Failure> {
+        if !self.no_skills {
+            cfg.plugin_extensions
+                .push(Arc::new(plug_plugin_skills::SkillsExtension));
+        }
         let mut sinks: Vec<Arc<dyn DeliverySink>> = vec![];
         if !self.no_paseo {
             let bridge = Arc::new(PaseoBridge::new(PaseoConfig {

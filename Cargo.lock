@@ -2182,6 +2182,7 @@ dependencies = [
  "plug-kernel",
  "plug-model",
  "plug-plugin-api",
+ "plug-plugin-skills",
  "plug-std",
  "plug-std-surfaces",
  "plug-store-sqlite",
@@ -2231,6 +2232,21 @@ dependencies = [
  "serde_json",
  "tokio",
  "ulid",
+]
+
+[[package]]
+name = "plug-plugin-skills"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "axum",
+ "hex",
+ "plug-model",
+ "plug-net",
+ "plug-plugin-api",
+ "serde",
+ "serde_json",
+ "sha2",
 ]
 
 [[package]]
@@ -2517,6 +2533,7 @@ dependencies = [
  "plug-plugin-api",
  "plug-plugin-editorial-guard",
  "plug-plugin-paseo",
+ "plug-plugin-skills",
  "plug-plugin-subscriptions",
  "plug-std",
  "plug-store-postgres",

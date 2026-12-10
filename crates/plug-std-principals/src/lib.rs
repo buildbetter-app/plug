@@ -287,6 +287,7 @@ impl GraphPlugin for PrincipalsPlugin {
             .map(|(name,desc,keys)|PluginCommandSpec{name:name.into(),description:desc.into(),
                 params_schema:json!({"type":"object","required":keys,"properties":keys.iter().map(|k|(*k,json!({"type":"string"}))).collect::<BTreeMap<_,_>>(),"additionalProperties":false})}).collect();
         GraphPluginManifest {
+            skills: Vec::new(),
             plugin_id: PLUGIN_ID.into(),
             traits: vec![trait_def],
             commands,

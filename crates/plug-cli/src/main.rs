@@ -2,6 +2,7 @@ mod args;
 mod commands;
 mod graph;
 mod output;
+mod skill;
 
 use args::Command;
 use clap::Parser;
@@ -84,7 +85,13 @@ impl Cli {
             }
             return Ok(());
         }
-        let value = commands::execute(&client, self.command, self.dry_run).await?;
+        let raw_skill = matches!(self.command, Command::Skill(_)) && !self.json;
+        let value = commands::execute(&client, self.command, self.dry_run, self.json).await?;
+        if raw_skill && let Some(md) = value.as_str() {
+            use std::io::Write;
+            std::io::stdout().lock().write_all(md.as_bytes())?;
+            return Ok(());
+        }
         output::print(&value, self.json)
     }
 }

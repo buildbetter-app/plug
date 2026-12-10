@@ -193,6 +193,7 @@ impl Fixture {
     async fn query(&self, role: &str, name: &str, p: Value) -> Value {
         self.plugin
             .query(PluginQueryContext {
+                catalog: &Default::default(),
                 kernel: &self.k,
                 actor: &self.actors[role],
                 space_id: &self.s,

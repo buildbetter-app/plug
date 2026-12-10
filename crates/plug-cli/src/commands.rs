@@ -425,7 +425,12 @@ impl LeaseOptions {
     }
 }
 
-pub async fn execute(client: &PlugClient, cmd: Command, dry: bool) -> Result<Value> {
+pub async fn execute(
+    client: &PlugClient,
+    cmd: Command,
+    dry: bool,
+    json_output: bool,
+) -> Result<Value> {
     match cmd {
         Command::Health => Ok(client.health().await?),
         Command::Whoami => Ok(client.whoami().await?),
@@ -553,6 +558,7 @@ pub async fn execute(client: &PlugClient, cmd: Command, dry: bool) -> Result<Val
             .await
         }
         Command::Obligation(cmd) => obligation(client, cmd, dry).await,
+        Command::Skill(cmd) => crate::skill::execute(client, cmd, json_output).await,
         Command::Subscription(cmd) => {
             const ID: &str = "plug.subscriptions";
             if !client.plugins().await?["plugins"]

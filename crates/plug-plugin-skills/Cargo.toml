@@ -1,0 +1,16 @@
+[package]
+name = "plug-plugin-skills"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+axum = "0.8"
+hex.workspace = true
+plug-model.workspace = true
+plug-net = { path = "../plug-net" }
+plug-plugin-api.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "0.10"

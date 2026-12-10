@@ -22,6 +22,7 @@ members = [
     "crates/plug-std",
     "crates/plug-ontology-bb",
     "crates/plug-net",
+    "crates/plug-plugin-skills",
     "crates/plug-plugin-paseo",
     "crates/plug-plugin-subscriptions",
     "crates/plug-plugin-editorial-guard",

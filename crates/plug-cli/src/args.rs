@@ -83,6 +83,9 @@ pub enum Command {
     /// Open obligations and record attestations.
     #[command(subcommand)]
     Obligation(Obligation),
+    /// Render and verify the skill contributed by this space.
+    #[command(subcommand)]
+    Skill(Skill),
     /// Discover extensions and run read-only plugin queries.
     #[command(subcommand)]
     Plugin(Plugin),
@@ -124,6 +127,21 @@ pub enum Command {
 
 fn parse_json(s: &str) -> Result<Value, String> {
     serde_json::from_str(s).map_err(|e| e.to_string())
+}
+#[derive(Subcommand)]
+pub enum Skill {
+    Render {
+        #[arg(long)]
+        out: Option<PathBuf>,
+        #[arg(long)]
+        audience: Option<String>,
+    },
+    Show {
+        id: Option<String>,
+    },
+    Check {
+        file: PathBuf,
+    },
 }
 #[derive(Subcommand)]
 pub enum Plugin {

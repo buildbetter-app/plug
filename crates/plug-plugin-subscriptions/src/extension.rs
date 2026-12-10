@@ -6,6 +6,24 @@ impl PluginExtension for SubscriptionsPlugin {
     fn plugin_id(&self) -> &str {
         ID
     }
+    fn skills(
+        &self,
+        ctx: &plug_net::PluginSkillContext<'_>,
+    ) -> Vec<plug_plugin_api::SkillFragment> {
+        let mut body = String::from(
+            "Inspect subscriptions with `plug subscription list`. Preview a matching rule with `plug subscription test`, then register it with `plug subscription subscribe --params JSON`. Read coalesced notifications with `plug subscription inbox` and acknowledge a notification with `plug subscription ack ID`.",
+        );
+        if let Ok(settings) = Settings::read(ctx.ontology) {
+            for rule in settings.implied {
+                body.push_str(&format!("\n\nThe space automatically routes **{}** notifications using the implied rule `{}`.", rule.rule.label, rule.rule.id));
+            }
+        }
+        vec![plug_plugin_api::SkillFragment::new(
+            "plug.subscriptions/notifications",
+            "Manage subscriptions and notifications",
+            &body,
+        )]
+    }
     fn start(&self, k: Arc<Kernel>, stop: watch::Receiver<bool>) {
         tokio::spawn(self.clone().run(k, stop));
     }
@@ -30,6 +48,7 @@ impl PluginExtension for SubscriptionsPlugin {
         match (post, name) {
             (false, "list" | "deliveries" | "inbox") | (true, "test") => {
                 self.query(PluginQueryContext {
+                    catalog: c.catalog,
                     kernel: c.kernel,
                     space_id: c.space_id,
                     actor: c.actor,

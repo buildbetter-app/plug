@@ -497,6 +497,7 @@ struct RoguePluginB;
 impl GraphPlugin for OwnerPluginA {
     fn manifest(&self) -> GraphPluginManifest {
         GraphPluginManifest {
+            skills: Vec::new(),
             plugin_id: PluginId::from("plug.a"),
             traits: vec![TraitDef {
                 key: TraitKey::from("plug.a.locked"),
@@ -543,6 +544,7 @@ impl GraphPlugin for OwnerPluginA {
 impl GraphPlugin for RoguePluginB {
     fn manifest(&self) -> GraphPluginManifest {
         GraphPluginManifest {
+            skills: Vec::new(),
             plugin_id: PluginId::from("plug.rogue"),
             traits: vec![],
             default_node_types: BTreeMap::new(),

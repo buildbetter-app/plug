@@ -78,3 +78,101 @@ async fn bootstrap_admin_is_private_durable_and_shutdown_drains_live_sse() {
     assert_eq!(body["result"]["actor"]["claims"]["admin"], true);
     shutdown(child, "-INT").await;
 }
+
+async fn verify_cookie(client: &Client, url: &str, cookie: &str, valid: bool) {
+    let base = format!("{url}/v1/spaces/daemon-test");
+    let me: Value = client
+        .get(format!("{base}/auth/me"))
+        .header("Cookie", cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(me["authenticated"], valid);
+    let response = client
+        .post(format!("{base}/rpc"))
+        .header("Cookie", cookie)
+        .header("Plug-RPC", "1")
+        .json(&json!({"jsonrpc":"2.0","id":1,"method":"auth.whoami","params":{}}))
+        .send()
+        .await
+        .unwrap();
+    if valid {
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.json::<Value>().await.unwrap()["result"]["actor"]["claims"]["admin"],
+            true
+        );
+    } else {
+        assert_eq!(
+            response.json::<Value>().await.unwrap()["error"]["data"]["code"],
+            "unauthenticated"
+        );
+    }
+}
+
+#[tokio::test]
+async fn cookie_survives_daemon_restart_and_logout_survives_next_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("ontology.json"),
+        r#"{"format":"plug.ontology/2","version":1}"#,
+    )
+    .unwrap();
+    let (child, url) = launch(dir.path(), &[]).await;
+    let client = Client::new();
+    let token = fs::read_to_string(dir.path().join("admin.key")).unwrap();
+    let login = client
+        .post(format!("{url}/v1/spaces/daemon-test/auth/login/token"))
+        .json(&json!({"token": token.trim()}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(login.status(), StatusCode::OK);
+    let cookie = login.headers()["set-cookie"]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap();
+    verify_cookie(&client, &url, cookie, true).await;
+    assert_eq!(
+        fs::metadata(dir.path().join("plug.db.sessions.json"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+    shutdown(child, "-TERM").await;
+
+    let (child, url) = launch(dir.path(), &[]).await;
+    verify_cookie(&client, &url, cookie, true).await;
+    assert!(
+        client
+            .post(format!("{url}/v1/spaces/daemon-test/auth/logout"))
+            .header("Cookie", cookie)
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .is_success()
+    );
+    verify_cookie(&client, &url, cookie, false).await;
+    shutdown(child, "-TERM").await;
+
+    let (child, url) = launch(dir.path(), &["--no-skills"]).await;
+    verify_cookie(&client, &url, cookie, false).await;
+    let absent = client
+        .get(format!(
+            "{url}/v1/spaces/daemon-test/plugins/plug.skills/render"
+        ))
+        .bearer_auth(token.trim())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(absent.status(), StatusCode::NOT_FOUND);
+    shutdown(child, "-TERM").await;
+}

@@ -3,7 +3,9 @@
 mod auth;
 mod events;
 mod extension;
-pub use extension::{PluginExtension, PluginQueryContext, PluginRequestContext};
+pub use extension::{
+    PluginCatalog, PluginExtension, PluginQueryContext, PluginRequestContext, PluginSkillContext,
+};
 mod rpc;
 mod web;
 
@@ -30,6 +32,7 @@ use tower_http::services::{ServeDir, ServeFile};
 pub struct Config {
     pub driver: &'static str,
     pub allow_anonymous_loopback: bool,
+    pub session_store_path: Option<PathBuf>,
     pub web_dir: Option<PathBuf>,
     pub rp_id: String,
     pub origin: String,
@@ -48,6 +51,7 @@ impl Default for Config {
         Self {
             driver: "sqlite",
             allow_anonymous_loopback: false,
+            session_store_path: None,
             web_dir: None,
             rp_id: "localhost".into(),
             origin: "http://localhost:7789".into(),
@@ -69,7 +73,7 @@ pub struct Server {
     subjects: BTreeMap<(SpaceId, String), plug_model::ActorId>,
     events: Arc<events::BroadcastHook>,
     sessions: auth::Sessions,
-    extensions: BTreeMap<String, Arc<dyn PluginExtension>>,
+    catalog: PluginCatalog,
     stopping: tokio::sync::watch::Sender<bool>,
     driver: &'static str,
     web_dir: Option<PathBuf>,
@@ -102,6 +106,7 @@ impl Server {
         let mut hooks: Vec<Arc<dyn HookPlugin>> = vec![events.clone()];
         hooks.extend(config.extra_hook_plugins);
         let mut service = None;
+        let mut manifests = Vec::new();
         let kernel = Arc::new_cyclic(|weak| {
             let presence = WebAuthnPresenceService::new(
                 weak.clone(),
@@ -120,6 +125,7 @@ impl Server {
                 inner.insert(0, p.clone());
             }
             graph.extend(config.extra_graph_plugins);
+            manifests = graph.iter().map(|p| p.manifest()).collect();
             service = Some(presence);
             let mut authentication: Vec<Arc<dyn AuthenticationPlugin>> = vec![
                 Arc::new(auth::UnboundKeys(bundle.api_key_auth.clone())),
@@ -138,13 +144,16 @@ impl Server {
             subjects,
             events,
             stopping: tokio::sync::watch::channel(false).0,
-            sessions: auth::Sessions::new()?,
-            extensions,
+            sessions: auth::Sessions::new(config.session_store_path)?,
+            catalog: PluginCatalog {
+                manifests,
+                extensions,
+            },
             driver: config.driver,
             web_dir: config.web_dir,
             secure_cookie,
         });
-        for ext in app.extensions.values() {
+        for ext in app.catalog.extensions.values() {
             ext.start(app.kernel.clone(), app.stopping.subscribe());
         }
         Ok(app)

@@ -414,6 +414,25 @@ impl PluginExtension for EditorialGuardPlugin {
         PLUGIN_ID
     }
 
+    fn skills(
+        &self,
+        ctx: &plug_net::PluginSkillContext<'_>,
+    ) -> Vec<plug_plugin_api::SkillFragment> {
+        let rubrics = llm::effective_rubrics(&self.llm.config, Some(ctx.ontology));
+        let body = format!(
+            "Before drafting or revising a human decision, fetch `plug plugin query editorial.guard guide`. This space has {} writing rubrics and uses {:?} mode.",
+            rubrics.len(),
+            self.llm.config.mode
+        );
+        let mut f = plug_plugin_api::SkillFragment::new(
+            "editorial.guard/writing",
+            "Read the writing guide",
+            &body,
+        );
+        f.extends = Some("std.obligations/decisions".into());
+        vec![f]
+    }
+
     async fn http(&self, ctx: PluginRequestContext<'_>) -> Result<Value, ApiError> {
         let path: Vec<_> = ctx.path.split('/').collect();
         match (ctx.method.as_str(), path.as_slice()) {
