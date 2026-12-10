@@ -33,7 +33,9 @@ export default function ManagerChat({ node, resizable = false }: { node: GraphNo
   const max = Math.min(580, Math.floor(available * 0.62));
   const compact = Math.min(316, Math.floor(available * 0.50));
   const clamp = (value: number) => Math.min(max, Math.max(min, Math.round(value)));
-  const width = expanded ? max : clamp(preferred || compact);
+  // Keep the saved width for wider workspaces. On smaller ones, Expand is still available.
+  const regular = clamp(preferred > max ? compact : preferred || compact);
+  const width = expanded ? max : regular;
   const atMax = width === max;
   const resize = (value: number) => {
     setExpanded(false);
@@ -41,7 +43,7 @@ export default function ManagerChat({ node, resizable = false }: { node: GraphNo
   };
   const remember = (value: number) => localStorage.setItem("plug.managerChat.width", String(value));
   const toggle = () => {
-    if (atMax && clamp(preferred || compact) === max) {
+    if (atMax && regular === max) {
       setPreferred(0);
       remember(0);
     }
@@ -58,7 +60,6 @@ export default function ManagerChat({ node, resizable = false }: { node: GraphNo
         onPointerDown={e => {
           if (e.button !== 0) return;
           e.preventDefault();
-          e.currentTarget.focus();
           e.currentTarget.setPointerCapture(e.pointerId);
         }}
         onPointerMove={e => {

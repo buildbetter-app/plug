@@ -533,6 +533,8 @@
     transition: color 140ms ease;
   }
 
+  .tab-btn:focus-visible { outline-offset: -2px; }
+
   .tab-btn:hover {
     color: var(--ink-ui);
   }
@@ -976,8 +978,8 @@
   .project-page {
     .topbar { height: auto; padding: 10px 16px 0; align-items: flex-start; flex-direction: column; gap: 4px; }
     .breadcrumb { max-width: 100%; }
-    .tab-bar { height: 44px; }
-    .tab-btn { padding: 0 10px; }
+    .tab-bar { height: auto; flex-wrap: wrap; gap: 0; overflow: visible; }
+    .tab-btn { height: 44px; padding: 0 clamp(2px, calc(8vw - 24px), 10px); }
     .content-scroll { padding: 24px 16px 40px; }
     .content-column { gap: 24px; }
     .milestone-row-card, .status-card { padding: 14px 16px; }
