@@ -86,10 +86,13 @@ export function DiscussionTimeline({
   const { graph, client, run, refresh, session } = useWork();
   const queue = useAttachments(client, canAttach ? node.id : undefined);
   const delivery = useDiscussionDelivery(node);
-  const [body, setBody] = useState("");
+  const [drafts, setDrafts] = useState<Record<string, string>>({});
   const [busy, setBusy] = useState(false);
   const [posted, setPosted] = useState(false);
   const [replyTo, setReplyTo] = useState<string>();
+  const draftId = replyTo ?? "";
+  const body = drafts[draftId] ?? "";
+  const setBody = (value: string) => setDrafts((current) => ({ ...current, [draftId]: value }));
   const input = useRef<HTMLTextAreaElement>(null);
   useEffect(() => {
     if (replyTo) input.current?.focus();
@@ -109,7 +112,7 @@ export function DiscussionTimeline({
   const events = [
     ...comments.map(({ comment, thread }) => ({ node: comment, thread })),
     ...legacy.map((node) => ({ node, thread: undefined })),
-  ].sort((a, b) => (managerChat ? 1 : -1) * ((a.node.created_at_ms ?? 0) - (b.node.created_at_ms ?? 0)));
+  ].sort((a, b) => (a.node.created_at_ms ?? 0) - (b.node.created_at_ms ?? 0));
   const feed = useRef<HTMLOListElement>(null);
   useEffect(() => {
     if (managerChat && feed.current) feed.current.scrollTop = feed.current.scrollHeight;
@@ -288,7 +291,7 @@ export function DiscussionTimeline({
                 type="button"
                 variant="ghost"
                 size="xs"
-                disabled={busy || posted}
+                disabled={busy || posted || queue.files.length > 0}
                 onClick={() => {
                   setReplyTo(undefined);
                   setThreadId(undefined);
@@ -331,7 +334,7 @@ export function DiscussionTimeline({
   const replies = new Map<string, typeof events>();
   if (!managerChat && discussion.data?.replyParents.size) {
     const byId = new Map(events.map((e) => [e.node.id, e]));
-    for (const event of [...events].reverse()) {
+    for (const event of events) {
       let root = event;
       const seen = new Set([event.node.id]);
       for (;;) {
@@ -368,7 +371,8 @@ export function DiscussionTimeline({
               size="icon-sm"
               variant="ghost"
               className="comment-reply"
-              disabled={busy || posted}
+              disabled={busy || posted || queue.files.length > 0}
+              title="Reply"
               aria-label={"Reply to " + authorName(graph, item.created_by)}
               onClick={() => {
                 setThreadId(t.id);
@@ -426,7 +430,7 @@ export function DiscussionTimeline({
       <ol
         ref={feed}
         className={managerChat ? "comment-list rail-thread" : "comment-list"}
-        aria-label={managerChat ? "Chat messages" : "Comments, newest first"}
+        aria-label={managerChat ? "Chat messages" : "Comments, oldest first"}
       >
         {events.filter((e) => !parents.has(e.node.id)).map((e) => renderComment(e, replies.get(e.node.id)))}
         {!events.length && (

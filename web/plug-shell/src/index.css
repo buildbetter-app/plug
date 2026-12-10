@@ -992,6 +992,7 @@
     background: hsl(var(--avatar-hue) 43% 88%);
     color: hsl(var(--avatar-hue) 36% 28%);
   }
+  .principal-avatar-agent { border-radius: 24%; }
   .principal-avatar-xs { width: 16px; height: 16px; font-size: 8px; }
   .principal-avatar-sm { width: 20px; height: 20px; font-size: 9px; }
   .principal-avatar-md { width: 26px; height: 26px; font-size: 11px; }

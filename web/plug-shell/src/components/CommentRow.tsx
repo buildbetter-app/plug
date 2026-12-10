@@ -1,6 +1,6 @@
 import type { ReactNode } from "react";
 import type { GraphNode } from "../api/types";
-import { authorName, relTime } from "../model";
+import { authorName, principalFor, relTime } from "../model";
 import { useWork } from "../workspace";
 import { ActorAvatar } from "./Avatar";
 
@@ -29,7 +29,7 @@ export function CommentRow({
       <div className="comment-card">
         <div className="comment-content">
           <div className="comment-byline">
-            <strong>{authorName(graph, comment.created_by)}</strong>
+            <strong>{authorName(graph, comment.created_by)}{principalFor(graph, comment.created_by)?.node_type === "agent" && <span className="sr-only"> (agent)</span>}</strong>
             {time != null && Number.isFinite(time) && (
               <time dateTime={new Date(time).toISOString()} title={new Date(time).toLocaleString()}>
                 {relTime(time)}

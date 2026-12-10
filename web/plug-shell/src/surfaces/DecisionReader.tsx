@@ -1080,7 +1080,7 @@ export default function DecisionReader({
                       response={formatResponse(payload?.payload, schema)}
                       note={note.trim()}
                       files={files.files.map(({ file }) => file.name)}
-                      recipient={delivery.recipient && <><Avatar node={graph.nodes.find(n => n.fields.paseo_agent_id === delivery.recipientAgent?.id)} fallback={delivery.recipientAgent?.name ?? delivery.recipient} size="xs" decorative /> {delivery.recipient}</>}
+                      recipient={delivery.recipient && <><Avatar node={graph.nodes.find(n => n.fields.paseo_agent_id === delivery.recipientAgent?.id)} agent identity={delivery.recipientAgent?.id} fallback={delivery.recipientAgent?.name ?? delivery.recipient} size="xs" decorative /> {delivery.recipient}</>}
                       presence={item.presence}
                       focus={focus}
                       saving={saving === "approve"}

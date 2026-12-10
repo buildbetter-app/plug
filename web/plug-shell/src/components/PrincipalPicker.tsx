@@ -13,6 +13,7 @@ export interface PrincipalOption {
   name: string;
   label?: string;
   node?: GraphNode;
+  agent?: boolean;
 }
 export function principalOption(node: GraphNode): PrincipalOption {
   return { id: node.id, name: nameOf(node), node };
@@ -36,8 +37,9 @@ export function PrincipalPicker({
 }) {
   const { graph } = useWork();
   const selected = options.find((o) => o.id === value);
+  const selectedLabel = selected?.label ?? selected?.name ?? empty;
   const portrait = (o: PrincipalOption) => (
-    <Avatar node={o.node ?? principalFor(graph, o.id)} fallback={o.name} identity={o.id} decorative />
+    <Avatar node={o.node ?? principalFor(graph, o.id)} fallback={o.name} identity={o.id} agent={o.agent} decorative />
   );
   return (
     <Menu.Root>
@@ -46,12 +48,12 @@ export function PrincipalPicker({
           type="button"
           id={id}
           variant="outline"
-          aria-label={label}
-          title={selected?.label ?? selected?.name ?? empty}
+          aria-label={[label, selectedLabel].filter(Boolean).join(" ")}
+          title={selectedLabel}
           className={cn("min-w-0 justify-start font-normal", className)}
         >
           {selected && portrait(selected)}
-          <span className="truncate">{selected?.label ?? selected?.name ?? empty}</span>
+          <span className="truncate">{selectedLabel}</span>
           <ChevronDown className="ml-auto shrink-0 text-muted-foreground" />
         </Button>
       </Menu.Trigger>

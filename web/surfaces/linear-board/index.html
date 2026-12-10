@@ -156,6 +156,7 @@
       }
       .card-owner { display: inline-flex; align-items: center; gap: 5px; min-width: 0; }
       .owner-portrait { display: inline-grid; place-items: center; flex: none; width: 20px; height: 20px; border-radius: 50%; background: var(--line); color: var(--text); font-size: 9px; font-weight: 600; }
+      .owner-portrait.agent { border-radius: 24%; }
       .owner-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
       article select {
         font-size: 10px;
@@ -411,6 +412,7 @@
           const initials = (Array.from(parts[0] || "")[0] || "?") + (parts.length > 1 ? Array.from(parts.at(-1))[0] : "");
           const label = element("span", "card-owner");
           const portrait = element("span", "owner-portrait", initials.toLocaleUpperCase());
+          if (person?.node_type === "agent") portrait.classList.add("agent");
           portrait.setAttribute("aria-hidden", "true");
           label.title = name;
           label.append(portrait, element("span", "owner-name", name));

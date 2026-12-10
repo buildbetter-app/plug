@@ -109,7 +109,7 @@ it("opens naturally sorted milestones and shows inherited manager and status fal
   ]);
   fireEvent.click(rows[0]);
   expect(open).toHaveBeenCalledWith("identity", "work", "m-1");
-  expect(screen.queryByLabelText("Message target")).toBeNull();
+  expect(screen.queryByRole("button", { name: /^Message target/ })).toBeNull();
 });
 
 it.each([true, false])(
@@ -248,7 +248,7 @@ it("records a manager chat before notifying a different live agent", async () =>
     };
   });
   renderWork(w, <ProjectOverview node={node} tab="overview" openProject={vi.fn()} />);
-  const select = await screen.findByRole("button", { name: "Message target" });
+  const select = await screen.findByRole("button", { name: /^Message target Agent a/ });
   fireEvent.keyDown(select, { key: "ArrowDown" });
   const targets = await screen.findAllByRole("menuitemradio");
   expect(targets.find(o => o.getAttribute("aria-label")?.startsWith("Agent a"))?.getAttribute("aria-checked")).toBe("true");
@@ -334,13 +334,13 @@ it("offers directory agents in task discussions when the target route is unavail
     ],
   });
   const view = renderWork(w, <Detail node={w.graph.byId.get("issue-148")!} />);
-  const select = await screen.findByRole("button", { name: "Notify agent in Paseo" });
+  const select = await screen.findByRole("button", { name: /^Notify agent in Paseo/ });
   fireEvent.keyDown(select, { key: "ArrowDown" });
   expect(lookup).toHaveBeenCalledWith("issue-148", "target");
   expect(await screen.findByRole("menuitemradio", { name: /Peer · QA/ })).toBeTruthy();
   expect(screen.queryByRole("menuitemradio", { name: /Old/ })).toBeNull();
   view.rerenderWork({ ...w, plugins: [] });
-  expect(screen.queryByRole("button", { name: "Notify agent in Paseo" })).toBeNull();
+  expect(screen.queryByRole("button", { name: /^Notify agent in Paseo/ })).toBeNull();
   expect(screen.getByRole("textbox", { name: "Comment" })).toBeTruthy();
 });
 
