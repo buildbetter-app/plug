@@ -90,7 +90,20 @@
         padding-bottom: 14px;
       }
       .lane {
-        flex: 1 0 190px;
+        flex: 0 0 296px;
+        width: 296px;
+        min-width: 296px;
+        max-width: 296px;
+        min-inline-size: 0;
+        overflow: hidden;
+      }
+      @media (max-width: 640px) {
+        .lane {
+          flex: 0 0 min(296px, 85vw);
+          width: min(296px, 85vw);
+          min-width: min(296px, 85vw);
+          max-width: min(296px, 85vw);
+        }
       }
       .lane h2 {
         display: flex;
@@ -123,6 +136,7 @@
         color: var(--muted);
       }
       article {
+        overflow-wrap: anywhere;
         border: 1px solid var(--line);
         background: var(--panel);
         padding: 11px;
