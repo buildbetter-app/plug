@@ -309,9 +309,9 @@ export function ProjectTree({
               {milestones.length}
             </button>
           )}
-          <ProjectMenu project={n} onMoved={moved} className="size-6" />
           <CreateMenu project={n.id} create={create} label={"Create in " + nameOf(n)} />
           {managers.length > 0 && <span className="flex shrink-0 -space-x-1">{managers}</span>}
+          <ProjectMenu project={n} onMoved={moved} />
         </div>
         {open && hasChildren && (
           <div>
@@ -369,7 +369,7 @@ export function ProjectTree({
         .map((n) => render(n, [], 0))}
       {!!archived.length && <Collapsible>
         <CollapsibleTrigger className="px-2 py-1 text-xs">Archived ({archived.length})</CollapsibleTrigger>
-        <CollapsibleContent>{archived.map(n => <div key={n.id} className="flex min-w-0 items-center gap-1 px-2">
+        <CollapsibleContent>{archived.map(n => <div key={n.id} className="flex min-w-0 items-center gap-1 pr-1.5 pl-2">
           <button className="min-w-0 flex-1 truncate text-left text-xs" onClick={() => chooseProject(n.id)}>{nameOf(n)}</button>
           <Button variant="ghost" size="xs" aria-label={"Restore " + nameOf(n)} onClick={() => void run(() => setProjectArchived(client, n, false))}>Restore</Button>
           <ProjectMenu project={n} onMoved={moved} />

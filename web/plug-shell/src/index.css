@@ -70,7 +70,6 @@
 
   /* Layout */
   --sidebar-width: 268px;
-  --rail-width: 316px;
   --topbar-height: 48px;
   --background: var(--bg-page);
   --foreground: var(--ink-primary);
@@ -513,6 +512,8 @@
 
   /* Clean Tab Bar */
   .tab-bar {
+    max-width: 100%;
+    overflow-x: auto;
     display: flex;
     align-items: center;
     gap: 4px;
@@ -559,6 +560,7 @@
 
   /* Workspace Body: Calm Center + Understated Right Rail */
   .workspace-body {
+    container-type: inline-size;
     flex: 1;
     min-height: 0;
     display: flex;
@@ -830,7 +832,9 @@
 
   /* Calm Right Rail — Managing Agent */
   .agent-rail {
-    width: var(--rail-width);
+    position: relative;
+    width: 100%;
+    min-width: 0;
     flex-shrink: 0;
     border-left: 1px solid var(--border-window);
     background: var(--bg-page);
@@ -861,6 +865,8 @@
     background: var(--state-done);
     flex-shrink: 0;
   }
+
+  .agent-name > span { position: relative; max-width: 100%; overflow: hidden; }
 
   .agent-name {
     font-size: 13px;
@@ -954,12 +960,17 @@
   .segment[data-state="open"] { background: var(--state-open); }
   .segment[data-state="blocked"] { background: var(--state-blocked); }
   .segment[data-state="deferred"] { background: var(--state-deferred); }
-  .agent-rail { width: min(var(--rail-width), 34%); min-width: 0; }
   .composer-box { display: flex; align-items: center; gap: 8px; padding: 6px; border: 1px solid var(--border-card); border-radius: 7px; background: var(--surface-input); }
   .composer-box:focus-within { border-color: var(--border-focus); }
   .chat-layout { min-height: 0; flex: 1; display: flex; flex-direction: column; }
   .msg { overflow-wrap: anywhere; }
   .rail-composer { overflow-y: auto; max-height: 60%; }
+}
+@container (max-width: 780px) {
+  .project-page .content-scroll { padding: 24px 16px 40px; }
+  .project-page .status-card { padding: 14px 16px; }
+  .project-page .status-card-meta { flex-wrap: wrap; gap: 6px; }
+  .project-page .manager-line > span, .project-page .subproject-item { max-width: 100%; }
 }
 @media (max-width: 899px) {
   .project-page {

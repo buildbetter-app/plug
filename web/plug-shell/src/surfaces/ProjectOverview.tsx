@@ -3,14 +3,13 @@ import { lazy, useEffect, useMemo, useState } from "react";
 import { ChevronRight } from "lucide-react";
 import type { GraphNode } from "../api/types";
 import { CreateMenu, byName } from "../components/Sidebar";
-import { DiscussionTimeline } from "../components/Discussion";
+import ManagerChat from "./ManagerChat";
 import { StatusIcon } from "../components/UI";
 import { Button } from "../components/ui/button";
 import { Markdown } from "../components/ui/markdown";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "../components/ui/tabs";
 import { Textarea } from "../components/ui/textarea";
 import { projectFamily } from "../decisions";
-import { useDiscussion } from "../hooks/useDiscussion";
 import {
   apply,
   field,
@@ -355,27 +354,6 @@ function OverviewBody({ node, openProject }: { node: GraphNode; openProject: Ope
   );
 }
 
-function Chat({ node }: { node: GraphNode }) {
-  const { client, graph } = useWork();
-  const manager = projectManager(graph, node);
-  const discussion = useDiscussion(client, node.id, node.rev);
-  return (
-    <aside className="agent-rail" aria-label="Manager chat">
-      <header className="rail-header">
-        <div>
-          <h2 className="agent-name">{manager ? <Avatar node={manager.agent} full /> : "Project discussion"}</h2>
-          {manager && (
-            <p className="agent-role">
-              Managing agent{manager.owner.id !== node.id && " · Inherited from " + nameOf(manager.owner)}
-            </p>
-          )}
-        </div>
-      </header>
-      <DiscussionTimeline node={node} managerChat discussion={discussion} canAttach={false} />
-    </aside>
-  );
-}
-
 export default function ProjectOverview({
   node,
   tab,
@@ -432,7 +410,7 @@ export default function ProjectOverview({
       {rules && <TabsContent value="rules" className="project-tab-panel"><ProjectRulesPanel project={node} /></TabsContent>}
       <TabsContent value="overview" className="workspace-body">
         <OverviewBody node={node} openProject={openProject} />
-        {desktop && canChat && <Chat node={node} />}
+        {desktop && canChat && <ManagerChat node={node} resizable />}
       </TabsContent>
       <TabsContent value="work" className="project-tab-panel">
         {milestone && (
@@ -450,7 +428,7 @@ export default function ProjectOverview({
       </TabsContent>
       {!desktop && canChat && (
         <TabsContent value="chat" className="project-tab-panel">
-          <Chat node={node} />
+          <ManagerChat node={node} />
         </TabsContent>
       )}
     </Tabs>
