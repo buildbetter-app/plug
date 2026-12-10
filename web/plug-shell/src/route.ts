@@ -21,7 +21,7 @@ export type View =
   | { name: "work"; mode: WorkLayout }
   | { name: "activity" | "automations" }
   | { name: "releases" }
-  | { name: "admin"; tool: "ontology"; type?: string; direction?: "from" | "to" }
+  | { name: "admin"; tool: "ontology"; overview?: boolean; type?: string; direction?: "from" | "to" }
   | { name: "surface"; id: string };
 
 export interface Route {
@@ -76,7 +76,7 @@ export function parseHash(hash: string): Route {
       break;
     case "admin": {
       const direction = params.get("direction");
-      route.view = { name: "admin", tool: "ontology", ...(direction === "from" || direction === "to" ? { direction } : {}), ...(params.get("type") ? { type: params.get("type")! } : {}) };
+      route.view = { name: "admin", tool: "ontology", ...(params.get("overview") === "1" ? { overview: true } : {}), ...(direction === "from" || direction === "to" ? { direction } : {}), ...(params.get("type") ? { type: params.get("type")! } : {}) };
       break;
     }
     case "surface":
@@ -114,6 +114,7 @@ export function formatHash(route: Route): string {
   if (route.project && v?.name !== "project") params.set("project", route.project);
   if (route.milestone) params.set("milestone", route.milestone);
   if (v?.name === "project" && v.tab === "work" && v.mode && v.mode !== "board") params.set("mode", v.mode);
+  if (v?.name === "admin" && v.overview) params.set("overview", "1");
   if (v?.name === "admin" && v.type) params.set("type", v.type);
   if (v?.name === "admin" && v.direction) params.set("direction", v.direction);
   if (route.detail) params.set("detail", route.detail);
@@ -152,7 +153,7 @@ export function useHashRoute() {
   const navigate = useCallback(
     (
       next: Partial<Route> | ((r: Route) => Partial<Route>),
-      opts?: { replace?: boolean },
+      opts?: { replace?: boolean; state?: unknown },
     ) => {
       const before = current.current;
       const merged: Route = {
@@ -165,7 +166,7 @@ export function useHashRoute() {
         const url = location.pathname + location.search + hash;
         if (opts?.replace ?? !isNewPage(before, merged))
           history.replaceState(history.state, "", url);
-        else history.pushState(history.state, "", url);
+        else history.pushState(opts?.state ?? null, "", url);
       }
       setRoute(merged);
     },
