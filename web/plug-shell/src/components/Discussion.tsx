@@ -185,7 +185,10 @@ export function DiscussionTimeline({
     >
       {!managerChat && <h3 className="text-sm font-medium">Discussion</h3>}
       {discussion.status === "error" && canComment && (
-        <p role="alert">
+        <p
+          role="alert"
+          className={`min-w-0 break-words rounded-md bg-destructive/10 px-3 py-2 text-xs text-destructive${managerChat ? " mx-4 mt-3" : ""}`}
+        >
           {discussion.error}{" "}
           <Button size="xs" variant="link" onClick={discussion.reload}>
             Try again

@@ -70,6 +70,38 @@ describe("same-origin Plug transport", () => {
       data: { code: "forbidden" },
     });
   });
+  it("reports concurrent HTTP 401s once and ignores stale responses after sign-in", async () => {
+    const c = client();
+    const expired = vi.fn(), signedInAgain = vi.fn();
+    c.setUnauthorizedHandler(expired);
+    const unauthorized = () => new Response(null, { status: 401 });
+    let finishOldRequest!: (response: Response) => void;
+    vi.stubGlobal("fetch", vi.fn()
+      .mockImplementationOnce(() => new Promise<Response>(resolve => { finishOldRequest = resolve; }))
+      .mockImplementation(async () => unauthorized()));
+    const oldDownload = c.download("abc");
+    await Promise.all([
+      expect(c.rpc("space.meta", {})).rejects.toMatchObject({ status: 401 }),
+      expect(c.plugins()).rejects.toMatchObject({ status: 401 }),
+    ]);
+    expect(expired).toHaveBeenCalledTimes(1);
+    c.setUnauthorizedHandler(signedInAgain);
+    finishOldRequest(unauthorized());
+    await expect(oldDownload).rejects.toMatchObject({ status: 401 });
+    expect(signedInAgain).not.toHaveBeenCalled();
+    await expect(c.upload(new Blob())).rejects.toMatchObject({ status: 401 });
+    expect(signedInAgain).toHaveBeenCalledTimes(1);
+  });
+  it("preserves inline token and passkey errors without consuming the expiry handler", async () => {
+    const c = client(), expired = vi.fn();
+    c.setUnauthorizedHandler(expired);
+    vi.stubGlobal("fetch", vi.fn(async () => Response.json({ message: "Invalid credential" }, { status: 401 })));
+    await expect(c.login("invalid")).rejects.toThrow("Invalid credential");
+    await expect(c.verify({} as Parameters<PlugClient["verify"]>[0])).rejects.toThrow("Invalid credential");
+    expect(expired).not.toHaveBeenCalled();
+    await expect(c.rpc("space.meta", {})).rejects.toMatchObject({ status: 401 });
+    expect(expired).toHaveBeenCalledTimes(1);
+  });
   it("rejects a mismatched response ID", async () => {
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue(success({}, 42)));
     await expect(client().rpc("space.meta", {})).rejects.toMatchObject({

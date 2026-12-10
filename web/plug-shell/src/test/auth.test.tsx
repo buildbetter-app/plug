@@ -141,3 +141,33 @@ it("accepts the loopback actor and keeps auth failures in live mode", async () =
   await screen.findByText("loopback");
   expect(offline).not.toHaveBeenCalled();
 });
+it("returns an expired session to sign-in and handles expiry again after token login", async () => {
+  const c = new PlugClient("work");
+  vi.spyOn(c, "me").mockResolvedValue({ actor });
+  vi.stubGlobal("fetch", vi.fn(async (url: string, init: RequestInit) => {
+    if (url.endsWith("/auth/login/token") && JSON.parse(String(init.body)).token === "fresh")
+      return Response.json({ actor });
+    return Response.json({ message: "Invalid credential" }, { status: 401 });
+  }));
+  render(
+    <AuthGate client={c} offline={vi.fn()}>
+      {() => <button onClick={() => void c.rpc("space.meta", {}).catch(() => {})}>Load discussion</button>}
+    </AuthGate>,
+  );
+  const expire = async () => {
+    fireEvent.click(await screen.findByRole("button", { name: "Load discussion" }));
+    await screen.findByRole("heading", { name: "Sign in to your space" });
+    expect(screen.getByRole("status").textContent).toBe("Your session expired — sign in again to continue");
+    expect(screen.queryByRole("alert")).toBeNull();
+  };
+  await expire();
+  fireEvent.click(screen.getByText("Token / OIDC"));
+  const login = (token: string) => {
+    fireEvent.change(screen.getByLabelText("API token or OIDC JWT"), { target: { value: token } });
+    fireEvent.click(screen.getByRole("button", { name: "Sign in" }));
+  };
+  login("bad");
+  expect((await screen.findByRole("alert")).textContent).toContain("Invalid credential");
+  login("fresh");
+  await expire();
+});

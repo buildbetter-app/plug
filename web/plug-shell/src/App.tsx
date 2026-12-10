@@ -183,17 +183,8 @@ function Shell({
               if (!active) return;
               setStatus(s);
               if (s === "Reconnecting" && !client.demo) {
-                client.me().catch((err) => {
-                  if (
-                    active &&
-                    err &&
-                    typeof err === "object" &&
-                    "status" in err &&
-                    (err as { status?: number }).status === 401
-                  ) {
-                    void logout();
-                  }
-                });
+                // Probe the cookie after a disconnect. AuthGate handles an HTTP 401.
+                void client.me().catch(() => {});
               }
             },
           );

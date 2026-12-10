@@ -74,6 +74,7 @@ async function body(response: Response) {
 export class PlugClient {
   readonly extensionChanges = new EventTarget();
   private nextId = 0;
+  private onUnauthorized?: () => void;
   readonly base: string;
   constructor(
     readonly space: string,
@@ -83,12 +84,29 @@ export class PlugClient {
       throw new Error("Choose a valid space.");
     this.base = "/v1/spaces/" + encodeURIComponent(space);
   }
+  setUnauthorizedHandler(handler?: () => void) {
+    this.onUnauthorized = handler;
+  }
+  private checkStatus(status: number, handler: (() => void) | undefined) {
+    // A response from an earlier session must not expire the current one.
+    if (status === 401 && handler && handler === this.onUnauthorized) {
+      this.onUnauthorized = undefined;
+      handler();
+    }
+  }
+  private async request(url: string, init: RequestInit) {
+    const handler = this.onUnauthorized;
+    const response = await fetch(url, init);
+    if (url !== this.base + "/auth/login/token" && url !== this.base + "/auth/webauthn/verify")
+      this.checkStatus(response.status, handler);
+    return response;
+  }
   private async json<T>(
     url: string,
     payload?: object,
     signal?: AbortSignal,
   ): Promise<T> {
-    const response = await fetch(url, {
+    const response = await this.request(url, {
       signal,
       method: payload === undefined ? "GET" : "POST",
       credentials: "same-origin",
@@ -130,7 +148,7 @@ export class PlugClient {
       headers["X-Plug-WebAuthn"] = base64url(
         new TextEncoder().encode(JSON.stringify(assertion)),
       );
-    const res = await fetch(this.base + "/rpc", {
+    const res = await this.request(this.base + "/rpc", {
       method: "POST",
       credentials: "same-origin",
       headers,
@@ -296,6 +314,7 @@ export class PlugClient {
     if (this.demo) return this.demo.upload(blob);
     if (onProgress) {
       return new Promise((resolve, reject) => {
+        const handler = this.onUnauthorized;
         const request = new XMLHttpRequest();
         request.open("POST", this.base + "/blobs");
         request.setRequestHeader("Content-Type", "application/octet-stream");
@@ -305,6 +324,7 @@ export class PlugClient {
           if (event.lengthComputable && event.total) onProgress(Math.floor(100 * event.loaded / event.total));
         };
         request.onload = () => {
+          this.checkStatus(request.status, handler);
           if (request.status >= 200 && request.status < 300 && request.response?.digest)
             resolve(request.response as BlobInfo);
           else reject(new PlugError(request.response?.error?.message ?? "Upload failed", "blob_error", request.status));
@@ -313,7 +333,7 @@ export class PlugClient {
         request.send(blob);
       });
     }
-    const res = await fetch(this.base + "/blobs", {
+    const res = await this.request(this.base + "/blobs", {
       method: "POST",
       credentials: "same-origin",
       headers: { "Content-Type": "application/octet-stream", "Plug-RPC": "1" },
@@ -330,7 +350,7 @@ export class PlugClient {
   }
   async download(digest: string) {
     if (this.demo) return this.demo.download(digest);
-    const res = await fetch(
+    const res = await this.request(
       this.base + "/blobs/" + encodeURIComponent(digest),
       { credentials: "same-origin" },
     );
