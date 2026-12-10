@@ -1,5 +1,5 @@
 import { PrincipalPicker } from "../components/PrincipalPicker";
-import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   Columns3,
   GitFork,
@@ -47,7 +47,19 @@ import { Button } from "../components/ui/button";
 import { Input, Kbd, Label, NativeSelect } from "../components/ui/input";
 import { Segmented } from "../components/ui/tabs";
 
-const DependencyGraph = lazy(() => import("../dependencies"));
+import type { DependencyGraphProps } from "../dependencies/DependencyGraph";
+
+function GraphView(props: DependencyGraphProps) {
+  const [failed, setFailed] = useState(false);
+  const [Graph, setGraph] = useState<typeof import("../dependencies").DependencyGraph>();
+  useEffect(() => {
+    let active = true;
+    void import("../dependencies").then(module => { if (active) setGraph(() => module.DependencyGraph); }, () => { if (active) setFailed(true); });
+    return () => { active = false; };
+  }, []);
+  if (failed) return <p role="alert">Could not load the dependency graph. Reload to try again.</p>;
+  return Graph ? <Graph {...props} /> : <p role="status">Loading dependency graph…</p>;
+}
 export type IssueMode = "board" | "table" | "graph";
 
 function useTransition(spec: Spec) {
@@ -205,10 +217,12 @@ function Toggle({
 
 export default function IssueViews({
   spec,
+  standalone = false,
   mode: controlledMode,
   onModeChange,
 }: {
   spec: Spec;
+  standalone?: boolean;
   mode?: IssueMode;
   onModeChange?: (m: IssueMode) => void;
 }) {
@@ -375,7 +389,7 @@ export default function IssueViews({
         <Toggle pressed={needsYou} onChange={setNeedsYou} tone="attention">
           <Hand />
           Needs you
-          {needsCount > 0 && <span className="tabular-nums opacity-75">{needsCount}</span>}
+          <span className="tabular-nums opacity-75">{needsCount}</span>
         </Toggle>
         {mode !== "graph" && <Toggle pressed={showDone} onChange={setShowDone}>
           {showDone ? <Eye /> : <EyeOff />}
@@ -457,10 +471,10 @@ export default function IssueViews({
         </div>
       )}
       {mode === "graph" ? (
-        <Suspense fallback={<p role="status">Loading dependency graph…</p>}>
-          <DependencyGraph graph={graph} scopeNodes={list} selectedNodeId={graphSelection ?? selected}
+        <div className={cn("min-h-0 flex-1 overflow-auto", standalone && "px-3 pt-3 desk:px-5 desk:pt-4")}>
+          <GraphView graph={graph} scopeNodes={list} selectedNodeId={graphSelection ?? selected}
             onSelectNode={selectGraphNode ?? setSelected} onInspectNode={inspect} onJumpToProject={jumpToProjectGraph} />
-        </Suspense>
+        </div>
       ) : mode === "board" ? (
         <div className="grid min-h-0 flex-1 grid-flow-col auto-cols-[min(85vw,312px)] desk:auto-cols-[var(--kanban-col-width)] snap-x snap-mandatory gap-3 overflow-x-auto overflow-y-hidden px-3 py-3 desk:snap-none desk:px-5 desk:py-4">
           {columns.map((state) => {
@@ -505,7 +519,7 @@ export default function IssueViews({
                     </Button>
                   )}
                 </div>
-                <div className="grid min-h-0 min-w-0 flex-1 grid-cols-1 content-start gap-2 overflow-x-hidden overflow-y-auto [scrollbar-gutter:stable] pb-2">
+                <div className="grid min-h-0 min-w-0 flex-1 auto-rows-max grid-cols-1 content-start gap-2 overflow-x-hidden overflow-y-auto [scrollbar-gutter:stable] pb-2">
                   {visible.map((n) => (
                     <IssueCard key={n.id} node={n} spec={spec} decision={decisionFor(n)} />
                   ))}

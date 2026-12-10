@@ -57,9 +57,10 @@ it("sends to graph principals, supports Plug-only replies, and reloads asynchron
   const ui = <ProjectOverview node={project} tab="overview" openProject={vi.fn()} />;
   const view = renderWork(w, ui);
   expect(await screen.findByText("Replies appear here in Plug · Wakes Astra via Test provider")).toBeTruthy();
-  const to = await screen.findByRole("combobox", { name: "Message target" });
-  expect(within(to).queryByText(/Host only/)).toBeNull();
-  fireEvent.change(to, { target: { value: "cody" } });
+  const to = await screen.findByRole("button", { name: /^Message target/ });
+  fireEvent.keyDown(to, { key: "ArrowDown" });
+  expect(screen.queryByRole("menuitemradio", { name: /Host only/ })).toBeNull();
+  fireEvent.click(await screen.findByRole("menuitemradio", { name: /To: Cody/i }));
   expect(await screen.findByText(/Currently working/)).toBeTruthy();
   const send = async (message: string) => {
     fireEvent.change(screen.getByRole("textbox", { name: "Project message" }), { target: { value: message } });
@@ -76,7 +77,8 @@ it("sends to graph principals, supports Plug-only replies, and reloads asynchron
   receipts = [{ ...receipt, thread_id: thread, node_ids: [comment] }];
   view.rerenderWork({ ...w, graph: { ...w.graph, nodes: [...w.graph.nodes] } });
   expect(await screen.findByText("Read")).toBeTruthy();
-  fireEvent.change(to, { target: { value: "plug-only" } });
+  fireEvent.keyDown(to, { key: "ArrowDown" });
+  fireEvent.click(await screen.findByRole("menuitemradio", { name: "Plug discussion only" }));
   expect(screen.getByText("Saved in Plug only · No agent will be woken")).toBeTruthy();
   await send("Keep this here");
   expect(cmd.mock.calls[1][2]).toMatchObject({ thread_id: thread, to: [] });
@@ -114,7 +116,7 @@ it("keeps Plug usable with no providers and hides rule controls without subscrip
   const node = w.graph.byId.get("surfaces")!;
   const v = renderWork(w, <ProjectOverview node={node} tab="overview" openProject={vi.fn()} />);
   expect(await screen.findByText("Saved in Plug only · No agent will be woken")).toBeTruthy();
-  expect(screen.queryByRole("combobox", { name: "Message target" })).toBeNull();
+  expect(screen.queryByRole("button", { name: /^Message target/ })).toBeNull();
   v.rerenderWork({ ...w, plugins: [] }, <ProjectRulesPanel project={node} />);
   expect(screen.queryByRole("button", { name: "New rule" })).toBeNull();
 });

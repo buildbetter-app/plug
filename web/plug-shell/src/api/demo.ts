@@ -1,6 +1,6 @@
 import * as Y from "yjs";
 import { randomId } from "./plugClient";
-import type { ActivityChange, ActivityQuery } from "../activity/api";
+import type { ActivityChange, ActivityQuery } from "./types";
 import { seed } from "./demoData";
 import type {
   Attestation,
@@ -20,7 +20,10 @@ export class Demo implements DemoTransport {
   constructor(private readonly space = "demo") { this.recordHistory(); }
   private history: CommittedEntry[] = [];
   private previous: Pick<ReturnType<typeof seed>, "nodes" | "edges"> = {nodes: [], edges: []};
-  private rules = new Map<string, Fields>();
+  private rules = new Map<string, Fields>([["demo-task-watch", {
+    id: "demo-task-watch", label: "Work updates", watch: {events: ["patch_node"], node_types: ["task"]},
+    sink: "pull", subscriber_id: "nikhil", coalesce_ms: 30000, max_per_hour: 20, paused: false,
+  }]]);
   private deliveries: Fields[] = [];
   private data = seed();
   private listeners = new Set<(rev: number) => void>();
@@ -161,6 +164,37 @@ export class Demo implements DemoTransport {
     if (!blob) throw new Error("Preview blob missing");
     return blob;
   }
+  private previewRule(rule: Fields, limit: number, targetId?: string) {
+    const watch = rule.watch as {events: string[]; node_types: string[]};
+    const route = rule.route as {along: string[]; recipient_edges: string[]} | undefined;
+    const placement = this.data.ontology.plugins?.["plug.subscriptions"]?.anchor_edges as string[] ?? [];
+    const edgesFrom = (ids: Set<string>, kinds: string[]) => this.data.edges.filter(e => ids.has(e.from) && kinds.includes(e.kind)).map(e => e.to.value);
+    return this.history.slice(-limit).reverse().flatMap(entry => {
+      const author = this.data.nodes.find(n => n.id === entry.actor_id);
+      const events = [
+        ...entry.node_diffs.map(d => ({id: d.node_id, type: (d.after ?? d.before)!.node_type, event: !d.before ? "create_node" : !d.after ? "delete_node" : "patch_node"})),
+        ...entry.edge_diffs.map(d => { const edge = (d.after ?? d.before)!; return {id: edge.from,
+          type: this.data.nodes.find(n => n.id === edge.from)?.node_type, event: d.after ? "link_edge" : "unlink_edge"}; }),
+      ];
+      return events.filter(e => !targetId || targetId === e.id).map(e => {
+        const seen = new Set([e.id]);
+        let parents = new Set([e.id]), recipients: string[] = [];
+        for (let depth = 0; depth <= 16 && parents.size; depth++) {
+          if (route && !recipients.length && depth) recipients = edgesFrom(parents, route.recipient_edges);
+          parents = new Set(edgesFrom(parents, route?.along ?? placement).filter(id => !seen.has(id)));
+          parents.forEach(id => seen.add(id));
+        }
+        const expr = String(rule.expr ?? "true");
+        const match = !rule.paused && (!watch.events.length || watch.events.includes(e.event))
+          && (!watch.node_types.length || watch.node_types.includes(e.type ?? ""))
+          && (!rule.anchor_id || (expr.includes("node.id ==") ? rule.anchor_id === e.id : seen.has(String(rule.anchor_id))))
+          && (!expr.includes('p.type == "agent"') || author?.node_type === "agent")
+          && (!expr.includes('p.type == "human"') || author?.node_type === "human");
+        return {rev: entry.rev, matched: match, targets: match ? [route ? recipients : [String(rule.subscriber_id)]] : []};
+      });
+    });
+  }
+
   async rpc(method: string, p: Fields): Promise<unknown> {
     if (!this.signedIn) throw new Error("Sign in to preview");
     switch (method) {
@@ -189,7 +223,12 @@ export class Demo implements DemoTransport {
           if (p.name === "list") return {subscriptions: rows.filter(r => params.include_paused !== false || !r.paused)};
           if (p.name === "rules") return {rules: rows};
           if (p.name === "deliveries") return {deliveries: this.deliveries.filter(r => !params.thread_id || r.thread_id === params.thread_id)};
-          if (p.name === "test" || p.name === "explain") throw new Error("Rule evaluation requires a connected space.");
+          if (p.name === "test") return {results: this.previewRule(params.draft as Fields, Number(params.limit ?? 25))};
+          if (p.name === "explain") return {rules: rows.map(rule => {
+            const sample = this.previewRule(rule, this.history.length, String(params.target_id))[0];
+            return {label: rule.label, paused: rule.paused, matched: !!sample?.matched, recipients: (sample?.targets.flat() ?? [])
+              .map(id => ({principal_id: id, authorized: true, bound: this.data.nodes.some(n => n.id === id && n.node_type === "agent"), active_credential: true}))};
+          })};
         }
         throw new Error("Unknown preview query: " + p.name);
       }

@@ -1,3 +1,4 @@
+import { PrincipalPicker } from "../components/PrincipalPicker";
 import { useContext, useId, useMemo, useState } from "react";
 import type { GraphNode } from "../api/types";
 import type { Graph } from "../model";
@@ -124,11 +125,11 @@ function FeedControls({ client, graph, scopeNodeId, scopeLabel, placementEdges =
           {[...new Set([...declared, ...kinds])].sort().filter(k => !observed.has(k)).map(kindControl)}
         </div>
       </details>
-      <label>Actor<select aria-label="Actor" value={actor} onChange={e => setActor(e.target.value)}>
-        <option value="all">All</option><option value="humans">Humans</option><option value="agents">Agents</option>
-        {principals.map(p => <option key={p.id} value={"principal:" + p.id}>{p.label} · {p.id}</option>)}
-        {[...rawActors].sort().map(id => <option key={id} value={"actor:" + id}>{id}</option>)}
-      </select></label>
+      <label>Actor<PrincipalPicker label="Actor" value={actor} onChange={setActor} options={[
+        { id: "all", name: "All", avatar: false }, { id: "humans", name: "Humans", avatar: false }, { id: "agents", name: "Agents", avatar: false },
+        ...principals.map(p => ({ id: "principal:" + p.id, name: p.label, label: p.label + " · " + p.id, node: graph.byId.get(p.id) })),
+        ...[...rawActors].sort().map(id => ({ id: "actor:" + id, name: id })),
+      ]} /></label>
       <label className="activity-check"><input type="checkbox" checked={quiet} onChange={e => setQuiet(e.target.checked)} />Show quiet updates</label>
       {!compact && !root && !kinds.length && <label className="activity-check"><input type="checkbox" checked={checkpoints} onChange={e => setCheckpoints(e.target.checked)} />Show system checkpoints</label>}
     </div>

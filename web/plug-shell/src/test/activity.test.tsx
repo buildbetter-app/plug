@@ -109,7 +109,8 @@ describe("ontology-driven activity", () => {
     const { props, rpc } = setup(() => page([]));
     render(<ActivityView {...props} />);
     for (const [filter, id] of [["humans", "collector"], ["agents", "indexer"], ["principal:collector", "collector"]]) {
-      fireEvent.change(screen.getByLabelText("Actor"), { target: { value: filter } });
+      fireEvent.keyDown(screen.getByRole("button", { name: /^Actor / }), { key: "ArrowDown" });
+      fireEvent.click(await screen.findByRole("menuitemradio", { name: filter === "humans" ? "Humans" : filter === "agents" ? "Agents" : /· collector$/ }));
       await waitFor(() => expect(rpc.mock.calls.at(-1)).toEqual(["history.query", { limit: 50, actor_ids: ["node:" + id] }]));
     }
   });

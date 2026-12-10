@@ -1,3 +1,5 @@
+import { Avatar } from "../components/Avatar";
+import { PrincipalPicker, principalOption } from "../components/PrincipalPicker";
 import { useRef, useState } from "react";
 import type { Fields, GraphNode } from "../api/types";
 import { randomId } from "../api/plugClient";
@@ -63,12 +65,12 @@ const conditionExpression = (kind: string) =>
     ? "true"
     : `commit.principal_id != null && [node_get(commit.principal_id)].exists(p, p != null && p.type == ${JSON.stringify(kind)})`;
 
-function NodeLink({ id }: { id: string }) {
+function NodeLink({ id, principal }: { id: string; principal?: boolean }) {
   const { graph } = useWork();
   const node = graph.byId.get(id);
   return (
     <a className="text-state-review hover:underline" href={"#/work/list?node=" + encodeURIComponent(id)}>
-      {node ? nameOf(node) : id}
+      {principal || (node && graph.ontology.node_types[node.node_type]?.compose?.some(t => t.trait === "std.principal")) ? <Avatar node={node} fallback={id} size="xs" full /> : node ? nameOf(node) : id}
     </a>
   );
 }
@@ -122,7 +124,7 @@ function RuleCard({
           </>
         ) : rule.subscriber_id ? (
           <>
-            Notify <NodeLink id={rule.subscriber_id} />
+            Notify <NodeLink principal id={rule.subscriber_id} />
           </>
         ) : (
           "Recipients selected by the space rule"
@@ -187,7 +189,7 @@ function DeliveryAudit({ project }: { project?: GraphNode }) {
               <time title={new Date(r.at).toLocaleString()}>{relTime(r.at)}</time>
             </div>
             <p>
-              {recipient ? nameOf(recipient) : r.subscriber_id} · {r.reason}
+              <Avatar node={recipient} fallback={r.subscriber_id} full size="xs" /> · {r.reason}
             </p>
             <div className="flex flex-wrap gap-2">
               {[...new Set([...(r.anchor ? [r.anchor] : []), ...r.node_ids])].map((id) => (
@@ -343,7 +345,7 @@ function RuleBuilder({ project, done }: { project?: GraphNode; done: () => void 
           client,
           plugin,
           "test",
-          { scope: filters.join(" && "), target_expr: targets, limit: 25, ...(anchor ? { anchor_id: anchor } : {}) },
+          { scope: filters.join(" && "), target_expr: targets, limit: 25, ...(anchor ? { anchor_id: anchor } : {}), ...(client.demo ? { draft: params } : {}) },
         ),
         pluginQuery<Explanation>(client, plugin, "explain", { target_id: sampleId }),
       ]);
@@ -441,10 +443,8 @@ function RuleBuilder({ project, done }: { project?: GraphNode; done: () => void 
         {routing === "specific" && (
           <Label>
             Principal
-            <NativeSelect required value={principal} onChange={(e) => setPrincipal(e.target.value)}>
-              <option value="">Choose principal</option>
-              {options(principals)}
-            </NativeSelect>
+            <PrincipalPicker label="Principal" empty="Select principal…" value={principal}
+              onChange={setPrincipal} options={principals.map(principalOption)} />
           </Label>
         )}
         <Label>
@@ -535,7 +535,7 @@ function RuleBuilder({ project, done }: { project?: GraphNode; done: () => void 
                 ) : (
                   r.recipients.map((p) => (
                     <span key={p.principal_id}>
-                      <NodeLink id={p.principal_id} />{" "}
+                      <NodeLink principal id={p.principal_id} />{" "}
                       {(!p.authorized || !p.active_credential || p.bound === false) && (
                         <span className="text-warning">
                           Unroutable · {p.bound === false ? "Unbound recipient" : "No authorized credential"}

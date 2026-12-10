@@ -1,3 +1,4 @@
+import { Avatar } from "../components/Avatar";
 import { useEffect, useRef, useState } from "react";
 import type { CommittedEntry, GraphNode } from "../api/types";
 import type { Graph } from "../model";
@@ -43,7 +44,7 @@ function RevisionRow({ client, graph, entry, quiet, actor, onInspectNode }: {
     c.to.kind === "local" ? [c.from, c.to.value] : [c.from]))];
   return <li className="activity-row">
     <button type="button" className="activity-event" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
-      <span className="activity-byline"><strong>{actor}</strong><time dateTime={new Date(entry.timestamp_ms).toISOString()}>
+      <span className="activity-byline"><Avatar node={graph.byId.get(entry.actor_id.replace(/^node:/, ""))} fallback={actor} size="xs" decorative /><strong>{actor}</strong><time dateTime={new Date(entry.timestamp_ms).toISOString()}>
         {new Date(entry.timestamp_ms).toLocaleString()}</time><span>Rev {entry.rev}</span></span>
       {changes.map((c, i) => <span className="activity-summary" key={i} data-quiet={describeActivityChange(c, entry.ontology).quiet}>
         {describeActivityChange(c, entry.ontology).summary}

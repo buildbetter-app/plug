@@ -410,7 +410,9 @@ function Shell({
   if (graph)
     switch (view?.name) {
       case "activity":
-        content = <ActivityView client={client} graph={graph} headRev={revision} onInspectNode={inspect} placementEdges={projectPlacementEdges} />;
+        content = <div className="flex h-full min-h-0 flex-col px-3 pt-3 desk:px-5 desk:pt-4">
+          <ActivityView client={client} graph={graph} headRev={revision} onInspectNode={inspect} placementEdges={projectPlacementEdges} />
+        </div>;
         break;
       case "automations":
         content = plugins.includes("plug.subscriptions") ? <AutomationsView /> : <Empty>Automations are unavailable in this space.</Empty>;
@@ -431,7 +433,7 @@ function Shell({
         break;
       case "work":
         content = (
-          <IssueViews
+          <IssueViews standalone
             spec={{ kind: "board", node_type: "task" }}
             mode={view.mode === "list" ? "table" : view.mode}
             onModeChange={(m) =>

@@ -142,3 +142,16 @@ it.each([1, 101])("patches a vote across %i history entries without reloading th
   expect(methods).not.toContain("space.ontology");
   expect(methods).not.toContain("node.query");
 });
+
+it("restores project graph mode and opens global activity and discovered automations", async () => {
+  history.replaceState(null, "", "/?demo=1#/project/runtime/work?mode=graph");
+  render(<App />);
+  expect(await screen.findByRole("region", {name: "Dependency graph"})).toBeTruthy();
+  const nav = screen.getByRole("navigation", {name: "Workspace"});
+  fireEvent.click(within(nav).getByRole("button", {name: "Activity"}));
+  expect(location.hash).toBe("#/activity");
+  expect(await screen.findByRole("region", {name: "Activity revisions"})).toBeTruthy();
+  fireEvent.click(within(nav).getByRole("button", {name: "Automations"}));
+  expect(location.hash).toBe("#/automations");
+  expect(await screen.findByText("Work updates")).toBeTruthy();
+});

@@ -210,9 +210,9 @@ it("addresses a manager-chat comment through std.threads and reads its subscript
   const command = vi.spyOn(w.client, "command");
   const node = w.graph.byId.get("surfaces")!;
   renderWork(w, <ProjectOverview node={node} tab="overview" openProject={vi.fn()} />);
-  const target = await screen.findByRole("combobox", { name: "Message target" });
-  await within(target).findByRole("option", {name: /Cody/});
-  fireEvent.change(target, {target: {value: "cody"}});
+  const target = await screen.findByRole("button", {name: /^Message target/});
+  fireEvent.keyDown(target, {key: "ArrowDown"});
+  fireEvent.click(await screen.findByRole("menuitemradio", {name: /To: Cody/}));
   fireEvent.change(screen.getByRole("textbox", {name: "Project message"}), {target: {value: "Review this"}});
   fireEvent.click(screen.getByRole("button", {name: "Send"}));
   await screen.findByText("Queued");
@@ -276,16 +276,17 @@ it.each([
 it("offers bound principals and preserves the composer when agent discovery disappears", async () => {
   const w = await demoWork({ plugins: ["plug.agents", "plug.subscriptions"] });
   const view = renderWork(w, <Detail node={w.graph.byId.get("issue-148")!} />);
-  const select = await screen.findByRole("combobox", { name: "Message target" });
-  expect(await within(select).findByRole("option", { name: /Cody/ })).toBeTruthy();
-  fireEvent.change(select, {target: {value: "plug-only"}});
+  const select = await screen.findByRole("button", {name: /^Message target/});
+  fireEvent.keyDown(select, {key: "ArrowDown"});
+  expect(await screen.findByRole("menuitemradio", {name: /To: Cody/})).toBeTruthy();
+  fireEvent.click(screen.getByRole("menuitemradio", {name: "Plug discussion only"}));
   const command = vi.spyOn(w.client, "command");
   fireEvent.change(screen.getByRole("textbox", {name: "Comment"}), {target: {value: "Discussion only"}});
   fireEvent.click(screen.getByRole("button", {name: "Send"}));
   await waitFor(() => expect(command).toHaveBeenCalledWith("std.threads", expect.stringMatching(/^thread\./),
     expect.objectContaining({to: []}), undefined, expect.any(String)));
   view.rerenderWork({ ...w, plugins: [] });
-  expect(screen.queryByRole("combobox", { name: "Message target" })).toBeNull();
+  expect(screen.queryByRole("button", { name: /^Message target/ })).toBeNull();
   expect(screen.getByRole("textbox", { name: "Comment" })).toBeTruthy();
 });
 

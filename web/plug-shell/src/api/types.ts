@@ -207,7 +207,37 @@ export interface CommittedEntry {
   }[];
   edge_diffs: { before: Edge | null; after: Edge | null }[];
 }
+export type ActivityChange =
+  | { kind: string; op: "created" | "deleted" | "updated"; node_id: string; node_type: string; changed_fields: string[] }
+  | { kind: string; op: "linked" | "unlinked" | "updated"; from: string; edge_kind: string; to: Edge["to"]; changed_props: string[] };
+
+export interface ActivityEntry {
+  rev: number;
+  ontology_rev: number;
+  actor_id: string;
+  timestamp_ms: number;
+  changes: ActivityChange[];
+  changes_truncated: number;
+}
+export interface ActivityQuery {
+  include_empty?: boolean;
+  before_rev?: number;
+  limit?: number;
+  kinds?: string[];
+  node_ids?: string[];
+  within?: { root: string; edges: string[]; max_depth: number };
+  actor_ids?: string[];
+}
+export interface ActivityPage {
+  incarnation: string;
+  head_rev: number;
+  entries: ActivityEntry[];
+  next_before_rev: number | null;
+  scan_limit_reached: boolean;
+}
+
 export interface RpcMethods {
+  "history.query": [ActivityQuery, ActivityPage];
   "space.create": [
     {
       space_id?: string;

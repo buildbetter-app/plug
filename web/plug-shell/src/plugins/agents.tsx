@@ -1,3 +1,5 @@
+import { Avatar } from "../components/Avatar";
+import { PrincipalPicker } from "../components/PrincipalPicker";
 import { useEffect, useRef, useState } from "react";
 import { PlugError, type PlugClient } from "../api/plugClient";
 import type { Fields, GraphNode } from "../api/types";
@@ -116,16 +118,19 @@ function presenceLabel(status?: string) {
 
 export function ChannelContractBar({
   agent,
+  node,
   provider,
   presence,
 }: {
   agent?: string;
+  node?: GraphNode;
   provider?: string;
   presence?: string;
 }) {
   return (
     <div className="grid gap-1 text-xs text-muted-foreground" role="status">
       <p>
+        {agent && provider && <Avatar node={node} fallback={agent} size="xs" decorative />}{" "}
         {agent && provider
           ? `Replies appear here in Plug · Wakes ${agent} via ${provider}`
           : "Saved in Plug only · No agent will be woken"}
@@ -175,25 +180,13 @@ export function useDiscussionChannel(target: GraphNode, managerChat: boolean) {
       {enabled && providers.length > 0 && (
         <div className="flex items-center gap-1.5">
           <AgentPresenceDot presence={presence?.presence} />
-          <NativeSelect
-            aria-label="Message target"
-            value={staleSelection ? "plug-only" : value}
-            wrapperClassName="max-w-full"
-            className="h-7 text-xs"
-            onChange={(e) => setSelection({ target: target.id, value: e.target.value })}
-          >
-            <option value="">
-              To: {manager ? nameOf(manager) : "Default route"}
-              {!value && presence ? ` (${presenceLabel(presence.presence)})` : ""}
-            </option>
-            <option value="plug-only">Plug discussion only</option>
-            {agents.map((n) => (
-              <option key={n.id} value={n.id}>
-                To: {nameOf(n)}
-                {value === n.id && presence ? ` (${presenceLabel(presence.presence)})` : ""}
-              </option>
-            ))}
-          </NativeSelect>
+          <PrincipalPicker label="Message target" className="max-w-full text-xs" value={staleSelection ? "plug-only" : value}
+            onChange={id => setSelection({ target: target.id, value: id })} options={[
+              { id: "", name: manager ? nameOf(manager) : "Default route", node: manager, avatar: !!manager,
+                label: "To: " + (manager ? nameOf(manager) : "Default route") + (!value && presence ? " (" + presenceLabel(presence.presence) + ")" : "") },
+              { id: "plug-only", name: "Plug discussion only", avatar: false },
+              ...agents.map(n => ({ id: n.id, name: nameOf(n), node: n, label: "To: " + nameOf(n) + (value === n.id && presence ? " (" + presenceLabel(presence.presence) + ")" : "") })),
+            ]} />
         </div>
       )}
       {checking ? (
@@ -203,7 +196,7 @@ export function useDiscussionChannel(target: GraphNode, managerChat: boolean) {
       ) : !managerChat && enabled && providers.length > 0 && value !== "plug-only" && !staleSelection ? (
         <p className="text-xs text-muted-foreground">Replies appear here in Plug · Space rules determine delivery</p>
       ) : (
-        <ChannelContractBar agent={recipient} provider={provider?.display_name} presence={presence?.presence} />
+        <ChannelContractBar node={selected} agent={recipient} provider={provider?.display_name} presence={presence?.presence} />
       )}
     </div>
   );
@@ -237,7 +230,7 @@ export function MessageDeliveryStrip({ receipts }: { receipts: DeliveryReceipt[]
             >
               {label}
             </Badge>
-            {receipts.length > 1 && (recipient ? nameOf(recipient) : row.subscriber_id)}
+            {receipts.length > 1 && <Avatar node={recipient} fallback={row.subscriber_id} size="xs" full />}
             {label === "Not delivered" && row.reason}
           </small>
         );

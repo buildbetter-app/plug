@@ -1,3 +1,4 @@
+import { Avatar } from "../components/Avatar";
 import { useEffect, useRef, useState } from "react";
 import type { GraphNode } from "../api/types";
 import { Button } from "../components/ui/button";
@@ -65,7 +66,7 @@ export function MoveProjectDialog({ project, onClose, onMoved }: MoveProjectDial
           <div aria-live="polite" className="grid gap-1 border-t border-border pt-3 text-[13px]">
             <p className="wrap-anywhere">{projectPath(graph, project)} → {destination?.project ? destination.path + " / " : ""}{nameOf(project)}</p>
             <p className="text-muted-foreground">Managing agent: {before?.id === after?.id ? "Unchanged"
-              : (before ? nameOf(before) : "Unassigned") + " → " + (after ? nameOf(after) : "Unassigned")}</p>
+              : <>{before ? <Avatar node={before} size="xs" full /> : "Unassigned"} → {after ? <Avatar node={after} size="xs" full /> : "Unassigned"}</>}</p>
           </div>
         </DialogBody>
         <DialogFooter>

@@ -392,6 +392,7 @@ export function seed() {
       _surface: type("Surface", {}),
     },
     plugins: {
+      "plug.subscriptions": { anchor_edges: ["in_thread", "discusses", "in_milestone", "in_project", "parent_project"] },
       "std.obligations": {
         requirements: [{ mode: "must_be_satisfied", policy_key: "human_decision", node_types: ["task"], applies_when: 'node.fields.kind == "decision"' }],
         policies: {

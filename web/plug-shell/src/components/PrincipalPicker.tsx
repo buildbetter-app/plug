@@ -1,9 +1,10 @@
+import { useContext } from "react";
 import * as Menu from "@radix-ui/react-dropdown-menu";
 import { Check, ChevronDown } from "lucide-react";
 import type { GraphNode } from "../api/types";
 import { cn } from "../lib/utils";
 import { nameOf, principalFor } from "../model";
-import { useWork } from "../workspace";
+import { Workspace } from "../workspace";
 import { Avatar } from "./Avatar";
 import { Button } from "./ui/button";
 import { DropdownMenuContent } from "./ui/dropdown-menu";
@@ -14,6 +15,7 @@ export interface PrincipalOption {
   label?: string;
   node?: GraphNode;
   agent?: boolean;
+  avatar?: boolean;
 }
 export function principalOption(node: GraphNode): PrincipalOption {
   return { id: node.id, name: nameOf(node), node };
@@ -35,11 +37,11 @@ export function PrincipalPicker({
   className?: string;
   id?: string;
 }) {
-  const { graph } = useWork();
+  const graph = useContext(Workspace)?.graph;
   const selected = options.find((o) => o.id === value);
   const selectedLabel = selected?.label ?? selected?.name ?? empty;
   const portrait = (o: PrincipalOption) => (
-    <Avatar node={o.node ?? principalFor(graph, o.id)} fallback={o.name} identity={o.id} agent={o.agent} decorative />
+    <Avatar node={o.node ?? (graph && principalFor(graph, o.id))} fallback={o.name} identity={o.id} agent={o.agent} decorative />
   );
   return (
     <Menu.Root>
@@ -52,7 +54,7 @@ export function PrincipalPicker({
           title={selectedLabel}
           className={cn("min-w-0 justify-start font-normal", className)}
         >
-          {selected && portrait(selected)}
+          {selected && selected.avatar !== false && (selected.id || selected.node) && portrait(selected)}
           <span className="truncate">{selectedLabel}</span>
           <ChevronDown className="ml-auto shrink-0 text-muted-foreground" />
         </Button>
@@ -71,7 +73,7 @@ export function PrincipalPicker({
               aria-label={o.label ?? o.name}
               className="flex min-h-10 cursor-pointer items-center gap-2 rounded-md px-2.5 py-1.5 text-sm outline-none data-[highlighted]:bg-accent desk:min-h-8"
             >
-              {o.id && portrait(o)}
+              {o.avatar !== false && (o.id || o.node) && portrait(o)}
               <span className="min-w-0 break-words">{o.label ?? o.name}</span>
               <Menu.ItemIndicator className="ml-auto">
                 <Check className="size-4" />

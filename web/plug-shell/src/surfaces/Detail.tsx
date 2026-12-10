@@ -357,7 +357,6 @@ function Relations({ node, onOpenGraph }: DetailProps) {
 }
 export default function Detail({ node, onOpenGraph }: DetailProps) {
   const { graph, client, run, session, inspect, headRev, openDecision } = useWork();
-  const [historyOpen, setHistoryOpen] = useState(false);
   const [editing, setEditing] = useState(false);
   const type = graph.ontology.node_types[node.node_type],
     traits = type?.compose?.map((c) => c.trait) ?? [];
@@ -440,12 +439,9 @@ export default function Detail({ node, onOpenGraph }: DetailProps) {
           <Description node={node} rich={false} fieldKey="description" />
         )}
       {["task", "release", "project", "milestone"].includes(node.node_type) && <Relations node={node} onOpenGraph={onOpenGraph} />}
-      <details onToggle={e => setHistoryOpen(e.currentTarget.open)}>
-        <summary className="cursor-pointer text-sm font-medium">History</summary>
-        {historyOpen && <Suspense fallback={<p role="status">Loading history…</p>}>
-          <NodeHistoryPanel nodeId={node.id} client={client} graph={graph} headRev={headRev} onInspectNode={inspect} />
-        </Suspense>}
-      </details>
+      <Suspense fallback={null}>
+        <NodeHistoryPanel nodeId={node.id} client={client} graph={graph} headRev={headRev} onInspectNode={inspect} />
+      </Suspense>
       {traits.includes("std.claimable") && (
         <section className="grid gap-2.5">
           <SectionLabel>
@@ -502,7 +498,7 @@ export default function Detail({ node, onOpenGraph }: DetailProps) {
                       {field(n, "dismiss_reason") && <span>{humanize(field(n, "dismiss_reason"))}</span>}
                       {field(n, "dismiss_note") && <p className="whitespace-pre-wrap wrap-anywhere">{field(n, "dismiss_note")}</p>}
                       <span>
-                        {field(n, "dismissed_by") && authorName(graph, field(n, "dismissed_by"))}
+                        {field(n, "dismissed_by") && <ActorAvatar actor={field(n, "dismissed_by")} size="xs" full />}
                         {field(n, "dismissed_by") && dismissedAt && " · "}
                         {dismissedAt && Number.isFinite(dismissedAt.getTime()) && <time dateTime={dismissedAt.toISOString()}>{dismissedAt.toLocaleString()}</time>}
                       </span>

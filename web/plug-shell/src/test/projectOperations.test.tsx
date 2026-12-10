@@ -148,7 +148,9 @@ describe("project placement", () => {
     fireEvent.change(screen.getByRole("searchbox"), { target: { value: "new" } });
     fireEvent.click(screen.getByRole("radio", { name: "New" }));
     expect(screen.getByText("Old / Product → New / Product")).toBeTruthy();
-    expect(screen.getByText("Managing agent: Ada → Jo")).toBeTruthy();
+    const managers = screen.getByText("Managing agent:", { exact: false }).closest("p")!;
+    expect(within(managers).getByText("Ada")).toBeTruthy();
+    expect(within(managers).getByText("Jo")).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "Move project" }));
     await waitFor(() => expect(moved).toHaveBeenCalledOnce());
     expect(commits[0].ops).toEqual([
@@ -340,7 +342,7 @@ it("renders dismissed history with reason, note, actor and time distinct from ap
   const row = within(screen.getByText("Dismissed").closest("li")!);
   expect(row.getByText("Proceeded without answer")).toBeTruthy();
   expect(row.getByText("Already shipped")).toBeTruthy();
-  expect(row.getByText(/Pat/).querySelector("time")?.dateTime).toBe("2023-11-14T22:13:20.000Z");
+  expect(row.getByText("Pat").closest("li")!.querySelector("time")?.dateTime).toBe("2023-11-14T22:13:20.000Z");
   expect(screen.getByText("Dismissed").className).not.toBe(screen.getByText("Approved").className);
   expect(screen.getByText("Dismissed").className).not.toBe(screen.getByText("Vetoed").className);
   const jump = screen.getByRole("link", { name: "Open in dependency graph" });

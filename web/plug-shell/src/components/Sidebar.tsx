@@ -59,7 +59,7 @@ export function NavItem({
     >
       {icon}
       <span className="min-w-0 flex-1 truncate">{label}</span>
-      {!!count && <CountBadge count={count} />}
+      {count !== undefined && <CountBadge count={count} />}
     </button>
   );
 }
