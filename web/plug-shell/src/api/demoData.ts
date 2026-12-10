@@ -392,6 +392,13 @@ export function seed() {
       _obligation: type("Obligation", {}),
       _surface: type("Surface", {}),
     },
+    edge_types: {
+      in_project: { from_types: ["task", "milestone"], to_types: ["project"], max_out: 1, on_delete_to: "restrict" },
+      in_milestone: { from_types: ["task"], to_types: ["milestone"], max_out: 1 },
+      blocks: { from_types: ["task"], to_types: ["task"], acyclic: true },
+      owned_by: { from_types: ["task", "release"], to_traits: ["std.principal"], max_out: 1 },
+      agent_manager: { from_types: ["project"], to_types: ["agent"], max_out: 1 },
+    },
     plugins: {
       "plug.shell": structuredClone(shellManifest),
       "plug.subscriptions": { anchor_edges: ["in_thread", "discusses", "in_milestone", "in_project", "parent_project"] },

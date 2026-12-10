@@ -4,6 +4,7 @@
     "desktop": { "navigation": "left", "project_chat": "right" },
     "mobile": { "navigation": "bottom", "project_chat": "tab" }
   },
+  "ontology_view": { "initial_type": "task" },
   "mentions": {
     "node_types": "*",
     "address_principals": true,
