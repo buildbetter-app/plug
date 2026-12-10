@@ -22,7 +22,7 @@ tokio.workspace = true
 tower-http = { version = "0.6", features = ["fs"] }
 
 [dev-dependencies]
-jsonwebtoken = "9.3"
+jsonwebtoken.workspace = true
 plug-store-sqlite = { path = "../plug-store-sqlite" }
 reqwest = { version = "0.13", default-features = false, features = ["json", "stream", "rustls"] }
 tokio = { workspace = true, features = ["net"] }
