@@ -14,6 +14,7 @@
 
 /* Direction A grounds, ink and controls, shared by surfaces and extensions. */
 :root {
+  --kanban-col-width: 296px;
   color-scheme: dark;
   --radius: 0.5rem;
   /* Grounds */
@@ -621,7 +622,6 @@
   .status-card {
     background: var(--bg-card);
     border: 1px solid var(--border-card);
-    border-left: 2px solid var(--violet-accent);
     border-radius: 8px;
     padding: 18px 22px;
   }
@@ -636,7 +636,7 @@
   }
 
   .status-card-author {
-    color: var(--violet-work);
+    color: var(--ink-ui);
     font-weight: 500;
   }
 
@@ -903,8 +903,8 @@
   }
 
   .msg.user {
-    background: rgba(124, 58, 237, 0.12);
-    border-color: rgba(139, 92, 246, 0.25);
+    background: var(--bg-tree);
+    border-color: var(--border-control);
     color: var(--ink-primary);
     align-self: flex-end;
     max-width: 92%;

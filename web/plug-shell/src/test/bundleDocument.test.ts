@@ -8,6 +8,20 @@ const html = readFileSync(
 );
 
 describe("uploadable Linear bundle", () => {
+  it("locks lane widths on desktop and small screens and wraps long card content", () => {
+    const css = new DOMParser().parseFromString(html, "text/html").querySelector("style")!.textContent!;
+    const desktop = css.match(/\.lane\s*\{([^}]+)\}/)![1];
+    const mobile = css.match(/@media\s*\(max-width: 640px\)\s*\{\s*\.lane\s*\{([^}]+)\}/)![1];
+    for (const [rules, width] of [[desktop, "296px"], [mobile, "min(296px, 85vw)"]]) {
+      const declarations = rules.split(";").map(rule => rule.trim());
+      for (const prop of ["width", "min-width", "max-width"]) expect(declarations).toContain(prop + ": " + width);
+      expect(declarations).toContain("flex: 0 0 " + width);
+    }
+    expect(desktop).toContain("min-inline-size: 0;");
+    expect(desktop).toContain("overflow: hidden;");
+    expect(css).toMatch(/article\s*\{[^}]*overflow-wrap: anywhere;/);
+  });
+
   it("contains only hashable inline blocks and no external resources", () => {
     const doc = new DOMParser().parseFromString(html, "text/html");
     expect(doc.querySelectorAll("script")).toHaveLength(1);
