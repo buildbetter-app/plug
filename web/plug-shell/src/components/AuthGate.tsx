@@ -106,7 +106,7 @@ export function PasskeyStepUp({
     request.digest ??
     ("target_digest" in request.target ? request.target.target_digest : undefined);
   const outcome =
-    request.outcome ?? (vote ? (vote.outcome === "approve" ? "Approve" : "Veto") : undefined);
+    request.outcome ?? (vote ? (vote.outcome === "approve" ? "Approve" : "Deny") : undefined);
   return (
     <Dialog
       open
@@ -229,7 +229,7 @@ export function PasskeyStepUp({
             <Button
               type="submit"
               size="touch"
-              variant={request.destructive || vote?.outcome === "veto" ? "destructive" : "default"}
+              variant={vote?.outcome === "veto" ? "destructive-outline" : request.destructive ? "destructive" : "default"}
               disabled={busy || !!blocked}
             >
               <Fingerprint />

@@ -176,7 +176,7 @@ export function usePaseoDelivery(
       )}
       {selectedPaseoAgent ? (
         <p className="text-[12px] text-muted-foreground">
-          Clicking {readOnly ? "Ask agent" : "Confirm, Veto, or Ask agent"} will queue a live
+          Clicking {readOnly ? "Ask agent" : "Confirm, Deny, or Ask agent"} will queue a live
           message to{" "}
           <span className="font-medium text-foreground">
             {displayName(selectedPaseoAgent)}

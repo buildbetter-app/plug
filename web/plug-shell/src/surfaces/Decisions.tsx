@@ -4,11 +4,9 @@ import {
   ChevronLeft,
   ChevronRight,
   Hourglass,
-  ListChecks,
   ListFilter,
   Lock,
   Search,
-  ToggleRight,
   X,
 } from "lucide-react";
 import {
@@ -35,7 +33,7 @@ import {
   CollapsibleContent,
   CollapsibleTrigger,
 } from "../components/ui/collapsible";
-import { Input, Kbd } from "../components/ui/input";
+import { Input, Kbd, NativeSelect } from "../components/ui/input";
 import {
   Sheet,
   SheetBody,
@@ -44,7 +42,6 @@ import {
   SheetHeader,
   SheetTitle,
 } from "../components/ui/sheet";
-import { Segmented } from "../components/ui/tabs";
 import { ToastStack, type ToastMessage } from "../components/ui/toast";
 import type { PendingDelivery } from "../plugins/paseoBridge";
 import DecisionReader from "./DecisionReader";
@@ -94,24 +91,10 @@ function DecisionRow({
               <span className="max-w-[40%] truncate">{nameOf(item.project)}</span>
             )}
             {item.targetState && <StateBadge state={item.targetState} className="text-xs" />}
-            <span
-              className="inline-flex items-center gap-1"
-              title={item.schema ? "Structured options" : "Approve or veto"}
-            >
-              {item.schema ? (
-                <>
-                  <ListChecks className="size-3" />
-                  Options
-                </>
-              ) : (
-                <>
-                  <ToggleRight className="size-3" />
-                  Binary
-                </>
-              )}
-            </span>
-            {item.updatedAt > 0 && (
-              <span className="ml-auto shrink-0 tabular-nums">{relTime(item.updatedAt)}</span>
+            {!!item.obligation.created_at_ms && (
+              <span className="ml-auto shrink-0 tabular-nums">
+                Opened {relTime(item.obligation.created_at_ms)}
+              </span>
             )}
           </span>
         </span>
@@ -227,12 +210,12 @@ export default function Decisions({
     [split, query, projectFilter, priority],
   );
   const closed = useMemo(
-    () => filterDecisions(split.closed, { query, project: projectFilter }),
-    [split, query, projectFilter],
+    () => filterDecisions(split.closed, { query, project: projectFilter, priority }),
+    [split, query, projectFilter, priority],
   );
   const waiting = useMemo(
-    () => filterDecisions(split.waiting, { query, project: projectFilter }),
-    [split, query, projectFilter],
+    () => filterDecisions(split.waiting, { query, project: projectFilter, priority }),
+    [split, query, projectFilter, priority],
   );
   const filtered = !!(query.trim() || projectFilter || priority !== "all");
 
@@ -260,13 +243,16 @@ export default function Decisions({
         !has(split.needsYou) &&
         !has(split.closed) &&
         !has(split.waiting);
-      const filteredOut = has(split.needsYou) && !has(visible) && visible.length > 0;
+      const filteredOut =
+        (has(split.needsYou) && !has(visible)) ||
+        (has(split.closed) && !has(closed)) ||
+        (has(split.waiting) && !has(waiting));
       if (!outOfScope && !filteredOut) return;
     }
-    const first = visible[0] ?? split.needsYou[0];
+    const first = visible[0];
     if (first) select(first.obligation.id, { replace: true });
     else if (current) select(undefined, { replace: true });
-  }, [selected, visible, split, current, select, project, milestone]);
+  }, [selected, visible, closed, waiting, split, current, select, project, milestone]);
 
   const navList = useMemo(
     () => [...visible, ...(closedOpen ? closed : []), ...(waitingOpen ? waiting : [])],
@@ -398,13 +384,13 @@ export default function Decisions({
           </button>
         )}
       </label>
-      <Segmented
-        label="Priority filter"
-        className="w-full [&>button]:flex-1"
+      <NativeSelect
+        aria-label="Filter by priority"
         value={priority}
-        onValueChange={setPriority}
-        options={priorityFilters}
-      />
+        onChange={(e) => setPriority(e.target.value as PriorityFilter)}
+      >
+        {priorityFilters.map(({ value, label }) => <option key={value} value={value}>{label}</option>)}
+      </NativeSelect>
       {counts.length > 1 && (
         <div
           role="group"
@@ -437,6 +423,12 @@ export default function Decisions({
     </div>
   );
 
+  const clearFilters = () => {
+    setQuery("");
+    setProjectFilter("");
+    setPriority("all");
+  };
+
   const queue = (
     <div ref={listRef}>
       <div className="flex items-center gap-2 px-3 pt-3 pb-1.5">
@@ -467,11 +459,7 @@ export default function Decisions({
           <Button
             variant="link"
             size="sm"
-            onClick={() => {
-              setQuery("");
-              setProjectFilter("");
-              setPriority("all");
-            }}
+            onClick={clearFilters}
           >
             Clear filters
           </Button>
@@ -512,6 +500,11 @@ export default function Decisions({
       onNotice={notice}
       onSkip={navList.length > 1 || navIndex < 0 ? () => step(1) : undefined}
     />
+  ) : !visible.length && split.needsYou.length ? (
+    <Empty className="h-full">
+      No matching decisions
+      <Button variant="link" onClick={clearFilters}>Clear filters</Button>
+    </Empty>
   ) : (
     <div className="flex h-full flex-col items-center justify-center gap-3 px-6 py-16 text-center">
       <span className="inline-flex size-11 items-center justify-center rounded-full bg-primary/10 text-primary">

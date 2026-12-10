@@ -19,7 +19,7 @@ export const buttonVariants = cva(
         destructive:
           "bg-destructive text-destructive-foreground hover:bg-destructive/90",
         "destructive-outline":
-          "border border-destructive/45 text-destructive hover:bg-destructive/10",
+          "border border-red-400/70 bg-black text-red-400 hover:border-red-400 hover:text-red-300",
         link: "h-auto px-0 text-state-review underline-offset-4 hover:underline active:scale-100",
       },
       size: {
