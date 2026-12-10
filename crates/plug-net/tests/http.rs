@@ -260,6 +260,60 @@ async fn graph_queries_edges_history_and_idempotency() {
 }
 
 #[tokio::test]
+async fn history_query_wire_shape_and_actor_filtered_pages() {
+    let f = Fixture::new().await;
+    let viewer = f.mint("reader", None).await;
+    let commit = f.rpc("tx.apply",json!({"changeset":{"ops":[
+        {"op":"create_node","node_type":"task","temp_key":"$a","fields":{"body":"first-value"}},
+        {"op":"create_node","node_type":"task","temp_key":"$b"},
+        {"op":"link_edge","kind":"links","from":"$a","to":{"kind":"local","value":"$b"}}
+    ]}})).await;
+    let hidden = f
+        .create_node("secret", json!({"label":"hidden-value"}))
+        .await;
+    let (a, b) = (
+        &commit["results"][0]["node_id"],
+        &commit["results"][1]["node_id"],
+    );
+    let params = json!({"node_ids":[b],"kinds":["node:task","edge:links:linked"],"limit":1});
+    let p = f.rpc("history.query", params.clone()).await;
+    let entry = &p["entries"][0];
+    assert_eq!(
+        entry["changes"],
+        json!([
+            {"kind":"node:task:created","op":"created","node_id":b,"node_type":"task","changed_fields":[]},
+            {"kind":"edge:links:linked","op":"linked","from":a,"edge_kind":"links","to":{"kind":"local","value":b},"changed_props":[]}
+        ])
+    );
+    assert_eq!(p["incarnation"], commit["incarnation"]);
+    assert_eq!(p["head_rev"], commit["revision"].as_u64().unwrap() + 1);
+    assert_eq!(p["next_before_rev"], commit["revision"]);
+    assert_eq!(p["scan_limit_reached"], false);
+    assert!(entry["timestamp_ms"].is_number());
+    assert_eq!(entry["actor_id"], "local:anonymous");
+    assert_eq!(entry["ontology_rev"], 1);
+    let restricted = |method, params| {
+        f.request(method, params)
+            .bearer_auth(viewer["token"].as_str().unwrap())
+    };
+    let visible = success(restricted("history.query", params)).await;
+    assert_eq!(
+        visible["entries"][0]["changes"].as_array().unwrap().len(),
+        1
+    );
+    let none = success(restricted("history.query", json!({"node_ids":[hidden]}))).await;
+    assert_eq!(none["entries"], json!([]));
+    let list = success(restricted(
+        "history.list",
+        json!({"after_rev":commit["revision"]}),
+    ))
+    .await;
+    assert_eq!(list, json!({"entries":[]}));
+    let bad = envelope(f.request("history.query", json!({"before_rev":"oops"}))).await;
+    assert_eq!(bad["error"]["data"]["code"], "invalid_request");
+}
+
+#[tokio::test]
 async fn plugin_transitions_leases_crdt_and_ontology_rail() {
     let f = Fixture::new().await;
     let node = f.create_node("task", json!({"body":"Draft"})).await;
@@ -454,6 +508,9 @@ async fn sse_catchup_and_live_delivery_filter_every_revision() {
     let hidden = event(&mut stream, &mut buffer).await;
     assert_eq!(hidden["node_diffs"], json!([]));
     assert_eq!(hidden["rev"], start + 1);
+    assert_eq!(hidden["redacted"], true);
+    assert_eq!(hidden["timestamp_ms"], 0);
+    assert_eq!(hidden["actor_id"], "system:redacted");
     assert_eq!(
         event(&mut stream, &mut buffer).await["node_diffs"][0]["node_id"],
         public

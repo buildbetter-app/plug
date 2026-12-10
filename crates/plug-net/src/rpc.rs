@@ -341,6 +341,11 @@ impl Server {
                         .await?
                 ))
             }
+            "history.query" => {
+                let query = serde_json::from_value(params.clone())
+                    .map_err(|_| invalid("invalid history.query parameters"))?;
+                Ok(json!(kernel.query_history(actor, space, query).await?))
+            }
             "history.list" => {
                 let after = optional(params, "after_rev")?.unwrap_or(Revision::ZERO);
                 let limit = optional(params, "limit")?.unwrap_or(100);

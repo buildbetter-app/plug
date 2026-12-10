@@ -208,6 +208,25 @@ pub trait StorageReader: Send + Sync {
         after_rev: Revision,
         limit: usize,
     ) -> Result<Vec<CommittedEntry>, StorageError>;
+
+    /// Newest first, strictly below `before_rev` (or from the snapshot head).
+    /// The default adapts readers of the gapless forward journal. Storage drivers
+    /// override it with a reverse primary-key seek.
+    async fn scan_revisions_desc(
+        &self,
+        before_rev: Option<Revision>,
+        limit: usize,
+    ) -> Result<Vec<CommittedEntry>, StorageError> {
+        let head = self.space_meta().await?.head_rev.0;
+        let last = before_rev.map_or(head, |r| head.min(r.0.saturating_sub(1)));
+        let after = Revision(last.saturating_sub(limit as u64));
+        let mut rows = self
+            .scan_revisions(after, (last - after.0) as usize)
+            .await?;
+        rows.retain(|entry| entry.rev.0 <= last);
+        rows.reverse();
+        Ok(rows)
+    }
 }
 
 #[async_trait]
