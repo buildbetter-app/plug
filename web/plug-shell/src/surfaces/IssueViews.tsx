@@ -140,12 +140,12 @@ function IssueCard({
       <button
         type="button"
         title={nameOf(node)}
-        className="min-w-0 text-left text-[14px] leading-snug font-medium text-foreground hover:underline hover:decoration-border-strong hover:underline-offset-2 desk:text-[13.5px]"
+        className="min-w-0 text-left text-[0.8125rem] leading-snug font-medium text-foreground hover:underline hover:decoration-border-strong hover:underline-offset-2"
         onClick={() => inspect(node)}
       >
-        <span className="line-clamp-2">{nameOf(node)}</span>
+        <span className="line-clamp-2 min-h-[2lh]">{nameOf(node)}</span>
       </button>
-      <div className="flex flex-wrap items-center gap-2">
+      <div className="flex min-h-5 flex-wrap items-center gap-2">
         <Kind node={node} />
         {milestone && <Milestone name={nameOf(milestone)} />}
       </div>
