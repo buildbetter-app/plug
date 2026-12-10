@@ -263,4 +263,12 @@ impl<'a> StorageReader for OverlayReader<'a> {
     ) -> Result<Vec<CommittedEntry>, StorageError> {
         self.base.scan_revisions(after_rev, limit).await
     }
+
+    async fn scan_revisions_desc(
+        &self,
+        before_rev: Option<Revision>,
+        limit: usize,
+    ) -> Result<Vec<CommittedEntry>, StorageError> {
+        self.base.scan_revisions_desc(before_rev, limit).await
+    }
 }

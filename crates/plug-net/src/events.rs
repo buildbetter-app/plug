@@ -5,7 +5,7 @@ use axum::{
     response::sse::{Event, KeepAlive, Sse},
 };
 use plug_model::{CommittedEntry, Revision};
-use plug_plugin_api::HookPlugin;
+use plug_plugin_api::{ActorContext, HookPlugin};
 use serde::Deserialize;
 use std::{
     collections::HashMap,
@@ -52,6 +52,21 @@ impl HookPlugin for BroadcastHook {
 pub(super) struct After {
     after_rev: Option<Revision>,
 }
+async fn replay_page(
+    app: &Server,
+    actor: &ActorContext,
+    space: &SpaceId,
+    after: Revision,
+) -> Result<Vec<(Revision, Option<CommittedEntry>)>, ApiError> {
+    Ok(app
+        .kernel
+        .authorized_snapshot(actor, space)
+        .await?
+        .replay_positions(after, PAGE)
+        .await?)
+}
+
+const PAGE: usize = 128;
 pub(super) async fn stream(
     State(app): State<App>,
     Path(id): Path<String>,
@@ -74,8 +89,7 @@ pub(super) async fn stream(
         (app.base_actor(&space, peer, &h).await?, None)
     };
     let (sub, mut rx) = app.events.subscribe(&space);
-    const PAGE: usize = 128;
-    let mut entries = app.kernel.history(&actor, &space, after, PAGE).await?;
+    let mut entries = replay_page(&app, &actor, &space, after).await?;
     let mut stopping = app.stopping.subscribe();
     let stream = async_stream::stream! {
         let _subscription = sub;
@@ -99,8 +113,12 @@ pub(super) async fn stream(
                 return;
             }
             let full = entries.len() == PAGE;
-            for entry in entries {
-                after = entry.rev;
+            for (rev, entry) in entries {
+                after = rev;
+                let entry = entry.unwrap_or_else(|| CommittedEntry {
+                    rev, actor_id: plug_model::ActorId::system("redacted"), timestamp_ms: 0,
+                    ontology_rev: 0, node_diffs: vec![], edge_diffs: vec![], redacted: true,
+                });
                 let event = Event::default().id(after.to_string()).event("commit");
                 let Ok(event) = event.json_data(entry) else { return };
                 yield Ok::<_, Infallible>(event);
@@ -118,7 +136,7 @@ pub(super) async fn stream(
             if current.id != actor.id {
                 return;
             }
-            let Ok(page) = app.kernel.history(&current, &space, after, PAGE).await else { return };
+            let Ok(page) = replay_page(&app, &current, &space, after).await else { return };
             entries = page;
         }
     };

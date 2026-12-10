@@ -4,6 +4,7 @@ use crate::auth::run_authorization_chain;
 use async_trait::async_trait;
 use plug_model::*;
 use plug_plugin_api::*;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 pub struct AuthorizedReader {
@@ -12,6 +13,20 @@ pub struct AuthorizedReader {
     pub(crate) actor: ActorContext,
     pub(crate) policies: Vec<Arc<dyn AuthorizationPlugin>>,
     pub(crate) clock: Arc<dyn Clock>,
+}
+
+/// Provenance stays inside the kernel. It distinguishes a missing before image
+/// from a denied one even when successive commits share the same timestamp.
+pub(crate) struct VisibleRevision {
+    pub entry: CommittedEntry,
+    pub hidden_node_befores: HashSet<usize>,
+    pub hidden_edge_befores: HashSet<usize>,
+}
+
+#[derive(Clone, Copy)]
+struct ImageAccess {
+    before: bool,
+    after: bool,
 }
 
 impl AuthorizedReader {
@@ -72,7 +87,8 @@ impl AuthorizedReader {
     async fn historical_edge_visible(
         &self,
         edge: &Edge,
-        nodes: &[NodeDiff],
+        images: &HashMap<NodeId, ImageAccess>,
+        before: bool,
     ) -> Result<bool, StorageError> {
         if !self
             .permits(
@@ -83,24 +99,144 @@ impl AuthorizedReader {
         {
             return Ok(false);
         }
-        let mut ids = vec![edge.from];
-        if let Endpoint::Local(to) = edge.to {
-            ids.push(to);
-        }
-        for id in ids {
-            if let Some(current) = self.inner.get_node(id).await? {
-                if !self.node_visible(&current).await? {
-                    return Ok(false);
+        let to = match edge.to {
+            Endpoint::Local(id) => Some(id),
+            Endpoint::External(_) => None,
+        };
+        for id in std::iter::once(edge.from).chain(to) {
+            let visible = match images.get(&id) {
+                Some(access) => {
+                    if before {
+                        access.before
+                    } else {
+                        access.after
+                    }
                 }
-            } else if !nodes
-                .iter()
-                .any(|d| d.node_id == id && d.after.is_none() && d.before.is_some())
-            {
+                None => self.get_node(id).await?.is_some(),
+            };
+            if !visible {
                 return Ok(false);
             }
         }
         Ok(true)
     }
+
+    async fn authorize_revision(
+        &self,
+        mut entry: CommittedEntry,
+    ) -> Result<Option<VisibleRevision>, StorageError> {
+        let had_diffs = !entry.node_diffs.is_empty() || !entry.edge_diffs.is_empty();
+        let mut images = HashMap::new();
+        let mut hidden_node_befores = HashSet::new();
+        let mut hidden_edge_befores = HashSet::new();
+        for mut diff in std::mem::take(&mut entry.node_diffs) {
+            // A currently private node must also stay private in older commits.
+            // For a deleted node the remaining evidence is its historical image.
+            let current = self.inner.get_node(diff.node_id).await?;
+            let current_visible = match &current {
+                Some(current) => self.node_visible(current).await?,
+                None => true,
+            };
+            let before = match &diff.before {
+                Some(n) if current_visible => self.node_visible(n).await?,
+                _ => false,
+            };
+            let after = match &diff.after {
+                Some(n) if current_visible => self.node_visible(n).await?,
+                _ => false,
+            };
+            // For a missing current endpoint only its same-entry deletion
+            // can establish visibility of an incident historical edge.
+            images.insert(
+                diff.node_id,
+                ImageAccess {
+                    before: before && (current.is_some() || diff.after.is_none()),
+                    after: after && current.is_some(),
+                },
+            );
+            let visible = if diff.after.is_some() { after } else { before };
+            if !visible {
+                continue;
+            }
+            if !before && diff.before.take().is_some() {
+                hidden_node_befores.insert(entry.node_diffs.len());
+            }
+            entry.node_diffs.push(diff);
+        }
+
+        for mut diff in std::mem::take(&mut entry.edge_diffs) {
+            let Some(key) = diff.after.as_ref().or(diff.before.as_ref()) else {
+                continue;
+            };
+            if let Some(current) = self.inner.get_edge(key.from, &key.kind, &key.to).await?
+                && !self
+                    .permits(
+                        AuthorizationAction::ReadEdge,
+                        AuthorizationResource::Edge(&current),
+                    )
+                    .await?
+            {
+                continue;
+            }
+            if let Some(after) = &diff.after
+                && !self.historical_edge_visible(after, &images, false).await?
+            {
+                continue;
+            }
+            if let Some(before) = &diff.before
+                && !self.historical_edge_visible(before, &images, true).await?
+            {
+                if diff.after.is_none() {
+                    continue;
+                }
+                diff.before = None;
+                hidden_edge_befores.insert(entry.edge_diffs.len());
+            }
+            entry.edge_diffs.push(diff);
+        }
+        if had_diffs && entry.node_diffs.is_empty() && entry.edge_diffs.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(VisibleRevision {
+            entry,
+            hidden_node_befores,
+            hidden_edge_befores,
+        }))
+    }
+
+    /// Gapless cursor positions for event-stream consumers. A fully hidden
+    /// commit carries only its revision; no actor, clock or ontology metadata.
+    pub async fn replay_positions(
+        &self,
+        after: Revision,
+        limit: usize,
+    ) -> Result<Vec<(Revision, Option<CommittedEntry>)>, StorageError> {
+        let rows = self.inner.scan_revisions(after, limit).await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            out.push((
+                row.rev,
+                self.authorize_revision(row).await?.map(|v| v.entry),
+            ));
+        }
+        self.checked(out).await
+    }
+
+    /// Keep each examined position for feed pagination, including hidden commits.
+    /// Only the authorized payload is available to the projector.
+    pub(crate) async fn history_window(
+        &self,
+        before: Option<Revision>,
+        limit: usize,
+    ) -> Result<Vec<(Revision, Option<VisibleRevision>)>, StorageError> {
+        let rows = self.inner.scan_revisions_desc(before, limit).await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            out.push((row.rev, self.authorize_revision(row).await?));
+        }
+        self.checked(out).await
+    }
+
     async fn edges(&self, edges: Vec<Edge>) -> Result<Vec<Edge>, StorageError> {
         let mut visible = Vec::new();
         for e in edges {
@@ -261,49 +397,41 @@ impl StorageReader for AuthorizedReader {
     }
     async fn scan_revisions(
         &self,
-        after: Revision,
+        mut after: Revision,
         limit: usize,
     ) -> Result<Vec<CommittedEntry>, StorageError> {
-        let mut rows = self.inner.scan_revisions(after, limit).await?;
-        for entry in &mut rows {
-            let mut nodes = Vec::new();
-            for mut d in std::mem::take(&mut entry.node_diffs) {
-                let Some(sample) = d.after.as_ref().or(d.before.as_ref()) else {
-                    continue;
-                };
-                if !self.node_visible(sample).await? {
-                    continue;
-                }
-                if d.after.is_some()
-                    && let Some(b) = &d.before
-                    && !self.node_visible(b).await?
-                {
-                    d.before = None;
-                }
-                nodes.push(d);
+        let mut out = Vec::new();
+        while out.len() < limit {
+            let rows = self
+                .replay_positions(after, (limit - out.len()).min(64))
+                .await?;
+            let Some((last, _)) = rows.last() else { break };
+            after = *last;
+            out.extend(rows.into_iter().filter_map(|(_, row)| row));
+            if after >= self.meta.head_rev {
+                break;
             }
-            entry.node_diffs = nodes;
-            let mut edges = Vec::new();
-            for mut d in std::mem::take(&mut entry.edge_diffs) {
-                let Some(sample) = d.after.as_ref().or(d.before.as_ref()) else {
-                    continue;
-                };
-                if !self
-                    .historical_edge_visible(sample, &entry.node_diffs)
-                    .await?
-                {
-                    continue;
-                }
-                if d.after.is_some()
-                    && let Some(b) = &d.before
-                    && !self.historical_edge_visible(b, &entry.node_diffs).await?
-                {
-                    d.before = None;
-                }
-                edges.push(d);
-            }
-            entry.edge_diffs = edges;
         }
-        self.checked(rows).await
+        self.checked(out).await
+    }
+
+    async fn scan_revisions_desc(
+        &self,
+        mut before_rev: Option<Revision>,
+        limit: usize,
+    ) -> Result<Vec<CommittedEntry>, StorageError> {
+        let mut out = Vec::new();
+        while out.len() < limit {
+            let rows = self
+                .history_window(before_rev, (limit - out.len()).min(64))
+                .await?;
+            let Some((last, _)) = rows.last() else { break };
+            before_rev = Some(*last);
+            out.extend(
+                rows.into_iter()
+                    .filter_map(|(_, visible)| visible.map(|v| v.entry)),
+            );
+        }
+        self.checked(out).await
     }
 }

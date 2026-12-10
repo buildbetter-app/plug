@@ -1,3 +1,7 @@
+pub mod activity;
+pub use activity::{
+    ActivityChange, ActivityEntry, ActivityOp, HistoryQuery, HistoryQueryResult, HistoryScope,
+};
 pub mod auth;
 mod authorized_reader;
 pub use authorized_reader::AuthorizedReader;

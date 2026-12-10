@@ -23,7 +23,8 @@ pub async fn run_storage_conformance_suite(storage: Arc<dyn StorageDriver>) {
     test_order_preserving_indexes_and_uniqueness(storage.clone()).await;
     test_owned_fields_two_phase_plugin_and_private_state(storage.clone()).await;
     test_rail_plan_and_apply_with_delta_revalidation(storage.clone()).await;
-    test_history_redaction_preserves_gapless_revisions(storage).await;
+    test_history_redaction_preserves_gapless_revisions(storage.clone()).await;
+    test_sparse_activity_pagination(storage).await;
 }
 
 fn demo_ontology() -> OntologyDocument {
@@ -953,6 +954,138 @@ async fn test_rail_plan_and_apply_with_delta_revalidation(storage: Arc<dyn Stora
     assert_eq!(titles, vec!["concurrent item", "v1 item"]);
 }
 
+async fn test_sparse_activity_pagination(storage: Arc<dyn StorageDriver>) {
+    use crate::HistoryQuery;
+    use plug_model::CommittedEntry;
+    use plug_plugin_api::CommitBatch;
+
+    let kernel = Kernel::new(
+        storage.clone(),
+        vec![],
+        vec![Arc::new(AllowAllAuthorization)],
+        vec![],
+        vec![],
+    );
+    let actor = ActorContext::anonymous();
+    let space = SpaceId::parse("space-sparse-journal").unwrap();
+    kernel
+        .create_space(&actor, space.clone(), demo_ontology(), None)
+        .await
+        .unwrap();
+
+    // Journal entries of private plugin checkpoints carry no public graph diffs.
+    // Bracket 512 checkpoints with visible writes so the first page is completely
+    // sparse and stops just before the oldest visible revision.
+    let make_nodes = |count, field: &str| ChangeSet {
+        ops: (0..count)
+            .map(|_| Op::CreateNode {
+                temp_key: None,
+                node_type: "thread".into(),
+                fields: serde_json::json!({"payload":field})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            })
+            .collect(),
+        expect: vec![],
+    };
+    let first = kernel
+        .apply_tx(&actor, &space, make_nodes(1, "first"), None, false)
+        .await
+        .unwrap();
+    assert_eq!(first.revision, Revision(1));
+    let meta = storage.get_space_meta(&space).await.unwrap().unwrap();
+    let mut head = first.revision;
+    for _ in 0..512 {
+        let entry = CommittedEntry {
+            rev: head.next(),
+            actor_id: actor.id.clone(),
+            timestamp_ms: meta.last_commit_ts_ms,
+            ontology_rev: meta.ontology_rev,
+            node_diffs: vec![],
+            edge_diffs: vec![],
+            redacted: false,
+        };
+        head = storage
+            .commit(
+                &space,
+                meta.writer_epoch,
+                CommitBatch {
+                    expected_head_rev: head,
+                    expected_ontology_rev: meta.ontology_rev,
+                    commit_ts_ms: meta.last_commit_ts_ms,
+                    new_ontology: None,
+                    put_nodes: vec![],
+                    delete_nodes: vec![],
+                    put_edges: vec![],
+                    delete_edges: vec![],
+                    delete_indexes_for_nodes: vec![],
+                    put_indexes: vec![],
+                    plugin_state_ops: vec![],
+                    pin_blobs: vec![],
+                    entry,
+                    idempotency: None,
+                },
+            )
+            .await
+            .unwrap();
+    }
+    let bulk = kernel
+        .apply_tx(
+            &actor,
+            &space,
+            make_nodes(201, &"x".repeat(4_600)),
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+    let first_page = kernel
+        .query_history(
+            &actor,
+            &space,
+            HistoryQuery {
+                limit: 1,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(first_page.entries.len(), 1);
+    assert_eq!(first_page.entries[0].rev, bulk.revision);
+    assert_eq!(first_page.entries[0].changes_truncated, 1);
+    assert_eq!(first_page.entries[0].changes.len(), 200);
+    assert!(serde_json::to_vec(&first_page).unwrap().len() <= 256 * 1024);
+    assert_eq!(first_page.next_before_rev, Some(bulk.revision));
+    let empty = kernel
+        .query_history(
+            &actor,
+            &space,
+            HistoryQuery {
+                before_rev: first_page.next_before_rev,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(empty.entries.is_empty() && empty.scan_limit_reached);
+    assert_eq!(empty.next_before_rev, Some(Revision(2)));
+    let last = kernel
+        .query_history(
+            &actor,
+            &space,
+            HistoryQuery {
+                before_rev: empty.next_before_rev,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(last.entries.len(), 1);
+    assert_eq!(last.entries[0].rev, first.revision);
+    assert_eq!(last.next_before_rev, None);
+}
+
 async fn test_history_redaction_preserves_gapless_revisions(storage: Arc<dyn StorageDriver>) {
     let clock = Arc::new(SimClock::new(50_000));
     let kernel = Kernel::with_clock_and_config(
@@ -1010,6 +1143,76 @@ async fn test_history_redaction_preserves_gapless_revisions(storage: Arc<dyn Sto
     assert_eq!(hist[1].rev, Revision(2));
     assert!(!hist[1].redacted);
     assert_eq!(hist[1].node_diffs.len(), 1);
+
+    // Reverse seeks use the same tombstones and ordering across memory, both
+    // SQLite snapshot modes, PostgreSQL, and the staged overlay view.
+    let raw = kernel.storage().snapshot(&space).await.unwrap();
+    let overlay = crate::OverlayReader::new(raw.as_ref());
+    let authorized = kernel.authorized_snapshot(&actor, &space).await.unwrap();
+    for reader in [raw.as_ref(), &overlay, &authorized] as [&dyn plug_plugin_api::StorageReader; 3]
+    {
+        assert_eq!(
+            reader.scan_revisions_desc(None, 10).await.unwrap(),
+            vec![hist[1].clone(), hist[0].clone()]
+        );
+        assert_eq!(
+            reader
+                .scan_revisions_desc(Some(Revision(u64::MAX)), 1)
+                .await
+                .unwrap(),
+            hist[1..]
+        );
+        assert_eq!(
+            reader
+                .scan_revisions_desc(Some(Revision(2)), 10)
+                .await
+                .unwrap(),
+            hist[..1]
+        );
+        assert!(
+            reader
+                .scan_revisions_desc(Some(Revision::ZERO), 10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            reader
+                .scan_revisions_desc(None, 0)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+    drop(raw);
+    let page = kernel
+        .query_history(
+            &actor,
+            &space,
+            crate::HistoryQuery {
+                limit: 0,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(page.entries.len(), 1);
+    assert_eq!(page.entries[0].rev, Revision(2));
+    assert_eq!(page.next_before_rev, Some(Revision(2)));
+    let older = kernel
+        .query_history(
+            &actor,
+            &space,
+            crate::HistoryQuery {
+                before_rev: page.next_before_rev,
+                include_empty: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(older.entries.is_empty());
+    assert_eq!(older.next_before_rev, None);
 }
 
 #[allow(dead_code)]
