@@ -217,11 +217,15 @@ describe("Decisions view", () => {
     const view = renderWork(w, <Decisions />);
     const r = await reader(REDIS);
     expect(await within(r).findByText("Will notify coordinator · DB Optimization")).toBeTruthy();
-    expect(within(r).getAllByRole("option").slice(1).map((option) => option.textContent)).toEqual([
+    const recipientPicker = within(r).getByRole("button", { name: /^Notify on action: / });
+    fireEvent.keyDown(recipientPicker, { key: "ArrowDown" });
+    const recipientOptions = await screen.findAllByRole("menuitemradio");
+    expect(recipientOptions.slice(1).map(o => o.getAttribute("aria-label"))).toEqual([
       "DB Optimization · coordinator · idle (gemini)",
       "Web Shell · coordinator [ui-1] · idle (gemini)",
       "Web Shell · coordinator [ui-2] · idle (gemini)",
     ]);
+    fireEvent.keyDown(recipientOptions[1], { key: "Escape" });
     fireEvent.click(within(r).getByRole("radio", { name: /Scale cluster/ }));
     fireEvent.click(within(r).getByRole("button", { name: "Add note" }));
     fireEvent.paste(within(r).getByLabelText("Note (optional)"), { clipboardData: { files: [new File(["f"], "trace.txt")] } });
@@ -358,10 +362,11 @@ describe("Decisions view", () => {
     const send = vi.spyOn(w.client, "paseoDeliver");
     renderWork(w, <Decisions />);
     const r = await reader(REDIS);
-    const select = await within(r).findByRole("combobox", { name: "Notify on action:" });
-    const labels = within(select).getAllByRole("option").slice(1).map(o => o.textContent);
-    expect(labels).toEqual(agents.map(a => `Cache · ${prefix.slice(0, 59)}… [${a.id}] · idle (gemini)`));
-    fireEvent.change(select, { target: { value: "west" } });
+    const select = await within(r).findByRole("button", { name: /^Notify on action: / });
+    fireEvent.keyDown(select, { key: "ArrowDown" });
+    const choices = await screen.findAllByRole("menuitemradio");
+    expect(choices.slice(1).map(o => o.getAttribute("aria-label"))).toEqual(agents.map(a => `Cache · ${prefix.slice(0, 59)}… [${a.id}] · idle (gemini)`));
+    fireEvent.click(choices.find(o => o.getAttribute("aria-label")?.includes("[west]"))!);
     fireEvent.click(within(r).getByRole("radio", { name: new RegExp(choice) }));
     fireEvent.click(within(r).getByRole("button", { name: "Ops" }));
     fireEvent.click(within(r).getByRole("button", { name: "Add note" }));
@@ -739,18 +744,36 @@ describe("Detail", () => {
     fireEvent.click(screen.getByRole("button", { name: /Open in Decisions/ }));
     expect(w.openDecision).toHaveBeenCalledWith("redis");
   });
-  it("renders the description as Markdown and the discussion newest-first with authors", async () => {
+  it("posts an inline reply to the selected comment and renders it in its original thread", async () => {
+    const w = await demoWork();
+    const command = vi.spyOn(w.client, "command");
+    renderWork(w, <Detail node={w.graph.byId.get("issue-153")!} />);
+    const reply = await screen.findByRole("button", { name: "Reply to Mira" });
+    fireEvent.change(screen.getByRole("textbox", { name: "Comment" }), { target: { value: "Separate draft" } });
+    fireEvent.click(reply);
+    const parent = reply.closest("li")!;
+    const input = within(parent).getByRole("textbox", { name: "Comment" });
+    expect((input as HTMLTextAreaElement).value).toBe("");
+    fireEvent.change(input, { target: { value: "Ready for review" } });
+    fireEvent.keyDown(input, { key: "Enter", ctrlKey: true });
+    const replies = await within(parent).findByRole("list", { name: "Replies" });
+    expect(within(replies).getByText("Ready for review")).toBeTruthy();
+    expect((screen.getByRole("textbox", { name: "Comment" }) as HTMLTextAreaElement).value).toBe("Separate draft");
+    const call = command.mock.calls.find(([, op]) => op === "thread.reply");
+    expect(call?.[2]).toEqual(expect.objectContaining({ thread_id: expect.any(String), reply_to_comment_id: expect.any(String) }));
+  });
+  it("renders the description as Markdown and the discussion oldest-first with authors", async () => {
     const w = await demoWork();
     renderWork(w, <Detail node={w.graph.byId.get("issue-153")!} />);
     expect(screen.getByRole("heading", { name: "What's happening" })).toBeTruthy();
     expect(screen.getByText("81%").tagName).toBe("STRONG");
-    const list = await screen.findByRole("list", { name: "Comments, newest first" });
+    const list = await screen.findByRole("list", { name: "Comments, oldest first" });
     const items = within(list).getAllByRole("listitem");
     expect(items).toHaveLength(3);
-    expect(items[0].textContent).toContain("Astra");
-    expect(items[0].textContent).toContain("Holding the deploy");
+    expect(items[2].textContent).toContain("Astra");
+    expect(items[2].textContent).toContain("Holding the deploy");
     expect(items[1].textContent).toContain("Mira");
     expect(items[1].textContent).toContain("XTRIM is safe");
-    expect(items[2].textContent).toContain("Memory graph attached");
+    expect(items[0].textContent).toContain("Memory graph attached");
   });
 });

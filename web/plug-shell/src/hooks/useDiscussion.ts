@@ -10,6 +10,7 @@ export interface Discussion {
   /** Comments per thread ID, newest first. */
   byThread: Map<string, GraphNode[]>;
   attachments: Map<string, GraphNode[]>;
+  replyParents: Map<string, string>;
   /** Every comment on the target, newest first. */
   latest: { comment: GraphNode; thread: GraphNode }[];
 }
@@ -38,7 +39,7 @@ export async function fetchDiscussion(
     kind: "discusses",
   });
   const threadIds = [...new Set(edges.map((e) => e.from))];
-  if (!threadIds.length) return { threads: [], byThread: new Map(), attachments: new Map(), latest: [] };
+  if (!threadIds.length) return { threads: [], byThread: new Map(), attachments: new Map(), replyParents: new Map(), latest: [] };
   const [threads, { edges: commentEdges }] = await Promise.all([
     Promise.all(threadIds.map((node_id) => client.rpc("node.get", { node_id }))),
     client.rpc("edge.list_batch", {
@@ -48,16 +49,18 @@ export async function fetchDiscussion(
     }),
   ]);
   const commentIds = [...new Set(commentEdges.map((e) => e.from))];
-  const [comments, attached] = await Promise.all([
+  const [comments, incoming] = await Promise.all([
     Promise.all(commentIds.map((node_id) => client.rpc("node.get", { node_id }))),
     commentIds.length ? client.rpc("edge.list_batch", {
-      node_ids: commentIds, direction: "in", kind: "attached_to",
+      node_ids: commentIds, direction: "in",
     }) : { edges: [] },
   ]);
-  const artifacts = new Map(await Promise.all([...new Set(attached.edges.map(e => e.from))]
+  const attached = incoming.edges.filter(e => e.kind === "attached_to");
+  const replyParents = new Map(incoming.edges.filter(e => e.kind === "replies_to" && e.to.kind === "local").map(e => [e.from, e.to.value]));
+  const artifacts = new Map(await Promise.all([...new Set(attached.map(e => e.from))]
     .map(async node_id => [node_id, knownNodes?.get(node_id) ?? await client.rpc("node.get", { node_id })] as const)));
   const attachments = new Map<string, GraphNode[]>();
-  for (const edge of attached.edges) {
+  for (const edge of attached) {
     const artifact = artifacts.get(edge.from);
     if (artifact && edge.to.kind === "local")
       attachments.set(edge.to.value, [...(attachments.get(edge.to.value) ?? []), artifact]);
@@ -79,7 +82,7 @@ export async function fetchDiscussion(
   const activity = (t: GraphNode) =>
     Math.max(touchedAt(t), touchedAt(byThread.get(t.id)?.[0]));
   threads.sort((a, b) => activity(b) - activity(a));
-  return { threads, byThread, latest, attachments };
+  return { threads, byThread, latest, attachments, replyParents };
 }
 
 const subscriptions = new WeakMap<PlugClient, Set<(ids?: Set<string>) => void>>();
@@ -97,7 +100,7 @@ export function invalidateDiscussions(client: PlugClient, entries?: CommittedEnt
     }
     for (const { before, after } of entry.edge_diffs) {
       for (const edge of [before, after]) {
-        if (edge?.to.kind === "local" && ["discusses", "in_thread", "attached_to"].includes(edge.kind)) {
+        if (edge?.to.kind === "local" && ["discusses", "in_thread", "attached_to", "replies_to"].includes(edge.kind)) {
           ids.add(edge.from);
           ids.add(edge.to.value);
         }

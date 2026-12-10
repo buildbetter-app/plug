@@ -301,6 +301,7 @@ export class Demo implements DemoTransport {
       case "thread.reply": {
         const comment = this.add("comment", { body: p.body, thread_id: id });
         this.link(comment, "in_thread", id);
+        if (typeof p.reply_to_comment_id === "string") this.link(comment, "replies_to", p.reply_to_comment_id);
         return { ...this.commit(), results: [{ node_id: comment, temp_key: "$comment" }] };
       }
       case "thread.resolve":

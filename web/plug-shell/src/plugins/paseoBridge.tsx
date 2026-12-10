@@ -1,10 +1,11 @@
 import { useEffect, useMemo, useState } from "react";
-import { CheckCircle2, CircleAlert, Radio, RefreshCw, Send } from "lucide-react";
+import { CheckCircle2, CircleAlert, Radio, RefreshCw } from "lucide-react";
 import { PlugError } from "../api/plugClient";
 import type { PaseoAgentInfo, PaseoDeliverPayload, PaseoDeliveryReceipt, PaseoRouteInfo } from "../api/types";
-import { NativeSelect } from "../components/ui/input";
+import { PrincipalPicker } from "../components/PrincipalPicker";
+import { Avatar } from "../components/Avatar";
 import type { GraphNode } from "../api/types";
-import { field, nameOf, projectManager, projectsFor, related } from "../model";
+import { field, nameOf, principalFor, projectManager, projectsFor, related } from "../model";
 import { Badge } from "../components/ui/badge";
 import { Button } from "../components/ui/button";
 import { cn } from "../lib/utils";
@@ -37,7 +38,7 @@ export function usePaseoDelivery(
   targetId: string | undefined,
   readOnly: boolean,
 ) {
-  const { client, plugins } = useWork();
+  const { client, plugins, graph } = useWork();
   const installed = plugins.includes("paseo.bridge");
   const [paseoRoute, setRoute] = useState<PaseoRouteInfo | null>(null);
   const [paseoLoading, setLoading] = useState(false);
@@ -133,6 +134,7 @@ export function usePaseoDelivery(
         </span>
         <div className="flex min-w-0 flex-1">
           <Badge tone={selectedPaseoAgent ? "success" : offline ? "warning" : "outline"} size="sm" title={statusLabel}>
+            {selectedPaseoAgent && <Avatar node={principalFor(graph, selectedPaseoAgent.id)} agent identity={selectedPaseoAgent.id} fallback={agentName(selectedPaseoAgent)} size="xs" decorative />}
             <span className="max-w-full truncate">{statusLabel}</span>
           </Badge>
         </div>
@@ -152,21 +154,11 @@ export function usePaseoDelivery(
           <label htmlFor={obligationId + "-paseo-target"} className="text-muted-foreground">
             Notify on action:
           </label>
-          <NativeSelect
-            id={obligationId + "-paseo-target"}
-            value={selectedPaseoId}
-            onChange={(e) => {
-              setManualSelection(e.target.value);
-            }}
-            className="max-w-full truncate text-[13px]"
-          >
-            <option value="">Record in Plug only (don't message Paseo)</option>
-            {agents.map((a) => (
-              <option key={a.id} value={a.id}>
-                {[optionSegment(workspace(a)), displayName(a, optionSegment(agentName(a))), a.status].filter(Boolean).join(" · ") + (a.provider ? " (" + a.provider + ")" : "")}
-              </option>
-            ))}
-          </NativeSelect>
+          <PrincipalPicker id={obligationId + "-paseo-target"} label="Notify on action:" value={selectedPaseoId}
+            onChange={setManualSelection} empty="Record in Plug only (don't message Paseo)"
+            options={agents.map(a => ({ id: a.id, name: agentName(a), agent: true, label:
+              [optionSegment(workspace(a)), displayName(a, optionSegment(agentName(a))), a.status].filter(Boolean).join(" · ") + (a.provider ? " (" + a.provider + ")" : ""),
+            }))} />
         </div>
       ) : (
         <p className="text-[12.5px] text-muted-foreground">
@@ -179,7 +171,7 @@ export function usePaseoDelivery(
           Clicking {readOnly ? "Ask agent" : "Confirm, Deny, or Ask agent"} will queue a live
           message to{" "}
           <span className="font-medium text-foreground">
-            {displayName(selectedPaseoAgent)}
+            <Avatar node={principalFor(graph, selectedPaseoAgent.id)} agent identity={selectedPaseoAgent.id} fallback={agentName(selectedPaseoAgent)} size="xs" decorative /> {displayName(selectedPaseoAgent)}
           </span>{" "}
           in Paseo (
           {workspace(selectedPaseoAgent) || selectedPaseoAgent.shortId}).
@@ -196,7 +188,7 @@ export function usePaseoDelivery(
               ) : (
                 <CircleAlert className="size-3.5 shrink-0 text-destructive" />
               )}
-              <Send className="size-3 shrink-0 text-muted-foreground" />
+              <Avatar node={principalFor(graph, r.paseo_agent_id)} agent identity={r.paseo_agent_id} fallback={r.agent_name} size="xs" decorative />
               <span className="font-medium text-foreground">{r.agent_name}</span>
               <span>· {r.status === "sent" ? "queued in Paseo" : (r.error ?? "failed")}</span>
               <span className="text-muted-foreground">· {relTime(r.delivered_at_ms)}</span>
@@ -206,7 +198,7 @@ export function usePaseoDelivery(
       )}
     </section>
   );
-  return { panel, recipient, deliveryFor };
+  return { panel, recipient, recipientAgent: selectedPaseoAgent, deliveryFor };
 }
 
 /** Project and issue discussions stay usable when discovery or live routing changes. */
@@ -255,12 +247,10 @@ export function useDiscussionDelivery(target: GraphNode) {
   const inherited = route?.inherited || (manager && manager.owner.id !== project?.id ? nameOf(manager.owner) : undefined);
   const panel = installed && route && <label className="grid min-w-0 gap-1 text-xs text-muted-foreground">
     {isProject ? "Message target" : "Notify agent in Paseo"}
-    <NativeSelect value={selected?.id ?? ""} onChange={e => setChoice(e.target.value)} className="max-w-full truncate text-xs" wrapperClassName="max-w-full min-w-0">
-      <option value="">Plug discussion only</option>
-      {agents.map(a => <option key={a.id} value={a.id}>
-        {[optionSegment(agentName(a)), optionSegment(workspace(a)), a.id === managerId ? "Manager" : bound.has(a.id) ? "Assigned" : ""].filter(Boolean).join(" · ")}
-      </option>)}
-    </NativeSelect>
+    <PrincipalPicker label={isProject ? "Message target" : "Notify agent in Paseo"} value={selected?.id ?? ""}
+      onChange={setChoice} empty="Plug discussion only" options={agents.map(a => ({
+        id: a.id, name: agentName(a), agent: true, label: [optionSegment(agentName(a)), optionSegment(workspace(a)), a.id === managerId ? "Manager" : bound.has(a.id) ? "Assigned" : ""].filter(Boolean).join(" · "),
+      }))} />
     {isProject && selected && selected.id === (route.preferred || managerId) && inherited && <span>Inherited from {inherited}</span>}
   </label>;
   function send(comment: string, body: string, threadId?: string) {

@@ -1,7 +1,8 @@
+import { Avatar } from "./Avatar";
+export { Avatar } from "./Avatar";
 import { kindName } from "../model";
 import { useWork } from "../workspace";
 import {
-  Bot,
   Check,
   Circle,
   CircleDashed,
@@ -14,7 +15,6 @@ import {
   Hand,
   Layers,
   MoonStar,
-  UserRound,
 } from "lucide-react";
 import type { GraphNode } from "../api/types";
 import { cn } from "../lib/utils";
@@ -63,27 +63,6 @@ export function StateBadge({ state, className }: { state: string; className?: st
     >
       <StatusIcon state={state} />
       {humanize(state)}
-    </span>
-  );
-}
-export function Avatar({ node, full = false }: { node?: GraphNode; full?: boolean }) {
-  if (!node) return null;
-  const agent = node.node_type === "agent";
-  const name = nameOf(node);
-  return (
-    <span
-      className="inline-flex min-w-0 items-center gap-1.5 text-[13px] text-subtle-foreground"
-      title={name + " · " + node.node_type}
-    >
-      <span
-        className={cn(
-          "inline-flex size-5 shrink-0 items-center justify-center rounded-full text-[10px] font-semibold",
-          agent ? "bg-state-review/15 text-state-review" : "bg-secondary text-foreground",
-        )}
-      >
-        {agent ? <Bot className="size-3" /> : name.slice(0, 1).toUpperCase()}
-      </span>
-      {full && <span className="truncate">{name}</span>}
     </span>
   );
 }
@@ -211,11 +190,7 @@ export function Principal({
 }) {
   return (
     <div className="flex min-w-0 items-center gap-2">
-      {node ? (
-        <Avatar node={node} />
-      ) : (
-        <UserRound className="size-4 text-muted-foreground" />
-      )}
+      <Avatar node={node} fallback={id} decorative />
       <div className="grid min-w-0 leading-tight">
         <strong className="truncate text-[13px] font-medium text-foreground">
           {node ? nameOf(node) : id}

@@ -1,3 +1,4 @@
+import type { ReactNode } from "react";
 import * as Popover from "@radix-ui/react-popover";
 import { Fingerprint, LoaderCircle, ShieldCheck } from "lucide-react";
 import { useId } from "react";
@@ -8,7 +9,7 @@ export function DecisionConfirm({ summary, response, note, files, recipient, pre
   response: string;
   note: string;
   files: string[];
-  recipient?: string;
+  recipient?: ReactNode;
   presence: boolean;
   focus: boolean;
   saving: boolean;

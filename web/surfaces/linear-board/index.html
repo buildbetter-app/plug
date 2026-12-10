@@ -154,6 +154,10 @@
         padding-top: 6px;
         justify-content: space-between;
       }
+      .card-owner { display: inline-flex; align-items: center; gap: 5px; min-width: 0; }
+      .owner-portrait { display: inline-grid; place-items: center; flex: none; width: 20px; height: 20px; border-radius: 50%; background: var(--line); color: var(--text); font-size: 9px; font-weight: 600; }
+      .owner-portrait.agent { border-radius: 24%; }
+      .owner-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
       article select {
         font-size: 10px;
         max-width: 110px;
@@ -401,15 +405,21 @@
         item.append(meta, element("p", "title", fields.title || node.id));
         const owner = edges.get(node.id)?.find((e) => e.kind === "owned_by");
         const foot = element("footer");
-        foot.append(
-          element(
-            "span",
-            "",
-            owner
-              ? nodes.get(owner.to.value)?.fields.name || owner.to.value
-              : "Unassigned",
-          ),
-        );
+        if (owner) {
+          const person = nodes.get(owner.to.value);
+          const name = person?.fields.name || owner.to.value;
+          const parts = name.trim().split(/[\s_./:-]+/u).filter(Boolean);
+          const initials = (Array.from(parts[0] || "")[0] || "?") + (parts.length > 1 ? Array.from(parts.at(-1))[0] : "");
+          const label = element("span", "card-owner");
+          const portrait = element("span", "owner-portrait", initials.toLocaleUpperCase());
+          if (person?.node_type === "agent") portrait.classList.add("agent");
+          portrait.setAttribute("aria-hidden", "true");
+          label.title = name;
+          label.append(portrait, element("span", "owner-name", name));
+          foot.append(label);
+        } else {
+          foot.append(element("span", "", "Unassigned"));
+        }
         const select = element("select");
         select.setAttribute(
           "aria-label",
