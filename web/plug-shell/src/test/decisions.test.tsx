@@ -67,7 +67,7 @@ describe("queue model", () => {
 describe("Decisions view", () => {
   it.each([
     { layout: "mobile", desktop: false, reduced: false, behavior: "smooth" },
-    { layout: "desktop", desktop: true, reduced: true, behavior: "instant" },
+    { layout: "desktop", desktop: true, reduced: true, behavior: "auto" },
   ])("scrolls the $layout reader to the next decision only after the vote succeeds", async ({ desktop, reduced, behavior }) => {
     vi.stubGlobal("matchMedia", (query: string) => ({
       matches: query === "(prefers-reduced-motion: reduce)" && reduced,

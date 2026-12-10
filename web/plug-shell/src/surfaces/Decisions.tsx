@@ -326,7 +326,7 @@ export default function Decisions({
     const pane = readerPane.current;
     if (!destination || destination !== current || !pane || pane.scrollTop === 0) return;
     const reduceMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-    pane.scrollTo({ top: 0, behavior: reduceMotion ? "instant" : "smooth" });
+    pane.scrollTo({ top: 0, behavior: reduceMotion ? "auto" : "smooth" });
   }, [current]);
 
   const dismissToast = useCallback((id: number) => setToasts((prev) => prev.filter((t) => t.id !== id)), []);
