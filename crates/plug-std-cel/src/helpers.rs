@@ -1,4 +1,4 @@
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use cel::extractors::Arguments;
@@ -303,91 +303,92 @@ async fn evaluate(
             }
             Ok(count.into())
         }
-        ("obligation_satisfied", [Str(target), Str(policy_key)]) => {
-            let target_id: NodeId = target.parse()?;
-            let requires_kind = EdgeKindKey::from("_requires");
-            let edges = outgoing(reader, target_id, &requires_kind).await?;
-            let mut found = false;
-            for edge in edges {
-                let Endpoint::Local(ob_id) = edge.to else {
-                    return Err(violation("_requires must have a local target"));
-                };
-                let record = reader
-                    .get_node(ob_id)
-                    .await?
-                    .ok_or_else(|| violation("obligation node missing"))?;
-                if record.node_type.as_str() != "_obligation" {
-                    return Err(violation("expected an _obligation node"));
-                }
-                let recorded_target = record
-                    .fields
-                    .get("target_node_id")
-                    .and_then(|v| v.as_str())
-                    .ok_or_else(|| violation("obligation has no target_node_id"))?
-                    .parse::<NodeId>()?;
-                if recorded_target != target_id {
-                    return Err(violation("_requires source differs from recorded target"));
-                }
-                let record_policy = record
-                    .fields
-                    .get("policy_key")
-                    .and_then(|v| v.as_str())
-                    .ok_or_else(|| violation("obligation has no policy_key"))?;
-                if record_policy == policy_key.as_str() {
-                    found = true;
-                    if record.fields.get("status").and_then(|v| v.as_str()) != Some("satisfied") {
-                        return Ok(false.into());
-                    }
-                }
-            }
-            Ok(found.into())
-        }
-        ("obligation_response", [Str(target), Str(policy_key)]) => {
-            let target_id: NodeId = target.parse()?;
-            let requires_kind = EdgeKindKey::from("_requires");
-            let edges = outgoing(reader, target_id, &requires_kind).await?;
-            let mut latest: Option<(i64, serde_json::Value)> = None;
-            for edge in edges {
-                let Endpoint::Local(ob_id) = edge.to else {
-                    return Err(violation("_requires must have a local target"));
-                };
-                let record = reader
-                    .get_node(ob_id)
-                    .await?
-                    .ok_or_else(|| violation("obligation node missing"))?;
-                if record.node_type.as_str() != "_obligation" {
-                    return Err(violation("expected an _obligation node"));
-                }
-                let recorded_target = record
-                    .fields
-                    .get("target_node_id")
-                    .and_then(|v| v.as_str())
-                    .ok_or_else(|| violation("obligation has no target_node_id"))?
-                    .parse::<NodeId>()?;
-                if recorded_target != target_id {
-                    return Err(violation("_requires source differs from recorded target"));
-                }
-                let record_policy = record
-                    .fields
-                    .get("policy_key")
-                    .and_then(|v| v.as_str())
-                    .ok_or_else(|| violation("obligation has no policy_key"))?;
-                if record_policy == policy_key.as_str()
-                    && record.fields.get("status").and_then(|v| v.as_str()) == Some("satisfied")
-                    && let Some(resp) = record.fields.get("resolved_response")
-                    && !resp.is_null()
-                    && latest
-                        .as_ref()
-                        .is_none_or(|(ts, _)| record.updated_at_ms >= *ts)
-                {
-                    latest = Some((record.updated_at_ms, resp.clone()));
-                }
-            }
-            match latest {
-                Some((_, val)) => Ok(from_json(&val)),
-                None => Ok(Value::Null),
+        ("obligation_satisfied" | "obligation_response", [Str(target), Str(policy)]) => {
+            let (satisfied, response) = obligation_result(reader, target.parse()?, policy).await?;
+            if name == "obligation_satisfied" {
+                Ok(satisfied.into())
+            } else {
+                Ok(response.as_ref().map(from_json).unwrap_or(Value::Null))
             }
         }
         _ => Err(violation(format!("invalid arguments to {name}"))),
+    }
+}
+
+// Walk backwards from actual approvals. Dangling replacements, cycles and
+// unlinked closures cannot contribute an approval or leak a stale response.
+async fn obligation_result(
+    reader: &dyn StorageReader,
+    target: NodeId,
+    policy: &str,
+) -> Result<(bool, Option<serde_json::Value>), ApiError> {
+    let mut satisfied = Vec::new();
+    let mut predecessors = HashMap::new();
+    let mut latest = None;
+    for e in outgoing(reader, target, &"_requires".into()).await? {
+        let Endpoint::Local(id) = e.to else {
+            return Err(violation("_requires must have a local target"));
+        };
+        let n = reader
+            .get_node(id)
+            .await?
+            .ok_or_else(|| violation("obligation node missing"))?;
+        if n.node_type.as_str() != "_obligation"
+            || n.fields
+                .get("target_node_id")
+                .and_then(|v| v.as_str())
+                .and_then(|v| v.parse::<NodeId>().ok())
+                != Some(target)
+        {
+            return Err(violation("invalid _requires target"));
+        }
+        if n.fields
+            .get("policy_key")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| violation("obligation has no policy_key"))?
+            != policy
+        {
+            continue;
+        }
+        match n.fields.get("status").and_then(|v| v.as_str()) {
+            Some("satisfied") => {
+                satisfied.push(id);
+                if let Some(value) = n.fields.get("resolved_response").filter(|v| !v.is_null())
+                    && latest.as_ref().is_none_or(|(ts, _)| n.updated_at_ms >= *ts)
+                {
+                    latest = Some((n.updated_at_ms, value.clone()));
+                }
+            }
+            Some("dismissed")
+                if n.fields.get("dismiss_reason").and_then(|v| v.as_str())
+                    == Some("superseded") =>
+            {
+                let Some(next) = n
+                    .fields
+                    .get("superseded_by")
+                    .and_then(|v| v.as_str())
+                    .and_then(|v| v.parse::<NodeId>().ok())
+                else {
+                    return Ok((false, None));
+                };
+                if predecessors.insert(next, id).is_some() {
+                    return Ok((false, None));
+                }
+            }
+            _ => return Ok((false, None)),
+        }
+    }
+    if satisfied.is_empty() {
+        return Ok((false, None));
+    }
+    for mut id in satisfied {
+        while let Some(previous) = predecessors.remove(&id) {
+            id = previous;
+        }
+    }
+    if predecessors.is_empty() {
+        Ok((true, latest.map(|(_, value)| value)))
+    } else {
+        Ok((false, None))
     }
 }

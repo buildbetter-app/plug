@@ -3,17 +3,30 @@ use async_trait::async_trait;
 pub use llm::{GuardMode, LlmPolicyConfig, OpenAiEndpointConfig, WritingRubric};
 use llm::{LlmService, effective_rubrics};
 use plug_model::ErrorCode;
-use plug_model::{ApiError, Digest, NodeId};
+use plug_model::{ActorId, ApiError, Digest, NodeId, SpaceId};
 use plug_net::{PluginExtension, PluginQueryContext, PluginRequestContext};
 use plug_plugin_api::{
     AuthorizationAction, AuthorizationDecision, AuthorizationPlugin, AuthorizationRequest,
-    AuthorizationResource,
+    AuthorizationResource, Clock, StorageReader, SystemClock,
 };
 use serde_json::{Value, json};
-use std::{collections::HashSet, sync::Mutex};
+use std::{
+    collections::{BTreeMap, HashSet, VecDeque},
+    sync::Mutex,
+};
 
 pub const PLUGIN_ID: &str = "editorial.guard";
 const MAX_PASS_CACHE: usize = 512;
+const MAX_REJECTIONS: usize = 50;
+
+#[derive(Clone, serde::Serialize)]
+struct Rejection {
+    target_id: NodeId,
+    actor_id: ActorId,
+    rubric: String,
+    summary: &'static str,
+    at_ms: i64,
+}
 
 /// Out-of-lock (`is_in_process_safe() == false`) natural-language policy enforcement plugin.
 ///
@@ -28,6 +41,7 @@ const MAX_PASS_CACHE: usize = 512;
 pub struct EditorialGuardPlugin {
     llm: LlmService,
     pass_cache: Mutex<HashSet<String>>,
+    rejections: Mutex<BTreeMap<SpaceId, VecDeque<Rejection>>>,
 }
 
 impl EditorialGuardPlugin {
@@ -35,7 +49,76 @@ impl EditorialGuardPlugin {
         Ok(Self {
             llm: LlmService::new(config)?,
             pass_cache: Mutex::new(HashSet::new()),
+            rejections: Mutex::default(),
         })
+    }
+
+    fn deny(
+        &self,
+        req: &AuthorizationRequest<'_>,
+        candidate: &EvaluationCandidate,
+        summary: &'static str,
+        reason: String,
+    ) -> AuthorizationDecision {
+        if let Some(target_id) = candidate.target_id {
+            let id = &candidate.rubric.id;
+            // Rubric titles, prompts, criteria, feedback and endpoint errors are all free text.
+            let rubric = if !id.is_empty()
+                && id.len() <= 64
+                && id
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
+            {
+                id.clone()
+            } else {
+                "custom".to_string()
+            };
+            let entry = Rejection {
+                target_id,
+                actor_id: req.actor.id.clone(),
+                rubric,
+                summary,
+                at_ms: SystemClock.now_ms(),
+            };
+            let mut history = self.rejections.lock().expect("editorial rejection history");
+            let entries = history.entry(req.space_id.clone()).or_default();
+            if entries.len() == MAX_REJECTIONS {
+                entries.pop_front();
+            }
+            entries.push_back(entry);
+        }
+        AuthorizationDecision::Deny {
+            reason,
+            policy_id: Some(PLUGIN_ID.into()),
+        }
+    }
+
+    async fn recent_rejections(&self, ctx: PluginQueryContext<'_>) -> Result<Value, ApiError> {
+        if !ctx.params.as_object().is_some_and(|p| p.is_empty()) {
+            return Err(ApiError::new(
+                ErrorCode::InvalidRequest,
+                "rejections takes no parameters",
+            ));
+        }
+        let reader = ctx
+            .kernel
+            .authorized_snapshot(ctx.actor, ctx.space_id)
+            .await?;
+        let candidates: Vec<_> = self
+            .rejections
+            .lock()
+            .expect("editorial rejection history")
+            .get(ctx.space_id)
+            .into_iter()
+            .flat_map(|entries| entries.iter().rev().cloned())
+            .collect();
+        let mut visible = Vec::new();
+        for entry in candidates {
+            if reader.get_node(entry.target_id).await?.is_some() {
+                visible.push(entry);
+            }
+        }
+        Ok(json!({"rejections":visible}))
     }
 
     fn is_cached_pass(&self, key: &str) -> bool {
@@ -55,6 +138,7 @@ impl EditorialGuardPlugin {
 }
 
 struct EvaluationCandidate {
+    target_id: Option<NodeId>,
     rubric: WritingRubric,
     subject_kind: String,
     payload: Value,
@@ -73,37 +157,36 @@ async fn extract_candidate(
         ) if plugin_id.as_str() == "std.obligations"
             && matches!(command.as_str(), "obligation.open" | "obligation.new_epoch") =>
         {
-            let mut policy_key = params
-                .get("policy_key")
-                .and_then(|v| v.as_str())
-                .map(str::to_string);
-            let mut target_node_id = params
-                .get("target_id")
-                .or_else(|| params.get("target_node_id"))
-                .and_then(|v| v.as_str())
-                .and_then(|s| s.parse::<NodeId>().ok());
-
-            // On obligation.new_epoch, policy_key & target_node_id live on the existing obligation.
-            if policy_key.is_none()
-                && let Some(oid) = params
-                    .get("obligation_id")
-                    .and_then(|v| v.as_str())
-                    .and_then(|s| s.parse::<NodeId>().ok())
-                && let Ok(Some(ob)) = req.reader.get_node(oid).await
-            {
-                policy_key = ob
-                    .fields
-                    .get("policy_key")
-                    .and_then(|v| v.as_str())
-                    .map(str::to_string);
-                if target_node_id.is_none() {
-                    target_node_id = ob
-                        .fields
-                        .get("target_node_id")
-                        .and_then(|v| v.as_str())
-                        .and_then(|s| s.parse::<NodeId>().ok());
+            // A revision belongs to the stored obligation's target even if the request
+            // contains unexpected extra fields (authorization runs before command decoding).
+            let (policy_key, target_node_id) = if command == "obligation.new_epoch" {
+                let oid = params.get("obligation_id")?.as_str()?.parse().ok()?;
+                let ob = req.reader.get_node(oid).await.ok()??;
+                if ob.node_type.as_str() != "_obligation" {
+                    return None;
                 }
-            }
+                (
+                    ob.fields
+                        .get("policy_key")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                    ob.fields
+                        .get("target_node_id")
+                        .and_then(Value::as_str)
+                        .and_then(|id| id.parse().ok()),
+                )
+            } else {
+                (
+                    params
+                        .get("policy_key")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                    params
+                        .get("target_id")
+                        .and_then(Value::as_str)
+                        .and_then(|id| id.parse().ok()),
+                )
+            };
 
             let pk = policy_key?;
             let rubric = rubrics
@@ -139,6 +222,7 @@ async fn extract_candidate(
 
             Some(EvaluationCandidate {
                 rubric,
+                target_id: target_node_id,
                 subject_kind: format!("obligation.{command} (policy_key={pk})"),
                 payload: json!({
                     "command": command.as_str(),
@@ -162,6 +246,7 @@ async fn extract_candidate(
                 .clone();
             Some(EvaluationCandidate {
                 rubric,
+                target_id: Some(node.id),
                 subject_kind: format!("{} node ({})", req.action.action_name(), node.node_type),
                 payload: json!({
                     "node_type": node.node_type.as_str(),
@@ -324,10 +409,12 @@ Set pass=true ONLY if every criterion is satisfied. Do not invent extra criteria
                     if self.llm.config.fail_open || self.llm.config.mode == GuardMode::Warn {
                         return Ok(AuthorizationDecision::Abstain);
                     }
-                    return Ok(AuthorizationDecision::Deny {
-                        reason: format!("Writing policy decision gate unavailable: {err}"),
-                        policy_id: Some(PLUGIN_ID.into()),
-                    });
+                    return Ok(self.deny(
+                        req,
+                        &candidate,
+                        "Writing policy service unavailable",
+                        format!("Writing policy decision gate unavailable: {err}"),
+                    ));
                 }
             }
         };
@@ -386,10 +473,9 @@ Return ONLY a JSON object:\n\
         );
 
         match self.llm.config.mode {
-            GuardMode::Enforce => Ok(AuthorizationDecision::Deny {
-                reason,
-                policy_id: Some(PLUGIN_ID.into()),
-            }),
+            GuardMode::Enforce => {
+                Ok(self.deny(req, &candidate, "Writing rubric was not met", reason))
+            }
             GuardMode::Warn => {
                 eprintln!(
                     "plug editorial_guard [warn] space={} actor={}: {}",
@@ -467,6 +553,7 @@ impl PluginExtension for EditorialGuardPlugin {
 
     async fn query(&self, ctx: PluginQueryContext<'_>) -> Result<Value, ApiError> {
         match ctx.name {
+            "rejections" => self.recent_rejections(ctx).await,
             "guide" => Ok(self
                 .llm
                 .policy_guide_payload(ctx.kernel, ctx.space_id)
@@ -475,3 +562,6 @@ impl PluginExtension for EditorialGuardPlugin {
         }
     }
 }
+
+#[cfg(test)]
+mod rejection_tests;

@@ -285,3 +285,32 @@ impl ExprEvaluator for CelEvaluator {
             .await
     }
 }
+
+/// CEL restricted to one node image. Evaluating a before-image against final
+/// graph relationships or the current actor would misclassify transitions.
+pub struct NodePredicateEvaluator;
+
+#[async_trait]
+impl ExprEvaluator for NodePredicateEvaluator {
+    fn validate_expr(&self, source: &str) -> Result<(), ApiError> {
+        let expr = compile(source)?;
+        if expr.uses_reader
+            || expr
+                .program
+                .references()
+                .variables()
+                .iter()
+                .any(|v| *v != "node")
+        {
+            return Err(violation(
+                "a node predicate may reference only its node image",
+            ));
+        }
+        Ok(())
+    }
+
+    async fn eval_value(&self, source: &str, ctx: &ExprEvalCtx<'_>) -> Result<Json, ApiError> {
+        self.validate_expr(source)?;
+        CelEvaluator.eval_value(source, ctx).await
+    }
+}
