@@ -38,15 +38,24 @@ it("opens an arbitrary manifest type, traverses its connection, and keeps the ed
   const w = await demoWork();
   w.graph.ontology = fixture;
   const select = vi.fn();
-  renderWork(w, <Explorer onSelect={select} />);
+  renderWork(w, <Explorer direction="from" onDirection={vi.fn()} onSelect={select} />);
   expect(screen.getByRole("heading", { name: "Vendor" })).toBeTruthy();
   const area = within(screen.getByRole("region", { name: "Connections" }));
   expect(area.getByText("supplies")).toBeTruthy();
-  fireEvent.click(area.getByRole("button", { name: "Event" }));
+  fireEvent.click(within(area.getByText("supplies").closest(".ontology-relation") as HTMLElement).getByRole("button", { name: "Event" }));
   expect(select).toHaveBeenCalledWith("event");
   fireEvent.click(screen.getByRole("button", { name: "Review JSON" }));
   fireEvent.change(screen.getByRole("textbox", { name: "Candidate ontology" }), { target: { value: "{draft" } });
   fireEvent.click(screen.getByRole("button", { name: "Back to explorer" }));
   fireEvent.click(screen.getByRole("button", { name: "Review JSON" }));
   expect((screen.getByRole("textbox", { name: "Candidate ontology" }) as HTMLTextAreaElement).value).toBe("{draft");
+});
+
+it("identifies a stale type link and offers the current types", async () => {
+  const w = await demoWork();
+  w.graph.ontology = fixture;
+  renderWork(w, <Explorer selected="deleted" direction="from" onDirection={vi.fn()} onSelect={vi.fn()} />);
+  expect(screen.getByText("deleted")).toBeTruthy();
+  expect(screen.queryByRole("heading", { name: "Vendor" })).toBeNull();
+  expect(screen.getByRole("option", { name: "Vendor" })).toBeTruthy();
 });

@@ -21,6 +21,7 @@ export interface Connection {
   types: string[];
   any: boolean;
   external: boolean;
+  matchesAny: boolean;
   matchesBy: string[];
 }
 
@@ -48,7 +49,7 @@ export function connections(ontology: Ontology, key: string, direction: Directio
     if (!here.types.includes(key)) return [];
     const there = endpoint(ontology, edge, direction === "from" ? "to" : "from");
     return [{ key: relation, edge, types: there.types, any: there.any,
-      external: direction === "from" && edge.allow_external === true,
+      matchesAny: here.any, external: direction === "from" && edge.allow_external === true,
       matchesBy: here.traits.filter(t => ontology.node_types[key].compose?.some(c => c.trait === t)) }];
   }).sort((a, b) => Number(a.key.startsWith("_")) - Number(b.key.startsWith("_")) || a.key.localeCompare(b.key));
 }

@@ -463,7 +463,9 @@ function Shell({
         content = <Timeline />;
         break;
       case "admin":
-        content = <OntologyExplorer selected={view.type} onSelect={type => navigate({ view: { ...view, type } }, { replace: false })} />;
+        content = <OntologyExplorer selected={view.type} direction={view.direction}
+          onDirection={direction => navigate({ view: { ...view, direction } }, { replace: true })}
+          onSelect={type => navigate({ view: { ...view, type, direction: undefined } }, { replace: false })} />;
         break;
       case "surface":
         if (!surface) content = <Empty>This surface no longer exists.</Empty>;

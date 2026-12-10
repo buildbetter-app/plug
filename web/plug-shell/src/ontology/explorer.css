@@ -58,3 +58,7 @@ button.ontology-type-chip:hover { border-color: var(--ring); }
 .ontology-jumps button:hover { color: var(--foreground); }
 .ontology-caption { margin: -2px 0 12px; font-size: 12px; color: var(--muted-foreground); }
 .ontology-section h3:focus { outline: none; }
+.ontology-or { color: var(--muted-foreground); font-size: 12px; }
+.ontology-any { width: 100%; }
+.ontology-any summary { cursor: pointer; }
+.ontology-any[open] .ontology-peers { margin-top: 6px; }

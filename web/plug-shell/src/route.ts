@@ -21,7 +21,7 @@ export type View =
   | { name: "work"; mode: WorkLayout }
   | { name: "activity" | "automations" }
   | { name: "releases" }
-  | { name: "admin"; tool: "ontology"; type?: string }
+  | { name: "admin"; tool: "ontology"; type?: string; direction?: "from" | "to" }
   | { name: "surface"; id: string };
 
 export interface Route {
@@ -74,9 +74,11 @@ export function parseHash(hash: string): Route {
     case "releases":
       route.view = { name: "releases" };
       break;
-    case "admin":
-      route.view = { name: "admin", tool: "ontology", ...(params.get("type") ? { type: params.get("type")! } : {}) };
+    case "admin": {
+      const direction = params.get("direction");
+      route.view = { name: "admin", tool: "ontology", ...(direction === "from" || direction === "to" ? { direction } : {}), ...(params.get("type") ? { type: params.get("type")! } : {}) };
       break;
+    }
     case "surface":
       if (parts[1]) route.view = { name: "surface", id: parts[1] };
       break;
@@ -113,6 +115,7 @@ export function formatHash(route: Route): string {
   if (route.milestone) params.set("milestone", route.milestone);
   if (v?.name === "project" && v.tab === "work" && v.mode && v.mode !== "board") params.set("mode", v.mode);
   if (v?.name === "admin" && v.type) params.set("type", v.type);
+  if (v?.name === "admin" && v.direction) params.set("direction", v.direction);
   if (route.detail) params.set("detail", route.detail);
   if (route.node) params.set("node", route.node);
   const q = params.toString();
