@@ -13,7 +13,7 @@ mod helpers;
 mod placement;
 
 pub use authorization::{CelAuthorizationPlugin, CelPolicyDef, PolicyEffect};
-pub use evaluator::CelEvaluator;
+pub use evaluator::{CelEvaluator, NodePredicateEvaluator};
 pub use graph::{CelGraphPlugin, computed_trait};
 
 use plug_model::{ApiError, ErrorCode, Node, OntologyDocument};

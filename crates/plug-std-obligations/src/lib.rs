@@ -3,8 +3,10 @@
 //! `plugins["std.obligations"]["policies"]`. Each principal has one vote per obligation.
 //! Re-attestation replaces that vote. Starting a new epoch clears an omitted sealed digest.
 //! Identity chains must resolve to a single local root within the configured depth.
+mod dismiss;
 mod ontology;
 mod policy;
+mod requirements;
 
 use async_trait::async_trait;
 pub use ontology::default_ontology_fragment;
@@ -13,8 +15,9 @@ use plug_model::{
     ApiError, Edge, Endpoint, EndpointInput, ErrorCode, Node, NodeId, NodeRef, Op, SpaceId,
 };
 use plug_plugin_api::{
-    ActorContext, GraphPlugin, GraphPluginManifest, MutationPhaseCtx, OntologyCompileView,
-    PluginCommand, PluginCommandPlan, PluginIntent, StorageReader, ValidationPhaseCtx,
+    ActorContext, ExprEvaluator, GraphPlugin, GraphPluginManifest, MutationPhaseCtx,
+    OntologyCompileView, PluginCommand, PluginCommandPlan, PluginIntent, StorageReader,
+    ValidationPhaseCtx,
 };
 pub use policy::ObligationPolicyDef;
 use policy::{
@@ -23,6 +26,7 @@ use policy::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 pub const PLUGIN_ID: &str = "std.obligations";
 const RECORD: &str = "_obligation";
@@ -31,7 +35,21 @@ const REQUIRES: &str = "_requires";
 const ATTESTS: &str = "_attests";
 
 #[derive(Default)]
-pub struct ObligationsPlugin;
+pub struct ObligationsPlugin {
+    evaluator: Option<Arc<dyn ExprEvaluator>>,
+}
+
+/// Preserve the original unit-struct constructor for spaces without requirements.
+#[allow(non_upper_case_globals)]
+pub const ObligationsPlugin: ObligationsPlugin = ObligationsPlugin { evaluator: None };
+
+impl ObligationsPlugin {
+    pub fn with_evaluator(evaluator: Arc<dyn ExprEvaluator>) -> Self {
+        Self {
+            evaluator: Some(evaluator),
+        }
+    }
+}
 
 fn installed(doc: &plug_model::OntologyDocument) -> bool {
     doc.node_types.get(&RECORD.into()).is_some_and(|ty| {
@@ -98,6 +116,8 @@ enum Command {
         prompt: Option<String>,
         response_schema: Option<Value>,
     },
+    #[serde(rename = "obligation.dismiss")]
+    Dismiss(dismiss::Request),
     #[serde(rename = "obligation.attest")]
     Attest {
         obligation_id: NodeId,
@@ -257,34 +277,76 @@ async fn tally(
     Ok(result)
 }
 
-/// True when at least one obligation matches and every matching record is satisfied.
+/// A satisfied terminal record may cover explicitly superseded predecessors.
+/// Every matching record must belong to exactly one such chain.
 pub async fn obligation_satisfied(
     reader: &dyn StorageReader,
     target_id: NodeId,
     key: &str,
 ) -> Result<bool, ApiError> {
-    let mut found = false;
+    gate_met(reader, target_id, key, requirements::Mode::MustBeSatisfied).await
+}
+
+async fn gate_met(
+    reader: &dyn StorageReader,
+    target_id: NodeId,
+    key: &str,
+    mode: requirements::Mode,
+) -> Result<bool, ApiError> {
+    let mut predecessors = BTreeMap::new();
+    let mut satisfied = Vec::new();
     for edge in reader
         .list_edges_out(target_id, Some(&REQUIRES.into()))
         .await?
     {
-        let Endpoint::Local(id) = edge.to else {
-            return Err(invariant("_requires must have a local target"));
-        };
-        let record = node_by_id(reader, id).await?;
-        if record_target(&record)? != target_id {
+        let n = node_by_id(reader, local_target(&edge)?).await?;
+        if record_target(&n)? != target_id {
             return Err(invariant(
                 "_requires source differs from the recorded target",
             ));
         }
-        if policy_key(&record)? == key {
-            found = true;
-            if record.fields.get("status").and_then(Value::as_str) != Some("satisfied") {
+        if policy_key(&n)? != key {
+            continue;
+        }
+        let status = n.fields.get("status").and_then(Value::as_str);
+        if matches!(mode, requirements::Mode::NoneUnanswered) {
+            if !matches!(status, Some("satisfied" | "dismissed")) {
                 return Ok(false);
             }
+            continue;
+        }
+        match status {
+            Some("satisfied") => satisfied.push(n.id),
+            Some("dismissed")
+                if n.fields.get("dismiss_reason").and_then(Value::as_str) == Some("superseded") =>
+            {
+                let Some(next) = n
+                    .fields
+                    .get("superseded_by")
+                    .and_then(Value::as_str)
+                    .and_then(|id| id.parse::<NodeId>().ok())
+                else {
+                    return Ok(false);
+                };
+                if predecessors.insert(next, n.id).is_some() {
+                    return Ok(false);
+                }
+            }
+            _ => return Ok(false),
         }
     }
-    Ok(found)
+    if matches!(mode, requirements::Mode::NoneUnanswered) {
+        return Ok(true);
+    }
+    if satisfied.is_empty() {
+        return Ok(false);
+    }
+    for mut id in satisfied {
+        while let Some(previous) = predecessors.remove(&id) {
+            id = previous;
+        }
+    }
+    Ok(predecessors.is_empty())
 }
 
 fn intent(cmd: &PluginCommand, target: Option<NodeId>, payload: Value) -> PluginIntent {
@@ -386,6 +448,7 @@ impl GraphPlugin for ObligationsPlugin {
         let Some(config) = ctx.ontology.plugins.get(&PLUGIN_ID.into()) else {
             return Ok(());
         };
+        requirements::validate(ctx.ontology, self.evaluator.as_deref())?;
         let Some(policies) = config.get("policies") else {
             return Ok(());
         };
@@ -395,8 +458,15 @@ impl GraphPlugin for ObligationsPlugin {
             .keys()
         {
             let def = policy(ctx.ontology, key)?;
-            if let Some(edge) = def.dedupe_root_edge
-                && !ctx.ontology.edge_types.contains_key(&edge)
+            if def
+                .dismiss_reasons
+                .iter()
+                .any(|reason| reason.trim().is_empty())
+            {
+                return Err(invariant("dismiss reasons must be non-blank strings"));
+            }
+            if let Some(edge) = &def.dedupe_root_edge
+                && !ctx.ontology.edge_types.contains_key(edge)
             {
                 return Err(invariant(format!(
                     "policy '{key}' refers to unknown dedupe edge '{edge}'"
@@ -459,6 +529,7 @@ impl GraphPlugin for ObligationsPlugin {
                 ];
                 plan.intents.push(intent(cmd, None, Value::Null));
             }
+            Command::Dismiss(request) => dismiss::plan(request, cmd, &mut plan)?,
             Command::Attest {
                 obligation_id,
                 expected_epoch,
@@ -491,7 +562,8 @@ impl GraphPlugin for ObligationsPlugin {
                 prompt,
                 response_schema,
             } => {
-                let mut fields = JsonMap::from_iter([("sealed_digest".into(), json!(sealed_digest))]);
+                let mut fields =
+                    JsonMap::from_iter([("sealed_digest".into(), json!(sealed_digest))]);
                 if let Some(prompt) = prompt {
                     fields.insert("prompt".into(), json!(prompt));
                 }
@@ -573,6 +645,16 @@ impl GraphPlugin for ObligationsPlugin {
                 .nodes
                 .get(&id)
                 .ok_or_else(|| invariant("obligation missing from batch"))?;
+            if node.fields.get("status").and_then(Value::as_str) == Some("dismissed") {
+                return Err(ApiError::new(
+                    ErrorCode::PreconditionFailed,
+                    "dismissed obligations are final",
+                ));
+            }
+            if intent.kind == "obligation.dismiss" {
+                dismiss::apply(ctx, id, &intent.payload).await?;
+                continue;
+            }
             let p = policy(ctx.ontology, policy_key(node)?)?;
             let current = epoch(node)?;
             let had_resolved = node.fields.contains_key("resolved_response");
@@ -623,12 +705,34 @@ impl GraphPlugin for ObligationsPlugin {
         if !installed(ctx.ontology) {
             return Ok(());
         }
+        // Preserve dismissal evidence while the target exists. A target deletion
+        // can still cascade to its obligations under the existing ontology.
+        for diff in ctx
+            .node_diffs
+            .iter()
+            .filter(|d| d.node_type.as_str() == RECORD && d.after.is_none())
+        {
+            if let Some(old) = &diff.before
+                && old.fields.get("status").and_then(Value::as_str) == Some("dismissed")
+                && ctx.reader.get_node(record_target(old)?).await?.is_some()
+            {
+                return Err(invariant(
+                    "a dismissed obligation must remain linked to its live target",
+                ));
+            }
+        }
         let mut affected = BTreeSet::new();
         for edge in ctx.added_edges {
             match edge.kind.as_str() {
                 ATTESTS => {
                     let id = local_target(edge)?;
                     let record = node_by_id(ctx.reader, id).await?;
+                    if record.fields.get("status").and_then(Value::as_str) == Some("dismissed") {
+                        return Err(ApiError::new(
+                            ErrorCode::PreconditionFailed,
+                            "dismissed obligations are final",
+                        ));
+                    }
                     let pol = policy(ctx.ontology, policy_key(&record)?)?;
                     let vote = Ballot::from_props(&edge.props)?;
                     // Recheck the principal, policy, root, epoch and response schema against the locked overlay.
@@ -675,7 +779,7 @@ impl GraphPlugin for ObligationsPlugin {
             .filter(|e| matches!(e.kind.as_str(), REQUIRES | ATTESTS))
         {
             let id = local_target(edge)?;
-            if ctx.reader.get_node(id).await?.is_some() {
+            if let Some(record) = ctx.reader.get_node(id).await? {
                 if edge.kind.as_str() == REQUIRES {
                     return Err(invariant(
                         "a live obligation must remain linked to its target",
@@ -684,16 +788,20 @@ impl GraphPlugin for ObligationsPlugin {
                 if ctx.reader.get_node(edge.from).await?.is_some() {
                     return Err(invariant("replace an attestation with obligation.attest"));
                 }
+                if record.fields.get("status").and_then(Value::as_str) == Some("dismissed") {
+                    return Err(invariant(
+                        "a dismissed obligation retains its historical attestations",
+                    ));
+                }
                 affected.insert(id);
             }
         }
         for id in affected {
             let record = node_by_id(ctx.reader, id).await?;
             let p = policy(ctx.ontology, policy_key(&record)?)?;
-            let (expected_status, expected_resolved) =
-                tally(ctx.reader, id, epoch(&record)?, None)
-                    .await?
-                    .resolve(&p);
+            let (expected_status, expected_resolved) = tally(ctx.reader, id, epoch(&record)?, None)
+                .await?
+                .resolve(&p);
             if record.fields.get("status").and_then(Value::as_str) != Some(expected_status)
                 || record.fields.get("resolved_response") != expected_resolved.as_ref()
             {
@@ -702,7 +810,7 @@ impl GraphPlugin for ObligationsPlugin {
                 ));
             }
         }
-        Ok(())
+        requirements::check(ctx, self.evaluator.as_deref()).await
     }
 }
 

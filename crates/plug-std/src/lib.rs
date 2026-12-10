@@ -91,7 +91,9 @@ impl StdBundle {
         let artifacts = Arc::new(artifacts::ArtifactsPlugin);
         let threads = Arc::new(threads::ThreadsPlugin);
         let work_lease = Arc::new(work_lease::WorkLeasePlugin);
-        let obligations = Arc::new(obligations::ObligationsPlugin);
+        let obligations = Arc::new(obligations::ObligationsPlugin::with_evaluator(Arc::new(
+            cel::NodePredicateEvaluator,
+        )));
         let crdt = Arc::new(crdt::CrdtPlugin::new(store.clone()));
 
         let base_plugins: Vec<Arc<dyn GraphPlugin>> = vec![
@@ -201,5 +203,86 @@ pub fn merge_plugin_defaults(target: &mut OntologyDocument, plugin: &dyn GraphPl
     }
     for (k, v) in manifest.default_edge_types {
         target.edge_types.entry(k).or_insert(v);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use plug_kernel::{AllowAllAuthorization, InMemoryStorageDriver, Kernel};
+    use plug_model::{ChangeSet, ErrorCode, NodeRef, Op, SpaceId};
+    use plug_plugin_api::{ActorContext, SimClock};
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn standard_bundle_evaluates_prospective_obligation_predicates_on_each_node_image() {
+        let store = Arc::new(InMemoryStorageDriver::new());
+        let bundle = StdBundle::new(store.clone(), Arc::new(SimClock::new(0)));
+        let kernel = Kernel::new(
+            store,
+            vec![],
+            vec![Arc::new(AllowAllAuthorization)],
+            bundle.graph_plugins(),
+            vec![],
+        );
+        let actor = ActorContext::system("fixture");
+        let space = SpaceId::parse("prospective").unwrap();
+        let mut doc = obligations::default_ontology_fragment();
+        doc.node_types.insert(
+            "task".into(),
+            serde_json::from_value(json!({"display_name":"Task"})).unwrap(),
+        );
+        doc.plugins.insert(obligations::PLUGIN_ID.into(),json!({
+            "policies":{"review":{"min_approvals":1}},
+            "requirements":[{"id":"decision_done","policy_key":"review","mode":"must_be_satisfied","node_types":["task"],
+                "applies_when":"has(node.fields.kind) && node.fields.kind == 'decision'",
+                "enforced_when":"node.fields.state == 'done'"}]
+        }));
+        kernel
+            .create_space(&actor, space.clone(), doc, None)
+            .await
+            .unwrap();
+        let apply = |op| {
+            kernel.apply_tx(
+                &actor,
+                &space,
+                ChangeSet {
+                    ops: vec![op],
+                    ..Default::default()
+                },
+                None,
+                false,
+            )
+        };
+        let create = Op::CreateNode {
+            temp_key: None,
+            node_type: "task".into(),
+            fields: json!({"state":"done"}).as_object().unwrap().clone(),
+        };
+        let id = apply(create).await.unwrap().results[0].node_id.unwrap();
+        let patch = |fields: serde_json::Value| Op::PatchNode {
+            target: NodeRef::Id(id),
+            fields: fields.as_object().unwrap().clone(),
+        };
+        apply(patch(json!({"title":"ordinary edit"})))
+            .await
+            .unwrap();
+        assert_eq!(
+            apply(patch(json!({"kind":"decision"})))
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::PreconditionFailed
+        );
+        apply(patch(json!({"state":"open","kind":"decision"})))
+            .await
+            .unwrap();
+        assert_eq!(
+            apply(patch(json!({"state":"done"})))
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::PreconditionFailed
+        );
     }
 }
