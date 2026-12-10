@@ -10,7 +10,7 @@ struct Collector(Mutex<Vec<(NodeId, Value)>>);
 #[async_trait]
 impl NotificationSink for Collector {
     fn ids(&self) -> &[&str] {
-        &["test", "paseo"]
+        &["test", "agent", "paseo"]
     }
     async fn deliver(
         &self,
@@ -67,11 +67,7 @@ impl Fixture {
         admin.claims.insert("admin".into(), json!(true));
         let mut doc = plug_ontology_bb::buildbetter_v2_ontology();
         let cfg = doc.plugins.get_mut(&ID.into()).unwrap();
-        if implied {
-            for rule in cfg["implied"].as_array_mut().unwrap() {
-                rule["sink"] = json!("test");
-            }
-        } else {
+        if !implied {
             cfg["implied"] = json!([]);
         }
         let policies = doc.plugins.get_mut(&"std.cel".into()).unwrap()["policies"]
@@ -505,19 +501,27 @@ async fn inherited_manager_receives_one_coalesced_reference_and_human_chat() {
     .await;
     f.patch("worker", task, "private-first").await;
     f.patch("worker", task, "private-second").await;
-    f.k.invoke_plugin_command(
-        &f.actors["admin"],
-        &f.s,
-        PluginCommand {
-            plugin_id: "std.threads".into(),
-            name: "thread.open".into(),
-            params: json!({"target_id":child,"initial_body":"private chat"}),
-        },
-        None,
-        false,
-    )
-    .await
-    .unwrap();
+    let mut chat_comment = None;
+    for anchor in [json!({}), json!({"role":"manager_chat"})] {
+        let opened = f.k.invoke_plugin_command(
+            &f.actors["admin"],
+            &f.s,
+            PluginCommand {
+                plugin_id: "std.threads".into(),
+                name: "thread.open".into(),
+                params: json!({"target_id":child,"anchor":anchor,"initial_body":"private chat"}),
+            },
+            None,
+            false,
+        ).await.unwrap();
+        if anchor["role"] == "manager_chat" {
+            chat_comment = opened
+                .results
+                .iter()
+                .find(|r| r.temp_key.as_deref() == Some("$comment"))
+                .and_then(|r| r.node_id);
+        }
+    }
     f.tick().await;
     // Replay the actual pre-SPI JSON shape, including a queued legacy sink name.
     let head = f.k.get_space_meta(&f.s).await.unwrap().unwrap().head_rev;
@@ -555,10 +559,13 @@ async fn inherited_manager_receives_one_coalesced_reference_and_human_chat() {
     assert_eq!(work[0].0, manager);
     assert_eq!(work[0].1["node_ids"], json!([task]));
     assert_eq!(work[0].1["item_count"], 2);
-    assert!(
-        got.iter()
-            .any(|(id, v)| *id == manager && v["subscription_id"] == "project-manager-chat")
-    );
+    let chats: Vec<_> = got
+        .iter()
+        .filter(|(_, v)| v["subscription_id"] == "project-manager-chat")
+        .collect();
+    assert_eq!(chats.len(), 1);
+    assert_eq!(chats[0].0, manager);
+    assert_eq!(chats[0].1["node_ids"], json!([chat_comment.unwrap()]));
     assert!(got.iter().all(|(_, v)| !v.to_string().contains("private")));
 }
 
