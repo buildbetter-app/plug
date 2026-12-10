@@ -672,7 +672,11 @@ export default function DecisionReader({
         Object.keys(stored ?? {}).length === Object.keys(response ?? {}).length &&
         Object.entries(response ?? {}).every(([key, value]) => JSON.stringify(stored?.[key]) === JSON.stringify(value))
       );
-      const recordedLabel = matches ? label : (schema && stored && choiceSummary(schema, stored)) || humanize(String(vote?.props.outcome));
+      let recordedLabel = label;
+      if (vote && !matches) {
+        const choice = schema && stored && choiceSummary(schema, stored);
+        recordedLabel = vote.props.outcome === "veto" ? "Deny" : choice || humanize(String(vote.props.outcome));
+      }
       const message = matches ? delivery.deliveryFor({
         event_kind: "decision_attested",
         decision_label: label,

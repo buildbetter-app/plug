@@ -133,7 +133,7 @@ function IssueCard({
         {decision && (
           <NeedsYouBadge onClick={openDecision ? () => openDecision(decision.id) : undefined} />
         )}
-        <span className="ml-auto">
+        <span className="ml-auto shrink-0">
           <Priority node={node} />
         </span>
       </div>

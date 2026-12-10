@@ -106,7 +106,7 @@ export function PasskeyStepUp({
     request.digest ??
     ("target_digest" in request.target ? request.target.target_digest : undefined);
   const outcome =
-    request.outcome ?? (vote ? (vote.outcome === "approve" ? "Approve" : "Veto") : undefined);
+    request.outcome ?? (vote ? (vote.outcome === "approve" ? "Approve" : "Deny") : undefined);
   return (
     <Dialog
       open
