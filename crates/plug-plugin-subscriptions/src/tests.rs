@@ -8,16 +8,21 @@ use std::sync::Mutex;
 #[derive(Default)]
 struct Collector(Mutex<Vec<(NodeId, Value)>>);
 #[async_trait]
-impl DeliverySink for Collector {
-    fn id(&self) -> &str {
-        "test"
+impl NotificationSink for Collector {
+    fn ids(&self) -> &[&str] {
+        &["test", "paseo"]
     }
-    async fn deliver(&self, req: &DeliveryRequest<'_>) -> Result<DeliveryOutcome, String> {
+    async fn deliver(
+        &self,
+        req: &DeliveryRequest<'_>,
+    ) -> Result<DeliveryOutcome, plug_capability_api::notify::DeliveryError> {
         self.0
             .lock()
             .unwrap()
             .push((req.subscriber_id, json!(req.notification)));
-        Ok(DeliveryOutcome::Delivered)
+        Ok(DeliveryOutcome::Accepted(
+            plug_capability_api::notify::Acceptance::Queued,
+        ))
     }
 }
 struct Fixture {
@@ -299,7 +304,7 @@ async fn credential_revocation_after_enqueue_survives_worker_restart() {
     assert!(f.sink.0.lock().unwrap().is_empty());
     assert_eq!(
         f.state().await.receipts.last().unwrap().status,
-        "suppressed"
+        "unroutable"
     );
 }
 #[tokio::test]
@@ -514,6 +519,32 @@ async fn inherited_manager_receives_one_coalesced_reference_and_human_chat() {
     .await
     .unwrap();
     f.tick().await;
+    // Replay the actual pre-SPI JSON shape, including a queued legacy sink name.
+    let head = f.k.get_space_meta(&f.s).await.unwrap().unwrap().head_rev;
+    let mut legacy = json!(f.state().await);
+    for b in legacy["batches"].as_object_mut().unwrap().values_mut() {
+        b["sink"] = json!("paseo");
+        for field in ["thread_id", "group", "loop_scope", "authors", "sources"] {
+            b.as_object_mut().unwrap().remove(field);
+        }
+        for field in ["anchor", "reply", "trigger_actor", "event_rev"] {
+            b["request"].as_object_mut().unwrap().remove(field);
+        }
+    }
+    f.k.invoke_plugin_command(
+        &ActorContext::system(SYSTEM),
+        &f.s,
+        PluginCommand {
+            plugin_id: ID.into(),
+            name: "checkpoint".into(),
+            params: json!({"base":head,"state":legacy}),
+        },
+        None,
+        false,
+    )
+    .await
+    .unwrap();
+    f.restart();
     f.flush().await;
     let got = f.sink.0.lock().unwrap();
     let work: Vec<_> = got
@@ -529,4 +560,167 @@ async fn inherited_manager_receives_one_coalesced_reference_and_human_chat() {
             .any(|(id, v)| *id == manager && v["subscription_id"] == "project-manager-chat")
     );
     assert!(got.iter().all(|(_, v)| !v.to_string().contains("private")));
+}
+
+#[tokio::test]
+async fn routed_runtime_rule_batches_by_parent_and_keeps_paused_definition() {
+    let mut f = Fixture::new(false).await;
+    let parent = f.project("Parent").await;
+    let child = f.project("Child").await;
+    let sibling = f.project("Sibling").await;
+    let manager = f.id("reviewer");
+    f.tx(
+        "",
+        json!([
+            link(child, "parent_project", parent),
+            link(sibling, "parent_project", parent),
+            link(parent, "agent_manager", manager)
+        ]),
+    )
+    .await;
+    let definition = json!({"id":"parent-status","subscriber_id":f.id("coordinator"),"label":"Parent status","watch":{"node_types":["project"],"events":["patch_node"]},"expr":"true","route":{"from":"parents","along":["parent_project"],"recipient_edges":["agent_manager"]},"reply":{"target":"anchor"},"instruction":"Read {anchor} in {space_id} via {subscription_id}. Reply {reply}. Ack {delivery_id}.","coalesce_ms":5000,"sink":"test"});
+    assert!(
+        f.cmd("worker", "subscribe", definition.clone())
+            .await
+            .is_err()
+    );
+    f.cmd("coordinator", "subscribe", definition).await.unwrap();
+    f.tx("",json!([{"op":"patch_node","target":child,"fields":{"name":"A"}},{"op":"patch_node","target":sibling,"fields":{"name":"B"}}])).await;
+    f.tick().await;
+    f.flush().await;
+    {
+        let got = f.sink.0.lock().unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].0, manager);
+        let n = &got[0].1;
+        assert_eq!(n["anchor"], json!(parent));
+        assert_eq!(n["reply"]["node_id"], json!(parent));
+        assert_eq!(n["item_count"], 2);
+        assert_eq!(n["node_ids"].as_array().unwrap().len(), 2);
+        assert!(!n["instruction"].as_str().unwrap().contains('{'));
+    }
+    let inbox = f.query("reviewer", "inbox", json!({})).await;
+    let items = inbox["deliveries"][0]["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2);
+    assert_ne!(items[0]["node"]["id"], items[1]["node"]["id"]);
+    f.cmd("coordinator", "pause", json!({"id":"parent-status"}))
+        .await
+        .unwrap();
+    assert_eq!(
+        f.query("coordinator", "list", json!({})).await["subscriptions"][0]["paused"],
+        true
+    );
+    assert_eq!(
+        f.query("coordinator", "list", json!({"include_paused":false}))
+            .await["subscriptions"],
+        json!([])
+    );
+    assert_eq!(
+        f.query("coordinator", "rules", json!({})).await["rules"][0]["source"],
+        "runtime"
+    );
+    f.cmd("coordinator", "resume", json!({"id":"parent-status"}))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn deleted_task_and_detached_task_route_via_authorized_before_images() {
+    let mut f = Fixture::new(false).await;
+    let project = f.project("Project").await;
+    let manager = f.id("reviewer");
+    let deleted = f.task().await;
+    let moved = f.task().await;
+    f.tx(
+        "",
+        json!([
+            link(project, "agent_manager", manager),
+            link(deleted, "in_project", project),
+            link(moved, "in_project", project)
+        ]),
+    )
+    .await;
+    for (id, watch) in [
+        (
+            "deletes",
+            json!({"node_types":["task"],"events":["delete_node"]}),
+        ),
+        (
+            "unlinks",
+            json!({"node_types":["task"],"edge_kinds":["in_project"],"events":["unlink_edge"]}),
+        ),
+    ] {
+        f.cmd("coordinator","subscribe",json!({"id":id,"label":"Change","expr":"true","watch":watch,"anchor_id":project,"route":{"along":["in_project"],"recipient_edges":["agent_manager"]},"sink":"test","coalesce_ms":5000})).await.unwrap();
+    }
+    f.tx("",json!([{"op":"unlink_edge","from":moved,"kind":"in_project","to":{"kind":"local","value":project}},{"op":"delete_node","target":deleted}])).await;
+    f.tick().await;
+    f.flush().await;
+    let rows = f.sink.0.lock().unwrap();
+    assert!(rows.iter().any(|(n, b)| *n == manager
+        && b["subscription_id"] == "deletes"
+        && b["node_ids"] == json!([deleted])));
+    assert!(rows.iter().any(|(n, b)| *n == manager
+        && b["subscription_id"] == "unlinks"
+        && b["node_ids"].as_array().unwrap().contains(&json!(moved))));
+}
+
+#[tokio::test]
+async fn addressed_chat_uses_one_batch_per_comment_and_breaks_alternating_wakes_on_thread() {
+    let mut f = Fixture::new(false).await;
+    let project = f.project("Conversation").await;
+    let thread =
+        f.k.invoke_plugin_command(
+            &f.admin,
+            &f.s,
+            PluginCommand {
+                plugin_id: "std.threads".into(),
+                name: "thread.open".into(),
+                params: json!({"target_id":project}),
+            },
+            None,
+            false,
+        )
+        .await
+        .unwrap()
+        .results[0]
+            .node_id
+            .unwrap();
+    f.cmd("coordinator","subscribe",json!({"id":"discussion","label":"Discussion","expr":"true","watch":{"node_types":["comment"],"events":["create_node","link_edge"]},"route":{"along":["in_thread","discusses"],"recipient_edges":["agent_manager"]},"reply":{"target":"thread"},"sink":"test","coalesce_ms":5000})).await.unwrap();
+    for (i, (from, to)) in [
+        ("worker", "reviewer"),
+        ("reviewer", "worker"),
+        ("worker", "reviewer"),
+        ("reviewer", "worker"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let recipient = f.id(to);
+        f.k.invoke_plugin_command(
+            &f.actors[from],
+            &f.s,
+            PluginCommand {
+                plugin_id: "std.threads".into(),
+                name: "thread.reply".into(),
+                params: json!({"thread_id":thread,"body":"reply","to":[recipient]}),
+            },
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+        f.tick().await;
+        f.clock.advance_ms(5001);
+        f.tick().await;
+        assert_eq!(f.sink.0.lock().unwrap().len(), (i + 1).min(3));
+    }
+    let state = f.state().await;
+    assert_eq!(state.batches.len(), 4);
+    assert!(
+        state
+            .batches
+            .values()
+            .all(|b| b.thread_id == Some(thread) && b.request.item_count == 1)
+    );
+    assert_eq!(state.receipts.last().unwrap().status, "breaker");
 }

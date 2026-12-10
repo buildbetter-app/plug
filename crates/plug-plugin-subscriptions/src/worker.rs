@@ -1,5 +1,7 @@
 use super::*;
 use identity::Identity;
+use plug_capability_api::notify::{DeliveryError, SkipReason};
+use routing::{Destination, Spec, destinations};
 use std::time::Duration;
 use tokio::sync::watch;
 
@@ -9,74 +11,87 @@ impl Batch {
         r: &dyn StorageReader,
         a: &ActorContext,
         cfg: &Settings,
+        state: &State,
         now: i64,
     ) -> Result<bool, ApiError> {
-        if !self.implied {
-            return Ok(true);
-        }
-        let Some(rule) = cfg
-            .implied
-            .iter()
-            .find(|i| i.rule.id == self.request.subscription_id && i.rule.sink == self.sink)
-        else {
-            return Ok(false);
+        let spec = if self.implied {
+            cfg.implied
+                .iter()
+                .find(|i| i.rule.id == self.request.subscription_id)
+                .map(Spec::Implied)
+        } else {
+            state
+                .subscriptions
+                .get(&self.request.subscription_id)
+                .filter(|d| !d.def.paused)
+                .map(Spec::Explicit)
         };
-        let rows = r
-            .scan_revisions(Revision(self.event_rev.0.saturating_sub(1)), 1)
-            .await?;
-        let Some(entry) = rows
-            .first()
-            .filter(|e| e.rev == self.event_rev && !e.redacted)
-        else {
-            return Ok(false);
-        };
-        for event in evaluate::events(r, entry).await? {
-            if !self.request.node_ids.contains(&event.node.id) || !event.matches(&rule.rule.watch) {
-                continue;
+        let Some(spec) = spec else { return Ok(false) };
+        for (index, (rev, name)) in self.items.iter().enumerate() {
+            let entries = r
+                .scan_revisions(Revision(rev.0.saturating_sub(1)), 1)
+                .await?;
+            let Some(entry) = entries.first().filter(|e| e.rev == *rev && !e.redacted) else {
+                return Ok(false);
+            };
+            let mut matched = false;
+            for event in evaluate::events(r, entry).await? {
+                if event.name != name
+                    || !self.sources.get(index).map_or_else(
+                        || self.request.node_ids.contains(&event.node.id),
+                        |id| *id == event.node.id,
+                    )
+                {
+                    continue;
+                }
+                if let Some(dest) = destinations(r, a, cfg, spec, entry, &event, now)
+                    .await?
+                    .and_then(|mut destinations| destinations.remove(&self.subscriber))
+                    && self.request.anchor.is_none_or(|id| dest.anchor == Some(id))
+                    && (index + 1 < self.items.len()
+                        || self
+                            .request
+                            .reply
+                            .as_ref()
+                            .is_none_or(|reply| dest.reply.as_ref() == Some(reply)))
+                {
+                    matched = true;
+                    break;
+                }
             }
-            let vars = event.vars(entry, Value::Null);
-            if evaluate::eval(r, a, &self.request.space_id, now, &rule.when, vars.clone())
-                .await
-                .ok()
-                != Some(Value::Bool(true))
-            {
-                continue;
-            }
-            if evaluate::eval(
-                r,
-                a,
-                &self.request.space_id,
-                now,
-                &rule.recipients_expr,
-                vars,
-            )
-            .await
-            .and_then(|v| evaluate::recipients(&v))
-            .is_ok_and(|ids| ids.contains(&self.subscriber))
-            {
-                return Ok(true);
+            if !matched {
+                return Ok(false);
             }
         }
-        Ok(false)
+        Ok(!self.items.is_empty())
     }
     pub(crate) async fn visible(&self, r: &dyn StorageReader) -> Result<bool, ApiError> {
         for id in &self.request.node_ids {
             if r.get_node(*id).await?.is_some() {
                 continue;
             }
-            if !self.deleted {
-                return Ok(false);
+            let mut historical = false;
+            for (index, (rev, event)) in self.items.iter().enumerate() {
+                if !matches!(event.as_str(), "delete_node" | "unlink_edge")
+                    || self.sources.get(index).is_some_and(|n| n != id)
+                {
+                    continue;
+                }
+                let entries = r
+                    .scan_revisions(Revision(rev.0.saturating_sub(1)), 1)
+                    .await?;
+                historical = entries.first().is_some_and(|e| {
+                    e.rev == *rev
+                        && !e.redacted
+                        && e.node_diffs
+                            .iter()
+                            .any(|d| d.node_id == *id && d.after.is_none() && d.before.is_some())
+                });
+                if historical {
+                    break;
+                }
             }
-            let entries = r
-                .scan_revisions(Revision(self.event_rev.0.saturating_sub(1)), 1)
-                .await?;
-            if !entries.first().is_some_and(|e| {
-                e.rev == self.event_rev
-                    && !e.redacted
-                    && e.node_diffs
-                        .iter()
-                        .any(|d| d.node_id == *id && d.after.is_none() && d.before.is_some())
-            }) {
+            if !historical {
                 return Ok(false);
             }
         }
@@ -85,6 +100,14 @@ impl Batch {
 }
 
 impl SubscriptionsPlugin {
+    fn same_sink(&self, a: &str, b: &str) -> bool {
+        a == b
+            || self
+                .sinks
+                .get(a)
+                .zip(self.sinks.get(b))
+                .is_some_and(|(a, b)| Arc::ptr_eq(a, b))
+    }
     pub(crate) async fn run(self, k: Arc<Kernel>, mut stop: watch::Receiver<bool>) {
         let mut positions = BTreeMap::new();
         loop {
@@ -196,36 +219,43 @@ impl SubscriptionsPlugin {
                 if identities.is_none() {
                     identities = Some(identity::identities(r.as_ref(), &doc, s, now).await?);
                 }
+                let identities = identities.as_deref().unwrap_or_default();
+                let specs: Vec<_> = defs
+                    .into_iter()
+                    .map(Spec::Explicit)
+                    .chain(implied.into_iter().map(Spec::Implied))
+                    .filter(|spec| possibly_matches(&spec.rule().watch, &entry))
+                    .collect();
                 let mut matched = BTreeSet::new();
-                for identity in identities.as_deref().unwrap_or_default() {
-                    for d in defs.iter().filter(|d| d.def.subscriber_id == identity.id) {
+                let mut observed = BTreeSet::new();
+                for identity in identities {
+                    for &spec in &specs {
+                        if spec
+                            .ceiling()
+                            .is_some_and(|d| d.def.subscriber_id != identity.id)
+                        {
+                            continue;
+                        }
                         self.process(
                             k,
                             s,
                             identity,
                             &entry,
-                            Spec::Explicit(d),
+                            spec,
                             &cfg,
                             &mut matched,
+                            &mut observed,
                             &mut state,
                             now,
                         )
                         .await?;
                     }
-                    for rule in &implied {
-                        self.process(
-                            k,
-                            s,
-                            identity,
-                            &entry,
-                            Spec::Implied(rule),
-                            &cfg,
-                            &mut matched,
-                            &mut state,
-                            now,
-                        )
-                        .await?;
-                    }
+                }
+                if !specs.is_empty() {
+                    Self::record_missing_credentials(
+                        k, s, &entry, identities, &cfg, &specs, &mut state, now,
+                    )
+                    .await?;
                 }
             }
         }
@@ -249,6 +279,79 @@ impl SubscriptionsPlugin {
         }
         Ok(())
     }
+    // This pass writes only diagnostic receipts. It never creates an inbox entry
+    // or sends on behalf of a principal without a credential.
+    #[allow(clippy::too_many_arguments)]
+    async fn record_missing_credentials(
+        k: &Kernel,
+        s: &SpaceId,
+        entry: &CommittedEntry,
+        identities: &[Identity],
+        cfg: &Settings,
+        specs: &[Spec<'_>],
+        state: &mut State,
+        now: i64,
+    ) -> Result<(), ApiError> {
+        let mut matched = BTreeSet::new();
+        let fallback = ActorContext {
+            id: entry.actor_id.clone(),
+            authentication_plugin: "plug.subscriptions.audit".into(),
+            caveats: Default::default(),
+            claims: Default::default(),
+        };
+        let writer = identities
+            .iter()
+            .find(|i| i.actor.id == entry.actor_id)
+            .map(|i| &i.actor)
+            .unwrap_or(&fallback);
+        let view = k.authorized_snapshot(writer, s).await?;
+        let visible = view.scan_revisions(Revision(entry.rev.0 - 1), 1).await?;
+        if let Some(visible_entry) = visible
+            .first()
+            .filter(|e| e.rev == entry.rev && !e.redacted)
+        {
+            for event in evaluate::events(&view, visible_entry).await? {
+                for &spec in specs {
+                    let rule = spec.rule();
+                    for (id, dest) in
+                        destinations(&view, writer, cfg, spec, visible_entry, &event, now)
+                            .await?
+                            .unwrap_or_default()
+                    {
+                        if identities.iter().any(|i| i.id == id)
+                            || (!rule.include_own
+                                && entry.actor_id.as_str() == format!("node:{id}"))
+                            || !matched.insert((id, rule.id.clone(), event.node.id))
+                        {
+                            continue;
+                        }
+                        let batch = enqueue(
+                            state,
+                            s,
+                            id,
+                            "",
+                            rule,
+                            event.node.id,
+                            &dest,
+                            spec.explicit().is_none(),
+                            entry.timestamp_ms,
+                        );
+                        batch.request.trigger_actor = Some(entry.actor_id.to_string());
+                        batch.authors.insert(entry.actor_id.to_string());
+                        batch.request.event_rev = entry.rev.0;
+                        let key = batch.request.delivery_id.clone();
+                        let batch = state
+                            .batches
+                            .remove(&key)
+                            .expect("new missing-credential receipt");
+                        state.receipt(&batch, now, "unroutable").reason =
+                            Some("credential_missing".into());
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
     #[allow(clippy::too_many_arguments)]
     async fn process(
         &self,
@@ -259,22 +362,15 @@ impl SubscriptionsPlugin {
         spec: Spec<'_>,
         cfg: &Settings,
         matched: &mut BTreeSet<(NodeId, String, NodeId)>,
+        observed: &mut BTreeSet<String>,
         state: &mut State,
         now: i64,
     ) -> Result<(), ApiError> {
-        let (rule, expr, sub, recipients) = match spec {
-            Spec::Explicit(d) => (&d.def.rule, d.def.expr.as_str(), Some(d), None),
-            Spec::Implied(i) => (
-                &i.rule,
-                i.when.as_str(),
-                None,
-                Some(i.recipients_expr.as_str()),
-            ),
-        };
+        let rule = spec.rule();
         if !possibly_matches(&rule.watch, entry) {
             return Ok(());
         }
-        let Some(a) = identity.narrowed(sub) else {
+        let Some(a) = identity.narrowed(spec.ceiling()) else {
             return Ok(());
         };
         let own = a.id == entry.actor_id;
@@ -289,66 +385,42 @@ impl SubscriptionsPlugin {
         else {
             return Ok(());
         };
-        let anchor = if let Some(id) = sub.and_then(|d| d.def.anchor_id) {
-            let Some(node) = r.get_node(id).await? else {
-                return Ok(());
-            };
-            node_value(&node)
-        } else {
-            Value::Null
-        };
         for event in evaluate::events(&r, visible).await? {
-            if !event.matches(&rule.watch) {
+            let Some(dest) = destinations(&r, &a, cfg, spec, visible, &event, now)
+                .await?
+                .and_then(|mut routes| routes.remove(&identity.id))
+            else {
                 continue;
-            }
-            let vars = event.vars(visible, anchor.clone());
-            if !anchor.is_null()
-                && evaluate::eval(
-                    &r,
-                    &a,
-                    s,
-                    now,
-                    "reachable_any(node.id, scope_edges, anchor.id, 16)",
-                    {
-                        let mut v = vars.clone();
-                        v.insert("scope_edges".into(), json!(cfg.anchor_edges));
-                        v
-                    },
-                )
-                .await
-                .ok()
-                    != Some(Value::Bool(true))
-            {
-                continue;
-            }
-            if evaluate::eval(&r, &a, s, now, expr, vars.clone())
-                .await
-                .ok()
-                != Some(Value::Bool(true))
-            {
-                continue;
-            }
-            if let Some(expr) = recipients {
-                let ids = evaluate::eval(&r, &a, s, now, expr, vars.clone())
-                    .await
-                    .and_then(|v| evaluate::recipients(&v));
-                if !ids.is_ok_and(|ids| ids.contains(&identity.id)) {
-                    continue;
-                }
-            }
+            };
             if !matched.insert((identity.id, rule.id.clone(), event.node.id)) {
                 continue;
             }
-            let key = format!("{}/{}/{}", identity.id, rule.id, event.node.id);
+            let scope = dest
+                .thread
+                .filter(|_| dest.chat)
+                .or(dest.anchor)
+                .unwrap_or(event.node.id);
+            let key = format!("{}/{}/{}", identity.id, rule.id, scope);
             if let Some(expr) = &cfg.agent_when
                 && let Some(writer) = entry
                     .actor_id
                     .as_str()
                     .strip_prefix("node:")
                     .and_then(|x| x.parse().ok())
-                && evaluate::eval(&r, &a, s, now, expr, vars).await.ok() == Some(Value::Bool(true))
+                && evaluate::eval(&r, &a, s, now, expr, event.vars(visible, Value::Null))
+                    .await
+                    .ok()
+                    == Some(Value::Bool(true))
             {
-                observe(state, &key, writer, entry.timestamp_ms);
+                if observed.insert(key.clone()) {
+                    observe(state, &key, writer, entry.timestamp_ms)
+                }
+                if dest.chat {
+                    let own_key = format!("{writer}/{}/{scope}", rule.id);
+                    if observed.insert(own_key.clone()) {
+                        observe(state, &own_key, writer, entry.timestamp_ms)
+                    }
+                }
             }
             if own && !rule.include_own {
                 continue;
@@ -360,12 +432,18 @@ impl SubscriptionsPlugin {
             let batch = enqueue(
                 state,
                 s,
-                identity,
+                identity.id,
+                &identity.credential,
                 rule,
                 event.node.id,
-                recipients.is_some(),
+                &dest,
+                spec.explicit().is_none(),
                 entry.timestamp_ms,
             );
+            batch.authors.insert(entry.actor_id.to_string());
+            batch.request.trigger_actor = Some(entry.actor_id.to_string());
+            batch.request.event_rev = entry.rev.0;
+            batch.sources.push(event.node.id);
             batch.items.push((entry.rev, event.name.to_string()));
             batch.event_rev = entry.rev;
             batch.deleted = event.name == "delete_node";
@@ -392,12 +470,18 @@ impl SubscriptionsPlugin {
         let actor = ids
             .iter()
             .find(|i| i.id == b.subscriber && i.credential == b.credential)
-            .and_then(|i| i.narrowed(state.subscriptions.get(&b.request.subscription_id)));
+            .and_then(|i| {
+                i.narrowed(
+                    state
+                        .subscriptions
+                        .get(&b.request.subscription_id)
+                        .filter(|d| d.def.rule.route.is_none()),
+                )
+            });
         let rule_active = if b.implied {
-            Settings::read(&doc)?
-                .implied
-                .iter()
-                .any(|i| i.rule.id == b.request.subscription_id && i.rule.sink == b.sink)
+            Settings::read(&doc)?.implied.iter().any(|i| {
+                i.rule.id == b.request.subscription_id && self.same_sink(&i.rule.sink, &b.sink)
+            })
         } else {
             state
                 .subscriptions
@@ -413,27 +497,32 @@ impl SubscriptionsPlugin {
         {
             let view = k.authorized_snapshot(a, s).await?;
             if b.visible(&view).await?
-                && b.still_routed(&view, a, &Settings::read(&doc)?, now)
+                && b.still_routed(&view, a, &Settings::read(&doc)?, &state, now)
                     .await?
             {
                 recipient = view.get_node(b.subscriber).await?;
             }
         }
         let key = format!("{}/{}", b.subscriber, b.request.subscription_id);
-        let breaker = b.request.node_ids.iter().any(|n| {
-            state
-                .alternations
-                .get(&format!("{key}/{n}"))
-                .is_some_and(|a| a.blocked_until > now)
-        });
-        let status = if recipient.is_none() {
+        let breaker = b
+            .loop_scope
+            .or_else(|| b.request.node_ids.first().copied())
+            .is_some_and(|n| {
+                state
+                    .alternations
+                    .get(&format!("{key}/{n}"))
+                    .is_some_and(|a| a.blocked_until > now)
+            });
+        let status = if actor.is_none() {
+            "unroutable"
+        } else if recipient.is_none() {
             "suppressed"
         } else if breaker {
             "breaker"
         } else if b.sink == "pull" {
             "pull"
         } else if !self.sinks.contains_key(&b.sink) {
-            "sink_unavailable"
+            "unroutable"
         } else {
             let budget = state.budgets.entry(key).or_insert(Budget {
                 units: i64::from(b.max_per_hour) * HOUR,
@@ -445,7 +534,7 @@ impl SubscriptionsPlugin {
                 "rate_limited"
             }
         };
-        if status == "suppressed" {
+        if status == "suppressed" || (status == "unroutable" && actor.is_none()) {
             state.batches.remove(id);
         } else {
             state.inbox_seq += 1;
@@ -453,7 +542,17 @@ impl SubscriptionsPlugin {
             batch.finalized = true;
             batch.inbox_seq = state.inbox_seq;
         }
-        state.receipt(&b, now, status);
+        let receipt = state.receipt(&b, now, status);
+        if status == "unroutable" {
+            receipt.reason = Some(
+                if actor.is_none() {
+                    "credential_missing"
+                } else {
+                    "sink_missing"
+                }
+                .into(),
+            )
+        }
         // Commit the claim before any irreversible side effect. A crash in flight
         // leaves a pullable digest and an explicit indeterminate push receipt.
         self.checkpoint(k, s, meta.head_rev, &state).await?;
@@ -469,25 +568,48 @@ impl SubscriptionsPlugin {
             let a = identities
                 .iter()
                 .find(|i| i.id == b.subscriber && i.credential == b.credential)
-                .and_then(|i| i.narrowed(current.subscriptions.get(&b.request.subscription_id)));
-            let outcome = if let Some(a) = a
+                .and_then(|i| {
+                    i.narrowed(
+                        current
+                            .subscriptions
+                            .get(&b.request.subscription_id)
+                            .filter(|d| d.def.rule.route.is_none()),
+                    )
+                });
+            let mut reason = None;
+            let outcome = if a.is_none() {
+                reason = Some("credential_missing");
+                "unroutable"
+            } else if let Some(a) = a
                 && current.batches.contains_key(id)
             {
                 let reader = k.authorized_snapshot(&a, s).await?;
                 let mut allowed = reader.get_node(b.subscriber).await?.is_some();
                 allowed &= b.visible(&reader).await?
-                    && b.still_routed(&reader, &a, &Settings::read(&doc)?, now)
+                    && b.still_routed(&reader, &a, &Settings::read(&doc)?, &current, now)
                         .await?;
                 if allowed {
-                    let req = DeliveryRequest {
-                        notification: &b.request,
-                        subscriber_id: b.subscriber,
-                        reader: &reader,
-                    };
+                    let req = DeliveryRequest::new(&b.request, b.subscriber, &reader);
                     match self.sinks[&b.sink].deliver(&req).await {
-                        Ok(DeliveryOutcome::Delivered) => "delivered",
-                        Ok(DeliveryOutcome::Skipped) => "skipped",
-                        Err(_) => "failed",
+                        Ok(DeliveryOutcome::Accepted(_)) => "queued_in_sink",
+                        Ok(DeliveryOutcome::Skipped(skip)) => {
+                            reason = Some(match skip {
+                                SkipReason::RecipientUnbound => "recipient_unbound",
+                                SkipReason::ProviderMissing => "provider_missing",
+                                _ => "unroutable",
+                            });
+                            "unroutable"
+                        }
+                        Ok(_) => "failed",
+                        Err(err) => {
+                            reason = Some(match err {
+                                DeliveryError::Unreachable => "unreachable",
+                                DeliveryError::Rejected => "rejected",
+                                DeliveryError::Timeout => "timeout",
+                                _ => "unavailable",
+                            });
+                            "failed"
+                        }
                     }
                 } else {
                     "suppressed"
@@ -503,7 +625,7 @@ impl SubscriptionsPlugin {
                 if outcome == "suppressed" {
                     state.batches.remove(id);
                 }
-                state.receipt(&b, now, outcome);
+                state.receipt(&b, now, outcome).reason = reason.map(str::to_owned);
                 match self.checkpoint(k, s, head, &state).await {
                     Err(e) if e.code == ErrorCode::WriteConflict => continue,
                     result => return result,
@@ -541,10 +663,6 @@ fn possibly_matches(w: &Watch, entry: &CommittedEntry) -> bool {
         })
 }
 
-enum Spec<'a> {
-    Explicit(&'a Explicit),
-    Implied(&'a Implied),
-}
 fn observe(state: &mut State, key: &str, writer: NodeId, ts: i64) {
     let a = state.alternations.entry(key.into()).or_insert(Alternation {
         previous: None,
@@ -567,12 +685,19 @@ fn observe(state: &mut State, key: &str, writer: NodeId, ts: i64) {
 fn enqueue<'a>(
     state: &'a mut State,
     s: &SpaceId,
-    identity: &Identity,
+    subscriber: NodeId,
+    credential: &str,
     rule: &Rule,
     node: NodeId,
+    dest: &Destination,
     implied: bool,
     ts: i64,
 ) -> &'a mut Batch {
+    let group = if dest.chat {
+        node
+    } else {
+        dest.anchor.unwrap_or(node)
+    };
     let existing = state
         .batches
         .iter()
@@ -580,10 +705,10 @@ fn enqueue<'a>(
             !b.finalized
                 && b.due > ts
                 && b.request.item_count < 50
-                && b.subscriber == identity.id
-                && b.credential == identity.credential
+                && b.subscriber == subscriber
+                && b.credential == credential
                 && b.request.subscription_id == rule.id
-                && b.request.node_ids.contains(&node)
+                && b.group.or_else(|| b.request.node_ids.first().copied()) == Some(group)
         })
         .map(|(id, _)| id.clone());
     let id = existing.unwrap_or_else(|| ulid::Ulid::new().to_string());
@@ -592,17 +717,24 @@ fn enqueue<'a>(
         event_rev: Revision::ZERO,
         items: vec![],
         deleted: false,
-        request: Notification {
-            delivery_id: id,
-            space_id: s.clone(),
-            subscription_id: rule.id.clone(),
-            rule_label: rule.label.clone(),
-            item_count: 0,
-            node_ids: vec![node],
-            instruction: "Read with plug subscription inbox".into(),
+        authors: Default::default(),
+        sources: vec![],
+        thread_id: dest.thread,
+        group: Some(group),
+        loop_scope: dest
+            .thread
+            .filter(|_| dest.chat)
+            .or(dest.anchor)
+            .or(Some(node)),
+        request: {
+            let mut n = Notification::new(id, s.clone(), rule.id.clone(), rule.label.clone());
+            n.reply = dest.reply.clone();
+            n.anchor = dest.anchor;
+            n.instruction = routing::instruction(rule, &n);
+            n
         },
-        subscriber: identity.id,
-        credential: identity.credential.clone(),
+        subscriber,
+        credential: credential.to_owned(),
         sink: rule.sink.clone(),
         first: ts,
         due: ts,
@@ -611,6 +743,20 @@ fn enqueue<'a>(
         max_per_hour: rule.max_per_hour,
         implied,
     });
+    if b.sources.is_empty()
+        && !b.items.is_empty()
+        && let Some(old) = b.request.node_ids.first()
+    {
+        b.sources.resize(b.items.len(), *old);
+    }
+    if b.thread_id != dest.thread {
+        b.thread_id = None
+    }
+    b.request.reply = dest.reply.clone();
+    b.request.instruction = routing::instruction(rule, &b.request);
+    if !b.request.node_ids.contains(&node) {
+        b.request.node_ids.push(node)
+    }
     b.request.item_count += 1;
     b.due = (ts + rule.coalesce_ms).min(b.first + rule.max_wait_ms);
     b

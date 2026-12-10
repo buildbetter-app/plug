@@ -23,12 +23,15 @@ Bare crate names are relative to `crates/`. Paths ending in a slash or starting 
 | --- | --- |
 | `plug-model` | Shared graph, ID, ontology, transaction, and error types. |
 | `plug-plugin-api` | Provider-neutral traits and contexts shared by the kernel and plugin implementations. |
+| `plug-capability-api` | Provider-neutral notification, agent messaging, and management interfaces shared by optional plugins. |
+| `plug-plugin-agents` | Space-scoped principal bindings, reference wakes, presence and directory queries. |
+| `plug-plugin-paseo` | Agent runtime provider implementing the messaging and management interfaces over the Paseo CLI. |
 | `plug-kernel` | Graph execution, ontology compilation, authorization orchestration, and atomic commits. |
 | `plug-store-*` | SQLite and PostgreSQL storage drivers. |
 | `plug-std-*`, `plug-std` | Reusable, cross-ontology behaviors such as IDs, scopes, and obligations, plus their standard bundle. |
 | `plug-net` | HTTP, JSON-RPC, SSE, authentication at the transport boundary, and generic extension mounts. |
 | `plug-cli`, `web/plug-shell` | CLI and browser clients for graph operations and discovered plugins. |
-| `plug-plugin-*` implementations | Optional product and workflow integrations. Current examples are `plug-plugin-paseo` and `plug-plugin-editorial-guard`. |
+| `plug-plugin-*` implementations | Optional product and workflow integrations. Examples include `plug-plugin-subscriptions` and `plug-plugin-editorial-guard`. |
 | `plugd` | Daemon composition root. Select storage, read runtime configuration, and register plugins. |
 | `ontologies/`, `plug-ontology-bb` | Domain definitions, including the BuildBetter ontology and its bootstrap data. |
 | `plug-migrate-v1` | V1 import, source-specific ID mapping, and migration parity checks. |

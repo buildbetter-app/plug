@@ -5,8 +5,9 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+plug-capability-api.workspace = true
 plug-plugin-skills = { path = "../plug-plugin-skills" }
-async-trait.workspace = true
+plug-plugin-agents = { path = "../plug-plugin-agents" }
 plug-plugin-subscriptions = { path = "../plug-plugin-subscriptions" }
 axum = "0.8"
 base64 = "0.22"

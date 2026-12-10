@@ -2080,6 +2080,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b4596b6d070b27117e987119b4dac604f3c58cfb0b191112e24771b2faeac1a6"
 
 [[package]]
+name = "plug-capability-api"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "plug-model",
+ "plug-plugin-api",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "plug-cli"
 version = "0.1.0"
 dependencies = [
@@ -2193,6 +2204,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "plug-plugin-agents"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "plug-capability-api",
+ "plug-model",
+ "plug-net",
+ "plug-plugin-api",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "plug-plugin-api"
 version = "0.1.0"
 dependencies = [
@@ -2224,14 +2248,10 @@ name = "plug-plugin-paseo"
 version = "0.1.0"
 dependencies = [
  "async-trait",
- "plug-kernel",
- "plug-model",
- "plug-net",
- "plug-plugin-api",
+ "plug-capability-api",
  "serde",
  "serde_json",
  "tokio",
- "ulid",
 ]
 
 [[package]]
@@ -2254,6 +2274,7 @@ name = "plug-plugin-subscriptions"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "plug-capability-api",
  "plug-kernel",
  "plug-model",
  "plug-net",
@@ -2523,13 +2544,14 @@ dependencies = [
 name = "plugd"
 version = "0.1.0"
 dependencies = [
- "async-trait",
  "axum",
  "base64 0.22.1",
  "clap",
  "jsonwebtoken",
+ "plug-capability-api",
  "plug-model",
  "plug-net",
+ "plug-plugin-agents",
  "plug-plugin-api",
  "plug-plugin-editorial-guard",
  "plug-plugin-paseo",

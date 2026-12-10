@@ -1,0 +1,15 @@
+[package]
+name = "plug-plugin-agents"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+plug-capability-api.workspace = true
+plug-model.workspace = true
+plug-plugin-api.workspace = true
+plug-net = { path = "../plug-net" }
+serde.workspace = true
+serde_json.workspace = true
+
