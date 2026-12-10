@@ -574,6 +574,16 @@ impl PluginExtension for PaseoBridge {
     async fn http(&self, ctx: PluginRequestContext<'_>) -> Result<Value, ApiError> {
         let path: Vec<_> = ctx.path.split('/').collect();
         match (ctx.method.as_str(), path.as_slice()) {
+            ("GET", [route @ ("project" | "target"), id]) => {
+                self.target_route(
+                    ctx.kernel,
+                    ctx.actor,
+                    ctx.space_id,
+                    id.parse()?,
+                    *route == "project",
+                )
+                .await
+            }
             ("GET", ["agents"]) => Ok(self.agents().await),
             ("GET", ["route", id]) => {
                 self.route_decision(ctx.kernel, ctx.actor, ctx.space_id, id.parse()?)
@@ -595,6 +605,15 @@ impl PluginExtension for PaseoBridge {
 
     async fn query(&self, ctx: PluginQueryContext<'_>) -> Result<Value, ApiError> {
         match ctx.name {
+            "project" | "target" => {
+                let is_project = ctx.name == "project";
+                let key = if is_project { "project_id" } else { "node_id" };
+                let id = ctx.params[key].as_str().ok_or_else(|| {
+                    ApiError::new(ErrorCode::InvalidRequest, format!("expected {key}"))
+                })?;
+                self.target_route(ctx.kernel, ctx.actor, ctx.space_id, id.parse()?, is_project)
+                    .await
+            }
             "agents" => Ok(self.agents().await),
             "route" => {
                 let id = ctx.params["obligation_id"].as_str().ok_or_else(|| {
@@ -661,6 +680,33 @@ impl PaseoBridge {
     ) -> Result<Value, ApiError> {
         let target_id: NodeId = body.target_node_id.parse()?;
         let target = kernel.get_node(actor, space, target_id).await?;
+        if matches!(
+            body.event_kind.as_str(),
+            "project_message" | "agent_message"
+        ) {
+            if (body.event_kind == "project_message" && target.node_type.as_str() != "project")
+                || body.message_text().is_none()
+            {
+                return Err(ApiError::new(
+                    ErrorCode::InvalidRequest,
+                    "expected a message and a matching target",
+                ));
+            }
+            if let Some(id) = body.thread_id {
+                let thread = kernel.get_node(actor, space, id).await?;
+                let edges = kernel
+                    .list_edges_out(actor, space, id, Some(&"discusses".into()))
+                    .await?;
+                if thread.node_type.as_str() != "thread"
+                    || !edges.iter().any(|e| e.to == Endpoint::Local(target_id))
+                {
+                    return Err(ApiError::new(
+                        ErrorCode::InvalidRequest,
+                        "thread must discuss the delivery target",
+                    ));
+                }
+            }
+        }
         let target_title = field_str(&target, "title")
             .or_else(|| field_str(&target, "name"))
             .unwrap_or("Untitled");
@@ -743,6 +789,18 @@ struct DeliverRequest {
     response: Option<Value>,
     note: Option<String>,
     question: Option<String>,
+    #[serde(alias = "body")]
+    message: Option<String>,
+    thread_id: Option<NodeId>,
+}
+
+impl DeliverRequest {
+    fn message_text(&self) -> Option<&str> {
+        [&self.message, &self.question, &self.note]
+            .into_iter()
+            .filter_map(|v| v.as_deref().and_then(nonempty))
+            .next()
+    }
 }
 
 fn format_delivery_prompt(
@@ -754,6 +812,20 @@ fn format_delivery_prompt(
 ) -> String {
     let mut lines = Vec::new();
     match req.event_kind.as_str() {
+        "project_message" | "agent_message" => {
+            let kind = if req.event_kind == "project_message" {
+                "Project message"
+            } else {
+                "Agent message"
+            };
+            lines.push(format!("[Plug {kind}] {actor_id} on {target_title} ({}), space {space}, revision {target_rev}", req.target_node_id));
+            lines.push(req.message_text().unwrap_or_default().to_string());
+            if let Some(thread) = req.thread_id {
+                lines.push(format!("Reply in Plug on this thread with: plug --space {space} comment {thread} --body <reply>"));
+            } else {
+                lines.push(format!("Find the discussion with plug --space {space} threads {} and reply with plug --space {space} comment <thread-id> --body <reply>. If there is no thread, comment on {}.",req.target_node_id,req.target_node_id));
+            }
+        }
         "ask_agent" => {
             lines.push(format!(
                 "[Plug Question] {actor_id} asked a question on {} (\"{}\", space {}, rev {}):",
@@ -798,6 +870,8 @@ fn format_delivery_prompt(
     }
     lines.join("\n")
 }
+
+mod routing;
 
 #[cfg(test)]
 mod tests;

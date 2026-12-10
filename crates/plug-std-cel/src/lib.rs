@@ -10,6 +10,7 @@ mod dependencies;
 mod evaluator;
 mod graph;
 mod helpers;
+mod placement;
 
 pub use authorization::{CelAuthorizationPlugin, CelPolicyDef, PolicyEffect};
 pub use evaluator::CelEvaluator;
@@ -34,7 +35,8 @@ fn config_field<'a>(doc: &'a OntologyDocument, key: &str) -> Result<Option<&'a V
     Ok(object.get(key))
 }
 
-fn node_value(node: &Node) -> Value {
+/// Standard CEL bindings for an individual graph node.
+pub fn node_value(node: &Node) -> Value {
     json!({"id": node.id, "type": node.node_type, "fields": node.fields,
            "created_by": node.created_by, "rev": node.rev})
 }

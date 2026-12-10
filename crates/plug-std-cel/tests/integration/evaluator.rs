@@ -249,6 +249,19 @@ async fn traversal_clamps_depth_and_rejects_incomplete_counts_and_searches() {
             .message
             .contains("5000")
     );
+    for expr in [
+        "reachable_any(start,['relation'],far,1)",
+        "ancestors(start,['relation'],1)",
+    ] {
+        assert!(
+            CelEvaluator
+                .eval_value(expr, &ctx)
+                .await
+                .unwrap_err()
+                .message
+                .contains("5000")
+        );
+    }
     for i in 1..=5001 {
         overlay.stage_put_edge(edge(id(i), id(0)));
     }
@@ -273,5 +286,68 @@ async fn traversal_clamps_depth_and_rejects_incomplete_counts_and_searches() {
                 .contains("5000"),
             "{expr}"
         );
+    }
+}
+
+#[tokio::test]
+async fn mixed_edge_ancestry_is_breadth_first_and_cycle_safe() {
+    let kernel = initialized(ontology(json!({}))).await;
+    let base = kernel.storage().snapshot(&space()).await.unwrap();
+    let mut overlay = OverlayReader::new(base.as_ref());
+    let ids: Vec<_> = (0..6).map(|i| NodeId::from_parts(1, i)).collect();
+    let kinds = [
+        "in_thread",
+        "discusses",
+        "in_milestone",
+        "in_project",
+        "parent_project",
+    ];
+    for (pair, kind) in ids.windows(2).zip(kinds) {
+        overlay.stage_put_edge(Edge {
+            kind: kind.into(),
+            ..edge(pair[0], pair[1])
+        });
+    }
+    overlay.stage_put_edge(Edge {
+        kind: "parent_project".into(),
+        ..edge(ids[5], ids[0])
+    });
+    let ctx = ExprEvalCtx {
+        actor: &admin(),
+        now_ms: 0,
+        space_id: &space(),
+        reader: &overlay,
+        ontology: None,
+        vars: BTreeMap::from([
+            ("s".into(), json!(ids[0])),
+            ("t".into(), json!(ids[5])),
+            ("k".into(), json!(kinds)),
+        ]),
+    };
+    assert_eq!(
+        CelEvaluator
+            .eval_value("ancestors(s,k,16)", &ctx)
+            .await
+            .unwrap(),
+        json!(ids[1..])
+    );
+    assert_eq!(
+        CelEvaluator
+            .eval_value("ancestors(s,k,3)", &ctx)
+            .await
+            .unwrap(),
+        json!(ids[1..4])
+    );
+    assert!(
+        CelEvaluator
+            .eval_bool(
+                "reachable_any(s,k,t,5) && !reachable_any(s,k,t,4) && reachable_any(s,k,s,0)",
+                &ctx
+            )
+            .await
+            .unwrap()
+    );
+    for expr in ["ancestors(s,k,-1)", "reachable_any(s,[1],t,4)"] {
+        assert!(CelEvaluator.eval_value(expr, &ctx).await.is_err());
     }
 }

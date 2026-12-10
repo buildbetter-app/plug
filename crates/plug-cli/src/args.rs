@@ -61,6 +61,8 @@ pub enum Command {
         node_id: String,
         #[arg(long)]
         body: String,
+        #[arg(long)]
+        attach: Vec<PathBuf>,
     },
     /// Show threads discussing this node.
     Threads {
@@ -152,6 +154,17 @@ pub enum Space {
 }
 #[derive(Subcommand)]
 pub enum Project {
+    Update {
+        id_or_alias: String,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        description: Option<String>,
+        #[arg(long)]
+        status_note: Option<String>,
+        #[arg(long, value_parser=["on_track","at_risk","off_track","paused","completed"])]
+        status_health: Option<String>,
+    },
     Create {
         #[arg(long)]
         name: String,
@@ -169,6 +182,15 @@ pub enum Project {
 }
 #[derive(Subcommand)]
 pub enum Milestone {
+    Update {
+        id: String,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        description: Option<String>,
+        #[arg(long)]
+        summary: Option<String>,
+    },
     Create {
         #[arg(long)]
         project: String,
@@ -185,7 +207,7 @@ pub enum Milestone {
 
 #[derive(Args)]
 pub struct TaskFields {
-    #[arg(long,value_parser=["task","issue","bug","decision","epic","spike","chore"])]
+    #[arg(long,value_parser=["task","bug","spike","decision"])]
     pub kind: Option<String>,
     #[arg(long,value_parser=clap::value_parser!(u8).range(0..=4))]
     pub priority: Option<u8>,

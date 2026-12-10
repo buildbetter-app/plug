@@ -105,6 +105,15 @@ impl PlugClient {
         self
     }
 
+    /// Derive stable, separate keys for writes that share a command method.
+    pub fn for_step(&self, step: &str) -> Self {
+        let mut client = self.clone();
+        client.key = self.key.as_ref().map(|key| {
+            Digest::of_bytes(&serde_json::to_vec(&(key, step)).expect("string tuple")).to_string()
+        });
+        client
+    }
+
     fn space_url(&self, resource: &str) -> Url {
         let mut url = self.base.clone();
         url.path_segments_mut()

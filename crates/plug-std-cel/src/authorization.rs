@@ -87,6 +87,7 @@ fn bindings(req: &AuthorizationRequest<'_>) -> BTreeMap<String, Value> {
         Value::Null,
         Value::Null,
     );
+    let mut blob_digest = Value::Null;
     match &req.resource {
         AuthorizationResource::Node(n) => node = node_value(n),
         AuthorizationResource::NodeMutation {
@@ -107,7 +108,8 @@ fn bindings(req: &AuthorizationRequest<'_>) -> BTreeMap<String, Value> {
                 command = json!({"plugin_id": plugin_id, "name": name, "params": params});
             }
         }
-        AuthorizationResource::Space | AuthorizationResource::Blob(_) => {}
+        AuthorizationResource::Blob(digest) => blob_digest = json!(digest),
+        AuthorizationResource::Space => {}
     }
     let fields = match &req.action {
         AuthorizationAction::PatchNode { changed_fields } => json!(changed_fields),
@@ -117,6 +119,7 @@ fn bindings(req: &AuthorizationRequest<'_>) -> BTreeMap<String, Value> {
         ("action".into(), json!(req.action.action_name())),
         ("changed_fields".into(), fields),
         ("node".into(), node),
+        ("blob_digest".into(), blob_digest),
         ("old_node".into(), before.clone()),
         ("new_node".into(), after.clone()),
         ("before".into(), before),
@@ -242,6 +245,7 @@ impl AuthorizationPlugin for CelAuthorizationPlugin {
             ("after".into(), cel::Value::Null),
             ("edge".into(), cel::Value::Null),
             ("command".into(), cel::Value::Null),
+            ("blob_digest".into(), cel::Value::Null),
             ("node".into(), cel::Value::Null),
         ]);
 
@@ -388,6 +392,7 @@ impl AuthorizationPlugin for CelAuthorizationPlugin {
             ("after".into(), cel::Value::Null),
             ("node".into(), cel::Value::Null),
             ("command".into(), cel::Value::Null),
+            ("blob_digest".into(), cel::Value::Null),
             ("edge".into(), cel::Value::Null),
         ]);
 

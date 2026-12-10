@@ -41,7 +41,8 @@ pub(crate) struct Expression {
     pub(crate) uses_edge: bool,
 }
 
-const RESOURCE_VARS: [&str; 8] = [
+const RESOURCE_VARS: [&str; 9] = [
+    "blob_digest",
     "node",
     "old_node",
     "new_node",
@@ -144,6 +145,9 @@ fn to_json(value: &Value) -> Result<Json, ApiError> {
 /// returns a node map or null.
 ///
 /// `reachable(start, kind, target, depth)` includes the zero-hop path.
+/// `reachable_any(start, kinds, target, depth)` searches a list of outgoing edge kinds.
+/// `ancestors(start, kinds, depth)` returns the unique reachable IDs in breadth-first
+/// order, excluding the start node. Traversals clamp depth to 16 and visit at most 5,000 IDs.
 /// `root_along(start, kind, depth)` follows the unique local parent and errors
 /// on a cycle, ambiguity or insufficient depth. Both clamp depth to 16.
 /// `open_incoming_edges(id, kind, terminal_states)` counts sources whose

@@ -10,10 +10,13 @@ use tokio::sync::{mpsc, oneshot};
 use crate::evaluator::from_json;
 use crate::{node_value, violation};
 
-pub(crate) const HELPERS: [&str; 8] = [
+pub(crate) const HELPERS: [&str; 11] = [
     "has_edge",
+    "edge_exists",
     "edge_count",
     "reachable",
+    "reachable_any",
+    "ancestors",
     "root_along",
     "node_get",
     "open_incoming_edges",
@@ -92,35 +95,64 @@ async fn outgoing(
     Ok(edges)
 }
 
-async fn reachable(
+fn edge_kinds(values: &[Value]) -> Result<Vec<EdgeKindKey>, ApiError> {
+    check_size(values.len())?;
+    let mut kinds = Vec::new();
+    let mut seen = HashSet::new();
+    for value in values {
+        let Value::String(key) = value else {
+            return Err(violation("edge kinds must be a list of strings"));
+        };
+        let kind = EdgeKindKey::parse(key.as_str())?;
+        if seen.insert(kind.clone()) {
+            kinds.push(kind);
+        }
+    }
+    Ok(kinds)
+}
+
+// The start is first. Discovery order is breadth first, then requested kind,
+// then node ID within each adjacency list. A target enables early termination.
+async fn traverse(
     reader: &dyn StorageReader,
     start: NodeId,
-    kind: EdgeKindKey,
-    target: NodeId,
+    kinds: &[EdgeKindKey],
+    target: Option<NodeId>,
     limit: i64,
-) -> Result<bool, ApiError> {
+) -> Result<Vec<NodeId>, ApiError> {
     let mut seen = HashSet::from([start]);
+    let mut order = vec![start];
     let mut queue = VecDeque::from([(start, 0)]);
+    if target == Some(start) {
+        return Ok(order);
+    }
     while let Some((node, distance)) = queue.pop_front() {
-        if node == target {
-            return Ok(true);
-        }
         if distance == limit {
             continue;
         }
-        for edge in outgoing(reader, node, &kind).await? {
-            if let Endpoint::Local(next) = edge.to
-                && seen.insert(next)
-            {
-                check_size(seen.len())?;
-                if next == target {
-                    return Ok(true);
+        for kind in kinds {
+            let mut children: Vec<_> = outgoing(reader, node, kind)
+                .await?
+                .into_iter()
+                .filter_map(|edge| match edge.to {
+                    Endpoint::Local(id) => Some(id),
+                    _ => None,
+                })
+                .collect();
+            children.sort_unstable();
+            for next in children {
+                if seen.insert(next) {
+                    check_size(seen.len())?;
+                    order.push(next);
+                    if target == Some(next) {
+                        return Ok(order);
+                    }
+                    queue.push_back((next, distance + 1));
                 }
-                queue.push_back((next, distance + 1));
             }
         }
     }
-    Ok(false)
+    Ok(order)
 }
 
 // A root is only established by reaching a node without a local parent.
@@ -162,7 +194,7 @@ async fn evaluate(
 ) -> Result<Value, ApiError> {
     use Value::{Int, List, String as Str};
     match (name, args) {
-        ("has_edge", [Str(from), Str(kind), Str(to)]) => Ok(reader
+        ("has_edge" | "edge_exists", [Str(from), Str(kind), Str(to)]) => Ok(reader
             .has_edge(
                 from.parse()?,
                 &EdgeKindKey::parse(kind.as_str())?,
@@ -185,15 +217,50 @@ async fn evaluate(
             check_size(edges.len())?;
             Ok((edges.len() as i64).into())
         }
-        ("reachable", [Str(start), Str(kind), Str(target), Int(limit)]) => Ok(reachable(
-            reader,
-            start.parse()?,
-            EdgeKindKey::parse(kind.as_str())?,
-            target.parse()?,
-            depth(*limit)?,
-        )
-        .await?
-        .into()),
+        ("reachable", [Str(start), Str(kind), Str(target), Int(limit)]) => {
+            let target = target.parse()?;
+            Ok((traverse(
+                reader,
+                start.parse()?,
+                &[EdgeKindKey::parse(kind.as_str())?],
+                Some(target),
+                depth(*limit)?,
+            )
+            .await?
+            .last()
+                == Some(&target))
+            .into())
+        }
+        ("reachable_any", [Str(start), List(kinds), Str(target), Int(limit)]) => {
+            let target = target.parse()?;
+            Ok((traverse(
+                reader,
+                start.parse()?,
+                &edge_kinds(kinds)?,
+                Some(target),
+                depth(*limit)?,
+            )
+            .await?
+            .last()
+                == Some(&target))
+            .into())
+        }
+        ("ancestors", [Str(start), List(kinds), Int(limit)]) => {
+            let ids = traverse(
+                reader,
+                start.parse()?,
+                &edge_kinds(kinds)?,
+                None,
+                depth(*limit)?,
+            )
+            .await?;
+            Ok(Value::List(Arc::new(
+                ids.into_iter()
+                    .skip(1)
+                    .map(|id| id.to_string().into())
+                    .collect(),
+            )))
+        }
         ("root_along", [Str(start), Str(kind), Int(limit)]) => Ok(root_along(
             reader,
             start.parse()?,
@@ -309,7 +376,9 @@ async fn evaluate(
                     && record.fields.get("status").and_then(|v| v.as_str()) == Some("satisfied")
                     && let Some(resp) = record.fields.get("resolved_response")
                     && !resp.is_null()
-                    && latest.as_ref().is_none_or(|(ts, _)| record.updated_at_ms >= *ts)
+                    && latest
+                        .as_ref()
+                        .is_none_or(|(ts, _)| record.updated_at_ms >= *ts)
                 {
                     latest = Some((record.updated_at_ms, resp.clone()));
                 }

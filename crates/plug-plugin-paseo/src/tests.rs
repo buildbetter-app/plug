@@ -1,7 +1,7 @@
 use super::*;
 use plug_kernel::{AllowAllAuthorization, InMemoryStorageDriver};
 use plug_model::{ChangeSet, OntologyDocument};
-use std::sync::Arc;
+use std::{collections::BTreeSet, sync::Arc};
 
 #[tokio::test]
 async fn routes_to_owner_creator_manager_then_project_assignee() {
@@ -103,6 +103,70 @@ async fn routes_to_owner_creator_manager_then_project_assignee() {
             .collect::<Vec<_>>(),
         expected
     );
+    let bridge = PaseoBridge::new(PaseoConfig {
+        enabled: false,
+        bin: None,
+    });
+    let child = commit.results[1].node_id.unwrap();
+    let root = commit.results[2].node_id.unwrap();
+    let project = bridge
+        .target_route(&kernel, &actor, &space, child, true)
+        .await
+        .unwrap();
+    assert_eq!(project["inherited_from_project_id"], json!(root));
+    assert_eq!(project["manager"]["paseo_agent_id"], "manager");
+    let members = project["project_agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["paseo_agent_id"].as_str().unwrap())
+        .collect::<BTreeSet<_>>();
+    assert_eq!(
+        members,
+        BTreeSet::from(["member", "manager", "worker", "owner"])
+    );
+    let direct = bridge
+        .target_route(&kernel, &actor, &space, root, true)
+        .await
+        .unwrap();
+    assert!(direct["inherited_from_project_id"].is_null());
+    assert_eq!(direct["resolution"]["paseo_agent_id"], "manager");
+    let target = bridge
+        .target_route(&kernel, &actor, &space, task.id, false)
+        .await
+        .unwrap();
+    assert_eq!(target["resolution"]["paseo_agent_id"], "owner");
+
+    // Deliver through the same bridge used by the mounted POST route. The stub
+    // echoes its prompt and never contacts a live Paseo agent.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let path = std::env::temp_dir().join(format!("paseo-delivery-{}", ulid::Ulid::new()));
+        std::fs::write(&path,r#"#!/bin/sh
+case "$1" in
+  --json) echo '[{"id":"free-agent","status":"idle"}]' ;;
+  workspace) echo '[]' ;;
+  send) case "$8" in *'Project message'*'Release update'*'threads '*) echo '{"queued":true}';; *) exit 1;; esac ;;
+esac
+"#).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let delivery_bridge = PaseoBridge::new(PaseoConfig {
+            enabled: true,
+            bin: Some(path.clone()),
+        });
+        let req=serde_json::from_value(json!({"event_kind":"project_message","paseo_agent_id":"free-agent","target_node_id":child,"message":"Release update"})).unwrap();
+        let result = delivery_bridge.deliver(&kernel, &actor, &space, req).await;
+        std::fs::remove_file(path).unwrap();
+        let result = result.unwrap();
+        assert_eq!(result["receipt"]["status"], "sent");
+        assert_eq!(result["paseo"]["queued"], true);
+        let project = delivery_bridge
+            .target_route(&kernel, &actor, &space, child, true)
+            .await
+            .unwrap();
+        assert_eq!(project["deliveries"][0]["id"], result["receipt"]["id"]);
+    }
     let agents: Vec<PaseoAgent> = expected
         .iter()
         .map(|(id, _)| {

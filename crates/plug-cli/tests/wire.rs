@@ -937,3 +937,62 @@ async fn implicit_space_requires_exactly_one_visible_space() {
     assert_eq!(calls[0].path, "/v1/spaces");
     assert_eq!(calls[1].path, "/v1/spaces/inventory/rpc");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn comment_attachments_use_created_comment_and_distinct_replay_keys() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("report.bin");
+    fs::write(&path, b"abc").unwrap();
+    let digest = Digest::of_bytes(b"abc");
+    let upload = || {
+        Reply::Raw(
+            200,
+            "application/json",
+            serde_json::to_vec(&json!({"digest":digest,"size_bytes":3})).unwrap(),
+        )
+    };
+    for ty in ["thread", "task"] {
+        let m=Mock::new(vec![ok(json!({"node_type":ty})),ok(json!({"results":[{"temp_key":"$thread","node_id":PROJECT},{"temp_key":"$comment","node_id":"comment-id"}]})),
+            upload(),ok(json!({})),upload(),ok(json!({}))]).await;
+        let result = m.json(&[
+            "--idempotency-key",
+            "post",
+            "comment",
+            TASK,
+            "--body",
+            "Review",
+            "--attach",
+            path.to_str().unwrap(),
+            "--attach",
+            path.to_str().unwrap(),
+        ]);
+        assert_eq!(result["comment_id"], "comment-id");
+        let calls = m.finish();
+        for i in [3, 5] {
+            assert_eq!(
+                calls[i].json()["params"]["params"]["target_id"],
+                "comment-id"
+            );
+        }
+        assert_ne!(
+            calls[3].headers["idempotency-key"],
+            calls[5].headers["idempotency-key"]
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scoped_updates_patch_only_named_fields() {
+    for (ty, id, flag, field) in [
+        ("project", PROJECT, "--status-note", "status_note"),
+        ("milestone", TASK, "--summary", "summary"),
+    ] {
+        let m = Mock::new(vec![
+            ok(json!({"id":id,"node_type":ty})),
+            ok(json!({"revision":1})),
+        ])
+        .await;
+        m.json(&[ty, "update", id, flag, "Updated"]);
+        m.finish()[1].rpc("tx.apply",json!({"changeset":{"ops":[{"op":"patch_node","target":id,"fields":{(field):"Updated"}}]},"dry_run":false}));
+    }
+}

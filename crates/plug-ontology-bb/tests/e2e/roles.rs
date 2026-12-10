@@ -469,7 +469,13 @@ async fn manager_grant_requires_an_authorized_assignment_and_is_revocable() {
         .await
         .unwrap();
     f.tx(worker, vec![edit.clone()]).await.unwrap();
-    f.create(worker, "milestone", json!({"name":"M2"})).await;
+    denied(
+        f.tx(
+            worker,
+            vec![create_op("milestone", json!({"name":"Unplaced"}))],
+        )
+        .await,
+    );
     denied(
         f.tx(
             worker,
@@ -479,8 +485,196 @@ async fn manager_grant_requires_an_authorized_assignment_and_is_revocable() {
         )
         .await,
     );
+    let placed: ChangeSet = serde_json::from_value(json!({"ops":[
+        {"op":"create_node","node_type":"milestone","temp_key":"$m","fields":{"name":"M2"}},
+        {"op":"link_edge","from":"$m","kind":"in_project","to":{"kind":"local","value":p}}
+    ]}))
+    .unwrap();
+    f.tx(worker, placed.ops).await.unwrap();
     f.tx(coord, vec![unlink(p, "agent_manager", w)])
         .await
         .unwrap();
     denied(f.tx(worker, vec![edit]).await);
+}
+
+#[tokio::test]
+async fn project_status_and_milestone_updates_follow_management_grants() {
+    let f = Fixture::new().await;
+    let coord = &f.actors["coordinator"];
+    let worker = &f.actors["worker"];
+    let root = f.create(coord, "project", json!({"name":"Root"})).await;
+    let child = f.create(coord, "project", json!({"name":"Child"})).await;
+    let outside = f.create(coord, "project", json!({"name":"Outside"})).await;
+    let milestone = f.create(coord, "milestone", json!({"name":"Launch"})).await;
+    let task = f.create(coord, "task", task_fields("Release")).await;
+    let other = f.create(coord, "task", task_fields("Unrelated")).await;
+    f.tx(
+        coord,
+        vec![
+            link(child, "parent_project", root),
+            link(milestone, "in_project", child),
+            link(task, "in_milestone", milestone),
+            link(other, "in_project", outside),
+            link(root, "agent_manager", f.id("worker")),
+        ],
+    )
+    .await
+    .unwrap();
+    let update = plug_std::crdt::CrdtRoom::from_plain_text("Waiting for review")
+        .unwrap()
+        .export_snapshot();
+    for project in [root, child] {
+        f.cmd(
+            worker,
+            "std.crdt",
+            "crdt.apply_update",
+            json!({"node_id":project,"field":"status_note","update":update}),
+        )
+        .await
+        .unwrap();
+        f.tx(
+            worker,
+            vec![patch(project, json!({"status_health":"at_risk"}))],
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            f.node(project).await.fields["status_note"],
+            "Waiting for review"
+        );
+    }
+    f.tx(
+        worker,
+        vec![
+            patch(milestone, json!({"summary":"Ready"})),
+            patch(task, json!({"title":"Verified"})),
+        ],
+    )
+    .await
+    .unwrap();
+    f.transition(worker, milestone, "activate").await.unwrap();
+    f.transition(worker, task, "start").await.unwrap();
+    let thread = f
+        .cmd(
+            worker,
+            "std.threads",
+            "thread.open",
+            json!({"target_id":task,"initial_body":"Review"}),
+        )
+        .await
+        .unwrap();
+    let comment = thread
+        .results
+        .iter()
+        .find(|r| r.temp_key.as_deref() == Some("$comment"))
+        .unwrap()
+        .node_id
+        .unwrap();
+    let blob =
+        f.k.put_blob(worker, &f.space, vec![1, 2].into())
+            .await
+            .unwrap();
+    f.cmd(worker,"std.artifacts","artifact.attach",json!({"target_id":comment,"kind":"file","blob_digest":blob,"media_type":"application/octet-stream"})).await.unwrap();
+    let ob = f.obligation(worker, task, "human_decision").await;
+    f.cmd(
+        worker,
+        "std.obligations",
+        "obligation.new_epoch",
+        json!({"obligation_id":ob,"prompt":"Revised"}),
+    )
+    .await
+    .unwrap();
+    f.tx(
+        worker,
+        vec![Op::PatchEdge {
+            from: NodeRef::Id(milestone),
+            kind: "in_project".into(),
+            to: EndpointInput::Local(NodeRef::Id(child)),
+            props: Default::default(),
+        }],
+    )
+    .await
+    .unwrap();
+    // Both ends of a move inside the subtree are permitted.
+    f.tx(
+        worker,
+        vec![
+            unlink(milestone, "in_project", child),
+            link(milestone, "in_project", root),
+        ],
+    )
+    .await
+    .unwrap();
+    denied(
+        f.tx(
+            worker,
+            vec![patch(outside, json!({"status_health":"paused"}))],
+        )
+        .await,
+    );
+    denied(
+        f.tx(
+            worker,
+            vec![patch(other, json!({"description":"Unrelated"}))],
+        )
+        .await,
+    );
+    denied(
+        f.cmd(
+            worker,
+            "std.crdt",
+            "crdt.apply_update",
+            json!({"node_id":outside,"field":"status_note","update":update}),
+        )
+        .await,
+    );
+    denied(
+        f.cmd(
+            worker,
+            "std.crdt",
+            "crdt.apply_update",
+            json!({"node_id":other,"field":"description","update":update}),
+        )
+        .await,
+    );
+    denied(
+        f.tx(
+            worker,
+            vec![
+                unlink(milestone, "in_project", root),
+                link(milestone, "in_project", outside),
+            ],
+        )
+        .await,
+    );
+    denied(
+        f.tx(
+            worker,
+            vec![
+                unlink(other, "in_project", outside),
+                link(other, "in_project", child),
+            ],
+        )
+        .await,
+    );
+    denied(
+        f.tx(
+            worker,
+            vec![
+                link(outside, "parent_project", root),
+                patch(other, json!({"title":"Unrelated"})),
+            ],
+        )
+        .await,
+    );
+    assert!(f.edge(other, "in_project", outside).await);
+    assert!(f.edge(milestone, "in_project", root).await);
+    assert_eq!(f.node(other).await.fields["title"], "Unrelated");
+    f.tx(coord, vec![unlink(root, "agent_manager", f.id("worker"))])
+        .await
+        .unwrap();
+    denied(
+        f.tx(worker, vec![patch(milestone, json!({"summary":"Revoked"}))])
+            .await,
+    );
 }

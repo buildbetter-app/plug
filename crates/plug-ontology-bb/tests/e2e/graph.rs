@@ -13,7 +13,12 @@ fn distributed_document_matches_the_plugin_defaults_and_embedded_ontology() {
         plug_std::artifacts::default_ontology_fragment(),
         plug_std::obligations::default_ontology_fragment(),
     ] {
-        for (k, v) in fragment.node_types {
+        for (k, mut v) in fragment.node_types {
+            if k.as_str() == "comment" {
+                v.compose.push(
+                    serde_json::from_value(json!({"trait":"std.attachable","config":{}})).unwrap(),
+                );
+            }
             assert_eq!(doc.node_types[&k], v);
         }
         for (k, v) in fragment.edge_types {
@@ -200,7 +205,7 @@ async fn graph_schema_and_unique_indexes_are_enforced_in_sqlite() {
         ("milestone", json!({"legacy_id":"mile-m","name":"M"})),
         (
             "task",
-            json!({"title":"Issue","kind":"issue","priority":4,"labels":[],"legacy_id":"123"}),
+            json!({"title":"Work item","kind":"task","priority":4,"labels":[],"legacy_id":"123"}),
         ),
         ("release", release_fields("production", "v123")),
     ] {

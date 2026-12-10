@@ -42,6 +42,8 @@ pub struct MachineDef {
     pub field: String,
     pub initial: String,
     pub states: BTreeMap<String, StateDef>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub order: Option<Vec<String>>,
     pub transitions: Vec<TransitionDef>,
 }
 
@@ -112,6 +114,14 @@ pub(crate) fn validate(
                 "unknown initial state '{}' in '{name}'",
                 m.initial
             )));
+        }
+        let mut ordered = BTreeSet::new();
+        for state in m.order.iter().flatten() {
+            if !m.states.contains_key(state) || !ordered.insert(state) {
+                return Err(invalid_config(format!(
+                    "unknown or duplicate state '{state}' in order for '{name}'"
+                )));
+            }
         }
         for t in &m.transitions {
             for state in t.from.iter().chain([&t.to]) {
@@ -191,6 +201,20 @@ mod tests {
         assert!(validate(&parsed, None).is_ok());
         cfg["transitions"][0]["guards"] = json!([{"id":"ok","when":"true","hint":"check"}]);
         assert!(validate(&config(cfg).unwrap(), None).is_err());
+    }
+
+    #[test]
+    fn order_accepts_subsets_and_rejects_duplicates_and_unknown_states() {
+        let mut cfg = json!({"initial":"a","states":{"a":{},"b":{}},"transitions":[]});
+        for (order, valid) in [
+            (json!(["b"]), true),
+            (json!(["b", "a"]), true),
+            (json!(["a", "a"]), false),
+            (json!(["unknown"]), false),
+        ] {
+            cfg["order"] = order;
+            assert_eq!(validate(&config(cfg.clone()).unwrap(), None).is_ok(), valid);
+        }
     }
 
     #[test]

@@ -81,13 +81,13 @@ fn mapping_covers_types_states_hierarchy_cycle_and_source_only_fields() {
     let record = |id: &str| p.nodes.iter().find(|n| n.key.id == id).unwrap();
     for (id, state, kind) in [
         ("a", "open", "task"),
-        ("b", "in_progress", "issue"),
+        ("b", "in_progress", "task"),
         ("c", "blocked", "bug"),
         ("d", "deferred", "decision"),
-        ("e", "deferred", "epic"),
+        ("e", "deferred", "task"),
         ("f", "done", "spike"),
-        ("g", "cancelled", "chore"),
-        ("h", "in_progress", "epic"),
+        ("g", "cancelled", "task"),
+        ("h", "in_progress", "task"),
         ("gate", "open", "decision"),
     ] {
         assert_eq!(record(id).fields["kind"], kind);
@@ -105,7 +105,7 @@ fn mapping_covers_types_states_hierarchy_cycle_and_source_only_fields() {
     assert_eq!(record("h").fields["priority"], 4);
     assert_eq!(
         record("h").fields["labels"],
-        json!(["existing", "molecule"])
+        json!(["existing", "molecule", "epic"])
     );
     assert_eq!(record("a").fields["description"], "Δ\ntext");
     assert!(record("a").comments[0].starts_with("early"));

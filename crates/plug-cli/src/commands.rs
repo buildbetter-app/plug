@@ -52,6 +52,26 @@ async fn transition(client: &PlugClient, t: Transition, dry: bool) -> Result<Val
     .await
 }
 
+async fn update(
+    client: &PlugClient,
+    kind: &str,
+    id: &str,
+    fields: Value,
+    dry: bool,
+) -> Result<Value> {
+    let fields = compact(fields);
+    if fields == json!({}) {
+        return Err(format!("{kind} update needs at least one field").into());
+    }
+    let node = graph::get(client, kind, id).await?;
+    Ok(client
+        .tx_apply(
+            json!({"ops":[{"op":"patch_node","target":node["id"],"fields":fields}]}),
+            dry,
+        )
+        .await?)
+}
+
 async fn project(client: &PlugClient, cmd: Project, dry: bool) -> Result<Value> {
     match cmd {
         Project::Create {
@@ -73,6 +93,9 @@ async fn project(client: &PlugClient, cmd: Project, dry: bool) -> Result<Value> 
             )
             .await
         }
+        Project::Update { id_or_alias, name, description, status_note, status_health } => {
+            update(client, "project", &id_or_alias, json!({"name":name,"description":description,"status_note":status_note,"status_health":status_health}), dry).await
+        }
         Project::List => Ok(json!(nodes(client, "project").await?)),
         Project::Get { id_or_alias } => graph::get(client, "project", &id_or_alias).await,
     }
@@ -85,6 +108,21 @@ async fn milestone(client: &PlugClient, cmd: Milestone, dry: bool) -> Result<Val
                 "milestone",
                 json!({"name":name,"due_at_ms":due,"state":"planned"}),
                 &[("in_project", Some(project_id(client, &project).await?))],
+                dry,
+            )
+            .await
+        }
+        Milestone::Update {
+            id,
+            name,
+            description,
+            summary,
+        } => {
+            update(
+                client,
+                "milestone",
+                &id,
+                json!({"name":name,"description":description,"summary":summary}),
                 dry,
             )
             .await
@@ -253,10 +291,21 @@ async fn blob_command(
     file: &Path,
     plugin_id: &str,
     name: &str,
-    mut params: Value,
+    params: Value,
     dry: bool,
 ) -> Result<Value> {
     let bytes = fs::read(file).map_err(|e| format!("{}: {e}", file.display()))?;
+    blob_bytes(client, bytes, plugin_id, name, params, dry).await
+}
+
+async fn blob_bytes(
+    client: &PlugClient,
+    bytes: Vec<u8>,
+    plugin_id: &str,
+    name: &str,
+    mut params: Value,
+    dry: bool,
+) -> Result<Value> {
     let expected = BlobReceipt {
         digest: Digest::of_bytes(&bytes),
         size_bytes: bytes.len() as u64,
@@ -432,7 +481,11 @@ pub async fn execute(client: &PlugClient, cmd: Command, dry: bool) -> Result<Val
             plugin(client, "std.work_lease", "lease.release", params, dry).await
         }
         Command::Release(cmd) => release(client, cmd, dry).await,
-        Command::Comment { node_id, body } => {
+        Command::Comment {
+            node_id,
+            body,
+            attach,
+        } => {
             let (name, params) = if client.node_get(&node_id).await?["node_type"] == "thread" {
                 ("thread.reply", json!({"thread_id": node_id, "body": body}))
             } else {
@@ -441,7 +494,42 @@ pub async fn execute(client: &PlugClient, cmd: Command, dry: bool) -> Result<Val
                     json!({"target_id": node_id, "initial_body": body}),
                 )
             };
-            plugin(client, "std.threads", name, params, dry).await
+            // Open every input before posting so a missing file cannot strand a comment.
+            let mut files = Vec::new();
+            for path in attach {
+                let bytes = fs::read(&path).map_err(|err| format!("{}: {err}", path.display()))?;
+                files.push((path, bytes));
+            }
+            let comment = plugin(client, "std.threads", name, params, dry).await?;
+            if files.is_empty() {
+                return Ok(comment);
+            }
+            let comment_id = comment["results"]
+                .as_array()
+                .and_then(|rows| rows.iter().find(|r| r["temp_key"] == "$comment"))
+                .and_then(|r| r["node_id"].as_str())
+                .ok_or("thread command did not return the new comment ID")?;
+            let mut attachments = Vec::new();
+            for (index, (path, bytes)) in files.into_iter().enumerate() {
+                let summary = path.file_name().and_then(|s| s.to_str());
+                let params = json!({"target_id":comment_id,"kind":"file","media_type":"application/octet-stream","summary":summary});
+                let child = client.for_step(&format!("attachment-{index}"));
+                attachments.push(
+                    blob_bytes(
+                        &child,
+                        bytes,
+                        "std.artifacts",
+                        "artifact.attach",
+                        params,
+                        dry,
+                    )
+                    .await
+                    .map_err(|err| {
+                        format!("comment {comment_id}, attachment {}: {err}", path.display())
+                    })?,
+                );
+            }
+            Ok(json!({"comment":comment,"comment_id":comment_id,"attachments":attachments}))
         }
         Command::Threads { node_id } => graph::threads(client, &node_id).await,
         Command::Attach {
