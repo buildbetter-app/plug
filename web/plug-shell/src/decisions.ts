@@ -1,3 +1,4 @@
+import { projectsFor } from "./model";
 import type {
   Edge,
   Fields,
@@ -366,7 +367,7 @@ export function inScope(
   if (!t) return false;
   if (project) {
     const family = projectFamily(graph, project);
-    if (!related(graph, t, "in_project").some((p) => family.has(p.id)))
+    if (!projectsFor(graph, t).some((p) => family.has(p.id)))
       return false;
   }
   if (milestone && !related(graph, t, "in_milestone").some((m) => m.id === milestone))

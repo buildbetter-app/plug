@@ -3,6 +3,8 @@ import type {
   CommittedEntry,
   Edge,
   Fields,
+  FieldSchema,
+  ObjectSchema,
   GraphNode,
   Lease,
   Ontology,
@@ -19,7 +21,7 @@ export const viewNames: Record<ViewKind, string> = {
   board: "Board",
   table: "List",
   detail: "Details",
-  form: "New issue",
+  form: "New item",
   timeline: "Releases & Milestones",
   approval_inbox: "Decisions",
   rail_plan_review: "Ontology review",
@@ -60,23 +62,59 @@ function statefulConfig(type: TypeDef | undefined): Fields | undefined {
 }
 /** Ordered states declared by a type's state machine (or the default set). */
 export function stateList(type: TypeDef | undefined): string[] {
-  const declared = statefulConfig(type)?.states;
+  const machine = statefulConfig(type);
+  const declared = machine?.states;
   if (declared && typeof declared === "object" && !Array.isArray(declared)) {
     const keys = Object.keys(declared);
-    if (keys.length) return keys;
+    if (keys.length) {
+      const order = machine?.order ?? type?.compose?.find(t => t.trait === "std.stateful")?.config.order;
+      return Array.isArray(order)
+        ? [...new Set([...order.filter((key): key is string => keys.includes(key)), ...keys])]
+        : keys;
+    }
   }
   return states;
 }
-/** Whether `state` is terminal for this node's type. */
+export function initialState(type: TypeDef | undefined) {
+  return String(statefulConfig(type)?.initial ?? stateList(type)[0]);
+}
+
+export function flatten(schema: ObjectSchema): ObjectSchema {
+  const parts = (schema.allOf ?? []).map(flatten);
+  return {
+    properties: Object.assign(
+      {},
+      ...parts.map((p) => p.properties),
+      schema.properties,
+    ),
+    required: [
+      ...new Set([
+        ...parts.flatMap((p) => p.required ?? []),
+        ...(schema.required ?? []),
+      ]),
+    ],
+  };
+}
+
+export function fieldOptions(schema?: FieldSchema) {
+  if (schema?.oneOf) return schema.oneOf.map(o => ({
+    value: o.const ?? o.value, label: o.title ?? String(o.const ?? o.value), deprecated: !!o.deprecated,
+  }));
+  return schema?.enum?.map(value => ({ value, label: String(value), deprecated: false }));
+}
+
+export function kindName(type: TypeDef | undefined, value: string) {
+  return fieldOptions(flatten(type?.fields_schema ?? {}).properties?.kind)
+    ?.find(o => o.value === value)?.label ?? (value || type?.display_name || "Work item");
+}
+
+export function isTerminalState(type: TypeDef | undefined, state: string) {
+  const declared = statefulConfig(type)?.states as Record<string, { terminal?: boolean }> | undefined;
+  return TERMINAL_STATES.has(state) || declared?.[state]?.terminal === true;
+}
+
 export function isTerminal(graph: Graph, node: GraphNode | undefined, state = field(node, "state")) {
-  if (!state) return false;
-  if (TERMINAL_STATES.has(state)) return true;
-  const declared = node
-    ? (statefulConfig(graph.ontology.node_types[node.node_type])?.states as
-        | Record<string, { terminal?: boolean }>
-        | undefined)
-    : undefined;
-  return declared?.[state]?.terminal === true;
+  return isTerminalState(node && graph.ontology.node_types[node.node_type], state);
 }
 /** Compact relative time: "just now", "5m ago", "3h ago", "2d ago", or a date. */
 export function relTime(ms: number | undefined, now = Date.now()) {
@@ -178,6 +216,47 @@ export function related(
     .map((e) => graph.byId.get(direction === "in" ? e.from : e.to.value))
     .filter((n): n is GraphNode => !!n);
 }
+/** Work may be placed directly in a project or solely through a milestone. */
+export function projectsFor(graph: Graph, node: GraphNode) {
+  if (node.node_type === "project") return [node];
+  const direct = related(graph, node, "in_project");
+  if (direct.length || node.node_type !== "task") return direct;
+  return related(graph, node, "in_milestone").flatMap(m => related(graph, m, "in_project"));
+}
+
+export function projectLineage(graph: Graph, project?: GraphNode) {
+  const chain: GraphNode[] = [];
+  const seen = new Set<string>();
+  while (project && !seen.has(project.id)) {
+    seen.add(project.id);
+    chain.push(project);
+    project = related(graph, project, "parent_project")[0];
+  }
+  return chain;
+}
+
+export function projectManager(graph: Graph, project?: GraphNode) {
+  for (const owner of projectLineage(graph, project)) {
+    const agent = related(graph, owner, "agent_manager")[0];
+    if (agent) return { agent, owner };
+  }
+}
+
+export function milestoneProgress(graph: Graph, milestone: GraphNode) {
+  const counts = new Map<string, number>();
+  let total = 0;
+  for (const task of related(graph, milestone, "in_milestone", "in")) {
+    const state = field(task, "state") || "open";
+    if (task.node_type !== "task" || ["cancelled", "canceled"].includes(state)) continue;
+    counts.set(state, (counts.get(state) ?? 0) + 1);
+    total++;
+  }
+  const order = ["done", "in_review", "in_progress", "open", "blocked", "deferred"];
+  const segments = [...new Set([...order, ...counts.keys()])]
+    .filter(state => counts.has(state)).map(state => ({ state, count: counts.get(state)! }));
+  return { total, done: counts.get("done") ?? 0, segments };
+}
+
 export function transitions(type: TypeDef | undefined, state: string) {
   const machine = statefulConfig(type);
   return ((machine?.transitions ?? []) as Transition[]).filter((t) =>

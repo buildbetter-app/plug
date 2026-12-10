@@ -378,7 +378,8 @@ export function seed() {
     version: 1,
     node_types: {
       task,
-      project: type("Project", { name: text, key: text }),
+      project: { ...type("Project", { name: text, key: text, description: text, status_note: text }), compose: [{ trait: "std.commentable", config: {} }] },
+      comment: { ...type("Comment", { body: text }), compose: [{ trait: "std.attachable", config: {} }] },
       milestone: type("Milestone", { name: text }),
       release: type("Release", {
         version: text,

@@ -1,6 +1,7 @@
 import { useEditorialExplanation } from "../plugins/editorialGuard";
 import { usePaseoDelivery, type PendingDelivery } from "../plugins/paseoBridge";
-import { DecisionAttachments, useDecisionAttachments } from "./DecisionAttachments";
+import { AttachmentQueue } from "../components/AttachmentQueue";
+import { useAttachments } from "../hooks/useAttachments";
 import { DecisionConfirm } from "./DecisionConfirm";
 import { useEffect, useId, useMemo, useRef, useState, type Ref } from "react";
 import {
@@ -540,8 +541,8 @@ export default function DecisionReader({
   const [vetoNote, setVetoNote] = useState("");
   const [saving, setSaving] = useState<"approve" | "veto" | null>(null);
   const busy = saving !== null;
-  const files = useDecisionAttachments(client, target?.id);
-  const askFiles = useDecisionAttachments(client, target?.id);
+  const files = useAttachments(client, target?.id);
+  const askFiles = useAttachments(client, target?.id);
   const [failure, setFailure] = useState<Failure | null>(null);
   const [changed, setChanged] = useState<"" | "epoch" | "target">("");
   const [askOpen, setAskOpen] = useState(false);
@@ -913,7 +914,7 @@ export default function DecisionReader({
                 </div>
               </>
             )}
-            {target && !veto && <DecisionAttachments queue={files} disabled={busy} />}
+            {target && !veto && <AttachmentQueue queue={files} disabled={busy} />}
           </section>
         )}
 
@@ -933,7 +934,7 @@ export default function DecisionReader({
               disabled={askBusy}
               onChange={(e) => setAskText(e.target.value)}
             />
-            <DecisionAttachments queue={askFiles} disabled={askBusy} />
+            <AttachmentQueue queue={askFiles} disabled={askBusy} />
             {askError && (
               <p role="alert" className="text-[13px] text-destructive">
                 {askError}
@@ -1012,7 +1013,7 @@ export default function DecisionReader({
               disabled={busy}
               onChange={(e) => setVetoNote(e.target.value)}
             />
-            {target && <DecisionAttachments queue={files} disabled={busy} />}
+            {target && <AttachmentQueue queue={files} disabled={busy} />}
             <QuickFill options={VETO_NOTES} onPick={setVetoNote} disabled={busy} />
           </div>
         )}

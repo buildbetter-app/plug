@@ -2,6 +2,9 @@ import { useEffect, useMemo, useState } from "react";
 import { CheckCircle2, CircleAlert, Radio, RefreshCw, Send } from "lucide-react";
 import { PlugError } from "../api/plugClient";
 import type { PaseoAgentInfo, PaseoDeliverPayload, PaseoDeliveryReceipt, PaseoRouteInfo } from "../api/types";
+import { NativeSelect } from "../components/ui/input";
+import type { GraphNode } from "../api/types";
+import { field, nameOf, projectManager, projectsFor, related } from "../model";
 import { Badge } from "../components/ui/badge";
 import { Button } from "../components/ui/button";
 import { cn } from "../lib/utils";
@@ -17,6 +20,12 @@ export interface PendingDelivery {
 const workspace = (agent: PaseoAgentInfo) =>
   agent.workspaceTitle || agent.cwd?.split("/").filter(Boolean).pop() || agent.workspaceId || "";
 const agentName = (agent: PaseoAgentInfo) => agent.name || agent.shortId || agent.id;
+
+function missingMount(err: unknown) {
+  if (!(err instanceof PlugError) || err.status !== 404) return false;
+  const body = err.data as { error?: { details?: { unregistered_plugin?: string } }; details?: { unregistered_plugin?: string } } | undefined;
+  return (body?.error?.details ?? body?.details)?.unregistered_plugin === "paseo.bridge";
+}
 
 function optionSegment(name: string) {
   const chars = Array.from(name.trim());
@@ -97,9 +106,7 @@ export function usePaseoDelivery(
           setReceipts((prev) => [receipt, ...prev.filter((r) => r.id !== receipt.id)]);
           return true;
         } catch (err) {
-          if (err instanceof PlugError && err.status === 404 &&
-            (err.data as { details?: { unregistered_plugin?: string } } | null)?.details
-              ?.unregistered_plugin === "paseo.bridge") {
+          if (missingMount(err)) {
             setRoute(null);
             return false;
           }
@@ -145,13 +152,13 @@ export function usePaseoDelivery(
           <label htmlFor={obligationId + "-paseo-target"} className="text-muted-foreground">
             Notify on action:
           </label>
-          <select
+          <NativeSelect
             id={obligationId + "-paseo-target"}
             value={selectedPaseoId}
             onChange={(e) => {
               setManualSelection(e.target.value);
             }}
-            className="w-full min-w-0 max-w-full truncate rounded-md border border-border bg-background px-2.5 py-1.5 text-[13px] text-foreground focus:border-ring focus:outline-none"
+            className="max-w-full truncate text-[13px]"
           >
             <option value="">Record in Plug only (don't message Paseo)</option>
             {agents.map((a) => (
@@ -159,7 +166,7 @@ export function usePaseoDelivery(
                 {[optionSegment(workspace(a)), displayName(a, optionSegment(agentName(a))), a.status].filter(Boolean).join(" · ") + (a.provider ? " (" + a.provider + ")" : "")}
               </option>
             ))}
-          </select>
+          </NativeSelect>
         </div>
       ) : (
         <p className="text-[12.5px] text-muted-foreground">
@@ -200,4 +207,72 @@ export function usePaseoDelivery(
     </section>
   );
   return { panel, recipient, deliveryFor };
+}
+
+/** Project and issue discussions stay usable when discovery or live routing changes. */
+export function useDiscussionDelivery(target: GraphNode) {
+  const { client, graph, plugins } = useWork();
+  const installed = plugins.includes("paseo.bridge");
+  const isProject = target.node_type === "project";
+  const project = projectsFor(graph, target)[0];
+  const manager = projectManager(graph, project);
+  const [route, setRoute] = useState<{ agents: PaseoAgentInfo[]; preferred?: string; bound?: string[]; inherited?: string | null }>();
+  const [choice, setChoice] = useState<string>();
+  const [deliveries, setDeliveries] = useState<Record<string, string>>({});
+  const [refresh, setRefresh] = useState(0);
+  useEffect(() => {
+    let active = true;
+    setRoute(undefined);
+    if (!installed) return;
+    async function load() {
+      if (["project", "task", "milestone"].includes(target.node_type)) {
+        try {
+          const result = await client.paseoTarget(target.id, isProject ? "project" : "target");
+          if (Array.isArray(result.live_agents) && result.available) {
+            if (active) setRoute({ agents: result.live_agents, preferred: result.resolution?.status === "live" ? result.resolution.paseo_agent_id ?? undefined : undefined,
+              bound: result.project_agents?.flatMap(a => a.paseo_agent_id ? [a.paseo_agent_id] : []), inherited: result.inherited_from_project_name });
+            return;
+          }
+        } catch (err) { if (missingMount(err)) return; /* Older mounts expose the directory only. */ }
+      }
+      if (!active) return;
+      const directory = await client.paseoAgents();
+      if (active && directory.available) setRoute({ agents: directory.agents.filter(a => ["running", "idle", "initializing"].includes(a.status)) });
+    }
+    void load().catch(() => { if (active) setRoute(undefined); });
+    return () => { active = false; };
+  }, [client, installed, target.id, target.node_type, isProject, refresh]);
+  const bound = new Set([...(route?.bound ?? []), ...related(graph, target, "owned_by").map(n => field(n, "paseo_agent_id")).filter(Boolean)]);
+  if (project && isProject) {
+    for (const task of related(graph, project, "in_project", "in"))
+      for (const owner of related(graph, task, "owned_by")) bound.add(field(owner, "paseo_agent_id"));
+  }
+  const managerId = manager && field(manager.agent, "paseo_agent_id");
+  const preferred = isProject ? route?.preferred || managerId : "";
+  const selected = route?.agents.find(a => a.id === (choice ?? preferred));
+  const agents = [...(route?.agents ?? [])].sort((a, b) =>
+    Number(bound.has(b.id)) - Number(bound.has(a.id)) || workspace(a).localeCompare(workspace(b)) || agentName(a).localeCompare(agentName(b)));
+  const inherited = route?.inherited || (manager && manager.owner.id !== project?.id ? nameOf(manager.owner) : undefined);
+  const panel = installed && route && <label className="grid min-w-0 gap-1 text-xs text-muted-foreground">
+    {isProject ? "Message target" : "Notify agent in Paseo"}
+    <NativeSelect value={selected?.id ?? ""} onChange={e => setChoice(e.target.value)} className="max-w-full truncate text-xs" wrapperClassName="max-w-full min-w-0">
+      <option value="">Plug discussion only</option>
+      {agents.map(a => <option key={a.id} value={a.id}>
+        {[optionSegment(agentName(a)), optionSegment(workspace(a)), a.id === managerId ? "Manager" : bound.has(a.id) ? "Assigned" : ""].filter(Boolean).join(" · ")}
+      </option>)}
+    </NativeSelect>
+    {isProject && selected && selected.id === (route.preferred || managerId) && inherited && <span>Inherited from {inherited}</span>}
+  </label>;
+  function send(comment: string, body: string, threadId?: string) {
+    if (!installed || !selected) return;
+    const recipient = [agentName(selected), workspace(selected)].filter(Boolean).join(" · ");
+    const report = (status: string) => setDeliveries(prev => ({ ...prev, [comment]: recipient + " · " + status }));
+    report("Sending…");
+    void client.paseoDeliver({
+      event_kind: isProject ? "project_message" : "agent_message", target_node_id: target.id,
+      paseo_agent_id: selected.id, message: body, thread_id: threadId,
+    }).then(({ receipt }) => report(receipt.status === "sent" ? "Queued in Paseo" : receipt.error || receipt.status))
+      .catch(err => { report("Delivery failed · " + (err instanceof Error ? err.message : String(err))); if (err instanceof PlugError && err.status === 404) setRefresh(n => n + 1); });
+  }
+  return { panel, send, deliveries, recipient: installed && selected ? agentName(selected) : undefined };
 }

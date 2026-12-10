@@ -72,6 +72,7 @@ async function body(response: Response) {
   }
 }
 export class PlugClient {
+  readonly extensionChanges = new EventTarget();
   private nextId = 0;
   readonly base: string;
   constructor(
@@ -98,6 +99,8 @@ export class PlugClient {
       body: JSON.stringify(payload),
     });
     const data = await body(response);
+    if (!response.ok && (data.error?.details?.unregistered_plugin || data.details?.unregistered_plugin))
+      this.extensionChanges.dispatchEvent(new Event("change"));
     if (!response.ok)
       throw new PlugError(
         data.error?.message ?? data.message ?? response.statusText,
@@ -218,6 +221,12 @@ export class PlugClient {
       AbortSignal.timeout(10000),
     );
   }
+  paseoTarget(id: string, kind: "project" | "target") {
+    return this.json<PaseoRouteInfo>(
+      this.base + "/plugins/paseo.bridge/" + kind + "/" + encodeURIComponent(id),
+      undefined, AbortSignal.timeout(10000),
+    );
+  }
   paseoRoute(obligationId: string) {
     if (this.demo)
       return Promise.resolve<PaseoRouteInfo>({
@@ -283,8 +292,27 @@ export class PlugClient {
       size_bytes: blob.size_bytes,
     }, undefined, idempotencyKey);
   }
-  async upload(blob: Blob): Promise<BlobInfo> {
+  async upload(blob: Blob, onProgress?: (percent: number) => void): Promise<BlobInfo> {
     if (this.demo) return this.demo.upload(blob);
+    if (onProgress) {
+      return new Promise((resolve, reject) => {
+        const request = new XMLHttpRequest();
+        request.open("POST", this.base + "/blobs");
+        request.setRequestHeader("Content-Type", "application/octet-stream");
+        request.setRequestHeader("Plug-RPC", "1");
+        request.responseType = "json";
+        request.upload.onprogress = event => {
+          if (event.lengthComputable && event.total) onProgress(Math.floor(100 * event.loaded / event.total));
+        };
+        request.onload = () => {
+          if (request.status >= 200 && request.status < 300 && request.response?.digest)
+            resolve(request.response as BlobInfo);
+          else reject(new PlugError(request.response?.error?.message ?? "Upload failed", "blob_error", request.status));
+        };
+        request.onerror = request.onabort = () => reject(new Error("File upload interrupted"));
+        request.send(blob);
+      });
+    }
     const res = await fetch(this.base + "/blobs", {
       method: "POST",
       credentials: "same-origin",

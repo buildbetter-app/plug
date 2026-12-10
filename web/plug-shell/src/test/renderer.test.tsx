@@ -28,7 +28,7 @@ it("shows active board columns, hides terminal work behind Show done, and keeps 
   const open = screen.getByRole("region", { name: "Open" });
   fireEvent.click(within(open).getByText("Define the workspace navigation model"));
   expect(w.inspect).toHaveBeenCalledWith(expect.objectContaining({ id: "issue-142" }));
-  fireEvent.click(screen.getByLabelText("Quick create issue"));
+  fireEvent.click(screen.getByLabelText("Quick create task"));
   expect(w.create).toHaveBeenCalledWith("task");
 });
 it("marks work with a pending decision as Needs you and links the badge to Decisions", async () => {
@@ -70,7 +70,7 @@ it("maps inline state transitions to the ontology's action name", async () => {
 });
 it("filters table rows by search, project and priority", async () => {
   await show("table");
-  fireEvent.change(screen.getByRole("searchbox", { name: "Search issues" }), {
+  fireEvent.change(screen.getByRole("searchbox", { name: "Search tasks" }), {
     target: { value: "navigation" },
   });
   // Header + "workspace navigation model" + "keyboard navigation" + "navigation v2"
@@ -83,7 +83,7 @@ it("filters table rows by search, project and priority", async () => {
   fireEvent.change(screen.getByLabelText("Project", { selector: "select" }), {
     target: { value: "identity" },
   });
-  expect(screen.getByText("No matching issues")).toBeTruthy();
+  expect(screen.getByText("No matching tasks")).toBeTruthy();
 });
 it("navigates the rendered issue rows with j, k, Enter and c", async () => {
   const w = await show("table");
@@ -115,7 +115,7 @@ it("shows release ancestry, deploy state, shipped tasks, milestones and release 
 it("renders detail relationships, discussion, attachments, lease and editable CRDT text", async () => {
   const w = await show("detail");
   expect(screen.getByText("Relationships")).toBeTruthy();
-  expect(screen.getByText("Attachments")).toBeTruthy();
+  expect(screen.getByRole("button", { name: /Files \(\d+\)/ })).toBeTruthy();
   expect(await screen.findByText("Keep the board and list selection in sync.")).toBeTruthy();
   fireEvent.click(screen.getByRole("button", { name: "Edit" }));
   const text = await screen.findByRole("textbox", { name: "Description" });

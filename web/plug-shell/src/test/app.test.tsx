@@ -43,18 +43,15 @@ it("Back returns to the previous view instead of the board", async () => {
   expect(await screen.findByRole("article", { name: "Choose Redis stream mitigation" })).toBeTruthy();
 });
 
-it("scoping to a project keeps the current view", async () => {
+it("opens the project overview and restores the previous decision with Back", async () => {
   await boot("/?demo=1");
   await waitFor(() => expect(location.hash).toBe("#/decisions/redis"));
   const nav = screen.getByRole("navigation", { name: "Workspace" });
   fireEvent.click(within(nav).getByRole("button", { name: "Web surfaces" }));
-  await waitFor(() => expect(location.hash).toMatch(/^#\/decisions\/nav-ship\?project=surfaces$/));
-  expect(screen.getByRole("heading", { level: 1, name: "Decisions" })).toBeTruthy();
-  expect(
-    within(screen.getByRole("list", { name: "Needs you" })).getAllByRole("button"),
-  ).toHaveLength(1);
-  fireEvent.click(screen.getByRole("button", { name: "Clear project scope" }));
-  await waitFor(() => expect(location.hash).not.toMatch(/project=/));
+  expect(await screen.findByRole("heading", { level: 1, name: "Web surfaces" })).toBeTruthy();
+  expect(location.hash).toBe("#/project/surfaces");
+  await act(async () => { history.back(); await new Promise(r => setTimeout(r, 30)); });
+  await waitFor(() => expect(location.hash).toBe("#/decisions/redis"));
 });
 
 it("opens Detail from the hash and jumps from its banner into Decisions", async () => {
@@ -77,10 +74,13 @@ it("organizes projects and subprojects hierarchically with expandable milestones
   fireEvent.click(within(nav).getByRole("button", { name: "Toggle Runtime" }));
   expect(within(nav).getByRole("button", { name: "Identity" })).toBeTruthy();
 
-  // Selecting parent project Runtime includes issues from subproject Identity on Work list.
+  // Descendant work can be included from the project overview.
   fireEvent.click(within(nav).getByRole("button", { name: "Runtime" }));
-  await waitFor(() => expect(location.hash).toBe("#/work/list?project=runtime"));
+  await waitFor(() => expect(location.hash).toBe("#/project/runtime"));
+  fireEvent.click(screen.getByLabelText("Include subprojects"));
   expect(screen.getByText("Index graph edges by target")).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", { name: "View work" }));
+  fireEvent.click(screen.getByRole("button", { name: "List" }));
   expect(screen.getByText("Verify session cookie boundaries")).toBeTruthy();
 
   // Milestone Layer 3 belongs to Web surfaces, starts collapsed, and expands inside the project tree.
@@ -91,7 +91,7 @@ it("organizes projects and subprojects hierarchically with expandable milestones
 
   // Clicking the milestone scopes to both project and milestone.
   fireEvent.click(layer3);
-  await waitFor(() => expect(location.hash).toBe("#/work/list?project=surfaces&milestone=m3"));
+  await waitFor(() => expect(location.hash).toBe("#/project/surfaces/work?milestone=m3"));
 
   // Expanding the milestone itself reveals its tasks inline in the hierarchy.
   const expandMilestone = within(nav).queryByRole("button", { name: "Expand milestone Layer 3" });

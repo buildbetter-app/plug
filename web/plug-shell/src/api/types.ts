@@ -39,6 +39,7 @@ export interface OptionMeta {
   title?: string;
   description?: string;
   recommended?: boolean;
+  deprecated?: boolean;
 }
 export interface FieldSchema {
   type?: string | string[];
@@ -314,10 +315,14 @@ export interface PaseoRouteInfo {
   resolution: ResponderResolution;
   deliveries: PaseoDeliveryReceipt[];
   live_agents: PaseoAgentInfo[];
+  project_agents?: ResponderResolution[];
+  inherited_from_project_name?: string | null;
 }
 export interface PaseoDeliverPayload {
   paseo_agent_id: string;
-  event_kind: "decision_attested" | "ask_agent";
+  event_kind: "decision_attested" | "ask_agent" | "project_message" | "agent_message";
+  message?: string;
+  thread_id?: string;
   obligation_id?: string;
   target_node_id: string;
   decision_label?: string;

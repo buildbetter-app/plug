@@ -15,7 +15,7 @@ export interface Work {
   run: (action: () => Promise<unknown>) => Promise<boolean>;
   /** Open the detail drawer for a node. */
   inspect: (node: GraphNode) => void;
-  create: (type?: string) => void;
+  create: (type?: string, scope?: { project: string; milestone?: string }) => void;
   stepUp: (r: StepRequest) => void;
   /** Jump to an obligation in Decisions. */
   openDecision?: (obligationId: string) => void;
