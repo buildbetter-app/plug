@@ -17,7 +17,7 @@ import time
 import uuid
 
 
-REPO = "buildbetter-app/plug"
+REPO = "nikhilshinday/plug"
 SUITES = ("rust", "shell", "build")
 COUNTS = ("passed", "failed", "ignored")
 
