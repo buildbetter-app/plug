@@ -1,6 +1,6 @@
 # Local CI and PR certification
 
-From a Plug checkout, run the following on a trusted Linux development host with Python 3.9+, GNU `timeout`, Git, Rust and Node/npm. Publishing also needs a GitHub CLI identity with access to `buildbetter-app/plug`. Developers and Astra agents use the same commands.
+From a Plug checkout, run the following on a trusted Linux development host with Python 3.9+, GNU `timeout`, Git, Rust and Node/npm. Publishing also needs a GitHub CLI identity with access to `nikhilshinday/plug`. Developers and Astra agents use the same commands.
 
 ```sh
 # Full test and release run, defaulting to the commit at HEAD
@@ -42,7 +42,7 @@ The publisher resolves the local commit and tree and checks both against GitHub.
 
 `verify` prints JSON and exits zero when it finds a successful result from the expected publisher on the exact SHA. Auto verification reads both APIs and requires every matching channel present to pass. Pending, failed, missing evidence and API errors produce a nonzero exit. Use an explicit method when the identity can read only one channel. The Check Run includes suite counts, durations, skipped suites and release digests.
 
-The Plug installation of `nikhil-s-buildbetter-remote-dev` (App ID `2838989`) has Checks and Commit statuses write access. Ruleset `28843585` requires a PR review. To make local certification required, a repository admin can add a required status check with context `plug/local-ci` and select that App as the expected source. GitHub can require both a check and a commit status when both use the same name, so use the same publication method consistently. [GitHub required checks documentation](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-protected-branches/about-protected-branches#require-status-checks-before-merging)
+The default publisher is `nikhil-s-buildbetter-remote-dev` (App ID `2838989`). Publishing requires an installation with write access to Checks and Commit statuses on `nikhilshinday/plug`; updating the PR verification comment also requires permission to write pull request comments. Ruleset `28843585` requires a PR review. To make local certification required, a repository admin can add a required status check with context `plug/local-ci` and select that App as the expected source. GitHub can require both a check and a commit status when both use the same name, so use the same publication method consistently. [GitHub required checks documentation](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-protected-branches/about-protected-branches#require-status-checks-before-merging)
 
 ## Host configuration
 

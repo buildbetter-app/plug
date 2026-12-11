@@ -51,7 +51,7 @@ from pathlib import Path
 args = sys.argv[1:]
 assert args[:2] == ["api", "--method"]
 method, path = args[2:4]
-path = path.removeprefix("repos/buildbetter-app/plug/")
+path = path.removeprefix("repos/nikhilshinday/plug/")
 body = json.loads(Path(args[args.index("--input") + 1]).read_text()) if "--input" in args else None
 with open(os.environ["CALLS"], "a") as f:
     print(json.dumps([method, path, body]), file=f)
@@ -107,7 +107,7 @@ class LocalCI(unittest.TestCase):
         self.git("init", "-q")
         self.git("config", "user.email", "fixture@localhost")
         self.git("config", "user.name", "fixture")
-        self.git("remote", "add", "origin", "https://github.com/buildbetter-app/plug.git")
+        self.git("remote", "add", "origin", "https://github.com/nikhilshinday/plug.git")
         (self.root / "input").write_text("committed")
         shell = self.root / "web/plug-shell"
         shell.mkdir(parents=True)
