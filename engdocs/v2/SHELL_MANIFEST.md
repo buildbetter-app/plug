@@ -1,5 +1,7 @@
 # Configure the Plug shell with JSON
 
+Use [Building UIs for Plug graphs](GRAPH_UI.md) to choose the first view, decide which behavior belongs in the space, and check the result on desktop and phone.
+
 Each space can define its navigation, project chat, and inline mentions under `plugins["plug.shell"]` in its ontology JSON. The browser reads this manifest from the authenticated space snapshot. Apply edits through the existing ontology plan and apply workflow. The shell picks them up when the ontology revision changes. Existing spaces inherit the settings in `web/plug-shell/src/default-shell.json`.
 
 For example, this space uses bottom navigation on desktop, chat beside the overview on the left, and a full-width Chat tab on phones. Its custom supplier nodes display their trading name in mention suggestions.

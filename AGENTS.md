@@ -15,6 +15,10 @@
 - Gate plugin UI on discovery. If a mount is absent or disappears, hide its controls and keep the base workflow usable. Keep optional views in `web/plug-shell/src/plugins/`. For an explicitly requested CLI feature, return a clear missing-plugin error.
 - Use explicit space selection or space discovery in both clients. Never hardcode a tenant, default space ID, or provider-specific RPC method in core.
 
+## Building graph UIs
+
+Before designing or changing shell, plugin, declarative or bundled UIs, read [Building UIs for Plug graphs](engdocs/v2/GRAPH_UI.md). Identify the person's job and the graph facts that support it. Apply the shared defaults and verify the relevant [customer review checks](engdocs/v2/GRAPH_UI.md#before-showing-a-customer) before handoff. Fix recurring issues at the shared component or renderer and cover the failing case.
+
 ## Crate boundary map
 
 Bare crate names are relative to `crates/`. Paths ending in a slash or starting with `web/` are relative to the repository root.
